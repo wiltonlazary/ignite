@@ -17,16 +17,23 @@
 
 package org.apache.ignite.compatibility.testsuites;
 
-import org.apache.ignite.compatibility.cache.LocalCacheTest;
+import org.apache.ignite.compatibility.cdc.CdcEventSerializationCompatibilityTest;
+import org.apache.ignite.compatibility.clients.JavaThinCompatibilityStoragePathTest;
 import org.apache.ignite.compatibility.clients.JavaThinCompatibilityTest;
 import org.apache.ignite.compatibility.clients.JdbcThinCompatibilityTest;
+import org.apache.ignite.compatibility.persistence.CheckpointMapSnapshotCompatibilityTest;
+import org.apache.ignite.compatibility.persistence.CompoundIndexCompatibilityTest;
 import org.apache.ignite.compatibility.persistence.FoldersReuseCompatibilityTest;
+import org.apache.ignite.compatibility.persistence.IgnitePKIndexesMigrationToUnwrapPkTest;
 import org.apache.ignite.compatibility.persistence.IndexTypesCompatibilityTest;
 import org.apache.ignite.compatibility.persistence.InlineJavaObjectCompatibilityTest;
 import org.apache.ignite.compatibility.persistence.MetaStorageCompatibilityTest;
 import org.apache.ignite.compatibility.persistence.MigratingToWalV2SerializerWithCompactionTest;
 import org.apache.ignite.compatibility.persistence.MoveBinaryMetadataCompatibility;
 import org.apache.ignite.compatibility.persistence.PersistenceBasicCompatibilityTest;
+import org.apache.ignite.compatibility.persistence.SnapshotCompatibilityTest;
+import org.apache.ignite.compatibility.spi.discovery.TcpDiscoveryDifferentClusterVersionsTest;
+import org.apache.ignite.compatibility.testframework.util.MavenUtilsTest;
 import org.junit.runner.RunWith;
 import org.junit.runners.Suite;
 
@@ -35,16 +42,23 @@ import org.junit.runners.Suite;
  */
 @RunWith(Suite.class)
 @Suite.SuiteClasses({
+    MavenUtilsTest.class,
     PersistenceBasicCompatibilityTest.class,
     InlineJavaObjectCompatibilityTest.class,
     IndexTypesCompatibilityTest.class,
     FoldersReuseCompatibilityTest.class,
     MigratingToWalV2SerializerWithCompactionTest.class,
     MetaStorageCompatibilityTest.class,
-    LocalCacheTest.class,
     MoveBinaryMetadataCompatibility.class,
     JdbcThinCompatibilityTest.class,
-    JavaThinCompatibilityTest.class
+    JavaThinCompatibilityTest.class,
+    JavaThinCompatibilityStoragePathTest.class,
+    IgnitePKIndexesMigrationToUnwrapPkTest.class,
+    CompoundIndexCompatibilityTest.class,
+    SnapshotCompatibilityTest.class,
+    CheckpointMapSnapshotCompatibilityTest.class,
+    CdcEventSerializationCompatibilityTest.class,
+    TcpDiscoveryDifferentClusterVersionsTest.class
 })
 public class IgniteCompatibilityBasicTestSuite {
 }

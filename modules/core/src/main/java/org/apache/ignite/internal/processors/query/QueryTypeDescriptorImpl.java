@@ -23,17 +23,22 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import org.apache.ignite.IgniteCheckedException;
-import org.apache.ignite.IgniteLogger;
 import org.apache.ignite.binary.BinaryObject;
 import org.apache.ignite.cache.QueryIndexType;
+import org.apache.ignite.configuration.SqlConfiguration;
+import org.apache.ignite.internal.binary.BinaryUtils;
+import org.apache.ignite.internal.marshaller.ClassLoaderUtils;
 import org.apache.ignite.internal.processors.cache.CacheObject;
-import org.apache.ignite.internal.processors.cache.CacheObjectContext;
+import org.apache.ignite.internal.processors.cache.CacheObjectValueContext;
 import org.apache.ignite.internal.processors.cache.KeyCacheObject;
+import org.apache.ignite.internal.processors.cacheobject.IgniteCacheObjectProcessor;
 import org.apache.ignite.internal.util.tostring.GridToStringExclude;
 import org.apache.ignite.internal.util.tostring.GridToStringInclude;
 import org.apache.ignite.internal.util.typedef.F;
@@ -42,6 +47,7 @@ import org.apache.ignite.internal.util.typedef.internal.S;
 import org.apache.ignite.internal.util.typedef.internal.U;
 import org.jetbrains.annotations.Nullable;
 
+import static org.apache.ignite.internal.binary.BinaryUtils.typeName;
 import static org.apache.ignite.internal.processors.cache.query.IgniteQueryErrorCode.KEY_SCALE_OUT_OF_RANGE;
 import static org.apache.ignite.internal.processors.cache.query.IgniteQueryErrorCode.NULL_KEY;
 import static org.apache.ignite.internal.processors.cache.query.IgniteQueryErrorCode.NULL_VALUE;
@@ -128,33 +134,60 @@ public class QueryTypeDescriptorImpl implements GridQueryTypeDescriptor {
     private List<GridQueryProperty> validateProps;
 
     /** */
+    private volatile List<GridQueryProperty> validateIdxProps;
+
+    /** */
     private List<GridQueryProperty> propsWithDefaultValue;
 
     /** */
-    private final CacheObjectContext coCtx;
+    private final CacheObjectValueContext coCtx;
+
+    /** */
+    private final IgniteCacheObjectProcessor cacheObjects;
 
     /** Primary key fields. */
     private Set<String> pkFields;
 
-    /** Logger. */
-    private final IgniteLogger log;
+    /** */
+    private boolean implicitPk;
+
+    /** Whether absent PK parts should be filled with defaults or not. */
+    private boolean fillAbsentPKsWithDefaults;
+
+    /** */
+    private int pkInlineSize;
+
+    /** */
+    private int affFieldInlineSize;
+
+    /** @see SqlConfiguration#isValidationEnabled() */
+    private final boolean validateTypes;
+
+    /** */
+    private boolean sql;
 
     /**
      * Constructor.
      *
      * @param cacheName Cache name.
      * @param coCtx Cache object context.
+     * @param cacheObjects Cache object processor.
+     * @param validateTypes Value of {@link SqlConfiguration#isValidationEnabled()}.
      */
-    public QueryTypeDescriptorImpl(String cacheName, CacheObjectContext coCtx) {
+    public QueryTypeDescriptorImpl(
+        String cacheName,
+        CacheObjectValueContext coCtx,
+        IgniteCacheObjectProcessor cacheObjects,
+        boolean validateTypes
+    ) {
         this.cacheName = cacheName;
         this.coCtx = coCtx;
-        this.log = coCtx.kernalContext().log(getClass());
+        this.cacheObjects = cacheObjects;
+        this.validateTypes = validateTypes;
     }
 
-    /**
-     * @return Cache name.
-     */
-    public String cacheName() {
+    /** {@inheritDoc} */
+    @Override public String cacheName() {
         return cacheName;
     }
 
@@ -209,10 +242,8 @@ public class QueryTypeDescriptorImpl implements GridQueryTypeDescriptor {
         return res;
     }
 
-    /**
-     * @return Properties.
-     */
-    public Map<String, GridQueryProperty> properties() {
+    /** {@inheritDoc} */
+    @Override public Map<String, GridQueryProperty> properties() {
         return props;
     }
 
@@ -244,7 +275,7 @@ public class QueryTypeDescriptorImpl implements GridQueryTypeDescriptor {
     /** {@inheritDoc} */
     @Override public Map<String, GridQueryIndexDescriptor> indexes() {
         synchronized (idxMux) {
-            return Collections.<String, GridQueryIndexDescriptor>unmodifiableMap(idxs);
+            return Map.copyOf(idxs);
         }
     }
 
@@ -308,6 +339,9 @@ public class QueryTypeDescriptorImpl implements GridQueryTypeDescriptor {
         synchronized (idxMux) {
             if (idxs.put(idx.name(), idx) != null)
                 throw new IgniteCheckedException("Index with name '" + idx.name() + "' already exists.");
+
+            if (validateIdxProps != null) // Do not rebuild for each index on initialization.
+                updateIdxProps();
         }
     }
 
@@ -319,17 +353,70 @@ public class QueryTypeDescriptorImpl implements GridQueryTypeDescriptor {
     public void dropIndex(String idxName) {
         synchronized (idxMux) {
             idxs.remove(idxName);
+
+            updateIdxProps();
         }
     }
 
+    /** */
+    public void onInitialized() {
+        synchronized (idxMux) {
+            updateIdxProps();
+        }
+    }
+
+    /** */
+    private void updateIdxProps() {
+        List<GridQueryProperty> idxProps = new ArrayList<>();
+        Set<String> usedProps = new HashSet<>();
+
+        // idxs iterator must be guarded by idxMux.
+        for (GridQueryIndexDescriptor idx : idxs.values()) {
+            for (String fld : idx.fields()) {
+                if (usedProps.add(fld)) {
+                    GridQueryProperty prop = props.get(fld);
+
+                    if (prop != null)
+                        idxProps.add(prop);
+                }
+            }
+        }
+
+        if (affKey != null && usedProps.add(affKey)) {
+            GridQueryProperty prop = props.get(affKey);
+
+            if (prop != null)
+                idxProps.add(prop);
+        }
+
+        if (!F.isEmpty(primaryKeyFields())) {
+            for (String fld : primaryKeyFields()) {
+                if (usedProps.add(fld)) {
+                    GridQueryProperty prop = props.get(fld);
+
+                    if (prop != null)
+                        idxProps.add(prop);
+                }
+            }
+        }
+        else if (F.isEmpty(keyFieldAlias()) || !usedProps.contains(keyFieldAlias()))
+            idxProps.add(new QueryUtils.KeyOrValProperty(true, KEY_FIELD_NAME, keyClass()));
+
+        validateIdxProps = idxProps;
+    }
+
     /**
-     * Chedk if particular field exists.
+     * Checks whether the specified field is registered or is a system field.
      *
-     * @param field Field.
-     * @return {@code True} if exists.
+     * <p>Registered fields are matched case-sensitively; system fields ({@code _KEY}, {@code _VAL}, and {@code _VER})
+     * are matched case-insensitively.
+     *
+     * @param field Field name to check.
+     * @return {@code true} if the field exists; otherwise {@code false}.
      */
     public boolean hasField(String field) {
-        return props.containsKey(field) || QueryUtils.VAL_FIELD_NAME.equalsIgnoreCase(field);
+        return props.containsKey(field)
+            || QueryUtils.isSystemFieldNameIgnoreCase(field);
     }
 
     /**
@@ -432,7 +519,7 @@ public class QueryTypeDescriptorImpl implements GridQueryTypeDescriptor {
             throw new IgniteCheckedException("Property with upper cased name '" + name + "' already exists.");
 
         if ((prop.notNull() && !prop.name().equals(KEY_FIELD_NAME) && !prop.name().equals(VAL_FIELD_NAME))
-            || prop.precision() != -1 || coCtx.kernalContext().config().getSqlConfiguration().isValidationEnabled()) {
+            || prop.precision() != -1 || validateTypes) {
             if (validateProps == null)
                 validateProps = new ArrayList<>();
 
@@ -586,9 +673,6 @@ public class QueryTypeDescriptorImpl implements GridQueryTypeDescriptor {
     /** {@inheritDoc} */
     @SuppressWarnings("ForLoopReplaceableByForEach")
     @Override public void validateKeyAndValue(Object key, Object val) throws IgniteCheckedException {
-        if (F.isEmpty(validateProps) && F.isEmpty(idxs))
-            return;
-
         validateProps(key, val);
 
         validateIndexes(key, val);
@@ -599,8 +683,6 @@ public class QueryTypeDescriptorImpl implements GridQueryTypeDescriptor {
         if (F.isEmpty(validateProps))
             return;
 
-        final boolean validateTypes = coCtx.kernalContext().config().getSqlConfiguration().isValidationEnabled();
-
         for (int i = 0; i < validateProps.size(); ++i) {
             GridQueryProperty prop = validateProps.get(i);
 
@@ -608,13 +690,13 @@ public class QueryTypeDescriptorImpl implements GridQueryTypeDescriptor {
 
             boolean isKey = false;
 
-            if (F.eq(prop.name(), keyFieldAlias()) || (keyFieldName == null && F.eq(prop.name(), KEY_FIELD_NAME))) {
-                propVal = key instanceof KeyCacheObject ? ((CacheObject) key).value(coCtx, true) : key;
+            if (Objects.equals(prop.name(), keyFieldAlias()) || (keyFieldName == null && Objects.equals(prop.name(), KEY_FIELD_NAME))) {
+                propVal = key instanceof KeyCacheObject ? ((CacheObject)key).value(coCtx, true) : key;
 
                 isKey = true;
             }
-            else if (F.eq(prop.name(), valueFieldAlias()) ||
-                (valFieldName == null && F.eq(prop.name(), VAL_FIELD_NAME)))
+            else if (Objects.equals(prop.name(), valueFieldAlias()) ||
+                (valFieldName == null && Objects.equals(prop.name(), VAL_FIELD_NAME)))
                 propVal = val instanceof CacheObject ? ((CacheObject)val).value(coCtx, true) : val;
             else
                 propVal = prop.value(key, val);
@@ -624,28 +706,9 @@ public class QueryTypeDescriptorImpl implements GridQueryTypeDescriptor {
                     isKey ? NULL_KEY : NULL_VALUE);
             }
 
-            if (validateTypes && propVal != null) {
-                if (!(propVal instanceof BinaryObject)) {
-                    if (!U.box(prop.type()).isAssignableFrom(U.box(propVal.getClass()))) {
-                        // Some reference type arrays end up being converted to Object[]
-                        if (!(prop.type().isArray() && Object[].class == propVal.getClass() &&
-                            Arrays.stream((Object[]) propVal).
-                            noneMatch(x -> x != null && !U.box(prop.type().getComponentType()).isAssignableFrom(U.box(x.getClass())))))
-                        {
-                            throw new IgniteSQLException("Type for a column '" + prop.name() +
-                                "' is not compatible with table definition. Expected '" +
-                                prop.type().getSimpleName() + "', actual type '" +
-                                propVal.getClass().getSimpleName() + "'");
-                        }
-                    }
-                }
-                else if (coCtx.kernalContext().cacheObjects().typeId(prop.type().getName()) !=
-                        ((BinaryObject)propVal).type().typeId()) {
-                    throw new IgniteSQLException("Type for a column '" + prop.name() +
-                        "' is not compatible with table definition. Expected '" +
-                        prop.type().getSimpleName() + "', actual type '" +
-                        ((BinaryObject)propVal).type().typeName() + "'");
-                }
+            if (validateTypes && propVal != null && !isCompatibleWithPropertyType(propVal, prop.type())) {
+                throw new IgniteSQLException("Type for a column '" + prop.name() + "' is not compatible with table definition." +
+                    " Expected '" + prop.type().getSimpleName() + "', actual type '" + typeName(propVal) + "'");
             }
 
             if (propVal == null || prop.precision() == -1)
@@ -681,70 +744,69 @@ public class QueryTypeDescriptorImpl implements GridQueryTypeDescriptor {
 
     /** Validate indexed values. */
     private void validateIndexes(Object key, Object val) throws IgniteCheckedException {
-        if (F.isEmpty(idxs))
+        if (F.isEmpty(validateIdxProps))
             return;
 
-        for (QueryIndexDescriptorImpl idx : idxs.values()) {
-            for (String idxField : idx.fields()) {
-                GridQueryProperty prop = props.get(idxField);
+        for (GridQueryProperty prop : validateIdxProps) {
+            Object propVal;
+            Class<?> propType = prop.type();
 
-                Object propVal;
-                Class<?> propType;
+            if (propType == Object.class)
+                continue;
 
-                if (F.eq(idxField, keyFieldAlias()) || F.eq(idxField, KEY_FIELD_NAME)) {
-                    propVal = key instanceof KeyCacheObject ? ((CacheObject) key).value(coCtx, true) : key;
+            if (Objects.equals(prop.name(), keyFieldAlias()) || Objects.equals(prop.name(), KEY_FIELD_NAME))
+                propVal = unwrap(key);
+            else if (Objects.equals(prop.name(), valueFieldAlias()) || Objects.equals(prop.name(), VAL_FIELD_NAME))
+                propVal = unwrap(val);
+            else
+                propVal = prop.value(key, val);
 
-                    propType = propVal == null ? null : propVal.getClass();
-                }
-                else if (F.eq(idxField, valueFieldAlias()) || F.eq(idxField, VAL_FIELD_NAME)) {
-                    propVal = val instanceof CacheObject ? ((CacheObject)val).value(coCtx, true) : val;
+            if (propVal == null)
+                continue;
 
-                    propType = propVal == null ? null : propVal.getClass();
-                }
-                else {
-                    propVal = prop.value(key, val);
-
-                    propType = prop.type();
-                }
-
-                if (propVal == null)
-                    continue;
-
-                if (!(propVal instanceof BinaryObject)) {
-                    if (!U.box(propType).isAssignableFrom(U.box(propVal.getClass()))) {
-                        // Some reference type arrays end up being converted to Object[]
-                        if (!(propType.isArray() && Object[].class == propVal.getClass() &&
-                            Arrays.stream((Object[]) propVal).
-                                noneMatch(x -> x != null && !U.box(propType.getComponentType()).isAssignableFrom(U.box(x.getClass())))))
-                        {
-                            throw new IgniteSQLException("Type for a column '" + idxField +
-                                "' is not compatible with index definition. Expected '" +
-                                propType.getSimpleName() + "', actual type '" +
-                                propVal.getClass().getSimpleName() + "'");
-                        }
-                    }
-                }
-                else if (coCtx.kernalContext().cacheObjects().typeId(propType.getName()) !=
-                    ((BinaryObject)propVal).type().typeId()) {
-                    // Check for classes/enums implementing indexed interfaces.
-                    String clsName = ((BinaryObject) propVal).type().typeName();
-                    try {
-                        final Class<?> cls = Class.forName(clsName);
-
-                        if (propType.isAssignableFrom(cls))
-                            continue;
-                    } catch (ClassNotFoundException e) {
-                        if (log.isDebugEnabled())
-                            U.error(log, "Failed to find child class: " + clsName, e);
-                    }
-
-                    throw new IgniteSQLException("Type for a column '" + idxField +
-                        "' is not compatible with index definition. Expected '" +
-                        propType.getSimpleName() + "', actual type '" +
-                        ((BinaryObject)propVal).type().typeName() + "'");
-                }
+            if (!isCompatibleWithPropertyType(propVal, propType)) {
+                throw new IgniteSQLException("Type for a column '" + prop.name() + "' is not compatible with index definition." +
+                    " Expected '" + propType.getSimpleName() + "', actual type '" + typeName(propVal) + "'");
             }
         }
+    }
+
+    /** */
+    private Object unwrap(Object val) {
+        if (val instanceof BinaryObject)
+            return val;
+        else if (val instanceof CacheObject)
+            return ((CacheObject)val).value(coCtx, false);
+        else
+            return val;
+    }
+
+    /**
+     * Checks if the specified object is compatible with the type of the column through which this object will be accessed.
+     *
+     * @param val Object to check.
+     * @param expColType Type of the column based on Query Property info.
+     */
+    private boolean isCompatibleWithPropertyType(Object val, Class<?> expColType) {
+        if (!(val instanceof BinaryObject) || BinaryUtils.isBinaryArray(val)) {
+            if (U.box(expColType).isAssignableFrom(U.box(val.getClass())))
+                return true;
+
+            if (QueryUtils.isConvertibleTypes(val, expColType))
+                return true;
+
+            return expColType.isArray()
+                && BinaryUtils.isObjectArray(val.getClass())
+                && Arrays.stream(BinaryUtils.rawArrayFromBinary(val))
+                    .allMatch(x -> x == null || U.box(expColType.getComponentType()).isAssignableFrom(U.box(x.getClass())));
+        }
+        else if (cacheObjects.typeId(expColType.getName()) != ((BinaryObject)val).type().typeId()) {
+            final Class<?> cls = ClassLoaderUtils.classForNameWithPrimitives(((BinaryObject)val).type().typeName());
+
+            return (cls == null && expColType == Object.class) || (cls != null && expColType.isAssignableFrom(cls));
+        }
+
+        return true;
     }
 
     /** {@inheritDoc} */
@@ -768,5 +830,55 @@ public class QueryTypeDescriptorImpl implements GridQueryTypeDescriptor {
     /** {@inheritDoc} */
     @Override public void primaryKeyFields(Set<String> keys) {
         pkFields = keys;
+    }
+
+    /** {@inheritDoc} */
+    @Override public boolean implicitPk() {
+        return implicitPk;
+    }
+
+    /** {@inheritDoc} */
+    @Override public void implicitPk(boolean implicitPk) {
+        this.implicitPk = implicitPk;
+    }
+
+    /** {@inheritDoc} */
+    @Override public boolean sql() {
+        return sql;
+    }
+
+    /** {@inheritDoc} */
+    @Override public void sql(boolean sql) {
+        this.sql = sql;
+    }
+
+    /** {@inheritDoc} */
+    @Override public boolean fillAbsentPKsWithDefaults() {
+        return fillAbsentPKsWithDefaults;
+    }
+
+    /** {@inheritDoc} */
+    @Override public void setFillAbsentPKsWithDefaults(boolean fillAbsentPKsWithDefaults) {
+        this.fillAbsentPKsWithDefaults = fillAbsentPKsWithDefaults;
+    }
+
+    /** {@inheritDoc} */
+    @Override public int primaryKeyInlineSize() {
+        return pkInlineSize;
+    }
+
+    /** {@inheritDoc} */
+    @Override public void primaryKeyInlineSize(int pkInlineSize) {
+        this.pkInlineSize = pkInlineSize;
+    }
+
+    /** {@inheritDoc} */
+    @Override public int affinityFieldInlineSize() {
+        return affFieldInlineSize;
+    }
+
+    /** {@inheritDoc} */
+    @Override public void affinityFieldInlineSize(int affFieldInlineSize) {
+        this.affFieldInlineSize = affFieldInlineSize;
     }
 }

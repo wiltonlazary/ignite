@@ -22,16 +22,21 @@ import java.util.AbstractMap;
 import java.util.AbstractSet;
 import java.util.BitSet;
 import java.util.Iterator;
+import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Set;
+import org.apache.ignite.internal.Order;
 import org.apache.ignite.internal.processors.cache.distributed.dht.topology.GridDhtPartitionState;
+import org.apache.ignite.plugin.extensions.communication.Message;
+import org.apache.ignite.plugin.extensions.communication.RawField;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Grid partition state map. States are encoded using bits.
  * <p>
  * Null values are prohibited.
  */
-public class GridPartitionStateMap extends AbstractMap<Integer, GridDhtPartitionState> implements Serializable {
+public class GridPartitionStateMap extends AbstractMap<Integer, GridDhtPartitionState> implements Serializable, Message {
     /** Empty map. */
     public static final GridPartitionStateMap EMPTY = new GridPartitionStateMap(0);
 
@@ -41,6 +46,9 @@ public class GridPartitionStateMap extends AbstractMap<Integer, GridDhtPartition
     /** Required bits to hold all state. Additional zero state is required as well. */
     private static final int BITS = Integer.SIZE -
         Integer.numberOfLeadingZeros(GridDhtPartitionState.values().length + 1);
+
+    /** */
+    @Nullable private transient List<RawField> rawFields;
 
     /**
      * Contains partition map.
@@ -55,10 +63,12 @@ public class GridPartitionStateMap extends AbstractMap<Integer, GridDhtPartition
      * The first element takes the first {@link GridPartitionStateMap#BITS} bits in reverse order,
      * the second element next {@link GridPartitionStateMap#BITS} bits in reverse order, etc.
      */
-    private final BitSet states;
+    @Order(0)
+    BitSet states;
 
     /** */
-    private int size;
+    @Order(1)
+    int size;
 
     /** {@inheritDoc} */
     @Override public Set<Entry<Integer, GridDhtPartitionState>> entrySet() {
@@ -215,7 +225,7 @@ public class GridPartitionStateMap extends AbstractMap<Integer, GridDhtPartition
     }
 
     /** */
-    private GridDhtPartitionState state(int part) {
+    public GridDhtPartitionState state(int part) {
         int off = part * BITS;
 
         int st = 0;
@@ -224,6 +234,16 @@ public class GridPartitionStateMap extends AbstractMap<Integer, GridDhtPartition
             st |= ((states.get(off + i) ? 1 : 0) << i);
 
         return st == 0 ? null : GridDhtPartitionState.fromOrdinal(st - 1);
+    }
+
+    /** {@inheritDoc} */
+    @Nullable @Override public List<RawField> rawFields() {
+        return rawFields;
+    }
+
+    /** {@inheritDoc} */
+    @Override public void rawFields(@Nullable List<RawField> rawFields) {
+        this.rawFields = rawFields;
     }
 
     /** {@inheritDoc} */
@@ -243,4 +263,5 @@ public class GridPartitionStateMap extends AbstractMap<Integer, GridDhtPartition
     @Override public int hashCode() {
         return 31 * states.hashCode() + size;
     }
+
 }

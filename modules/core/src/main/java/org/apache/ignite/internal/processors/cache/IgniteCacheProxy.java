@@ -20,6 +20,7 @@ package org.apache.ignite.internal.processors.cache;
 import java.io.Externalizable;
 import java.util.Date;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import org.apache.ignite.IgniteCache;
 import org.apache.ignite.cache.query.FieldsQueryCursor;
@@ -62,7 +63,7 @@ public interface IgniteCacheProxy<K, V> extends IgniteCache<K, V>, Externalizabl
      * <p> For example, if you use {@link Integer} as a key and {@code Value} class as a value (which will be
      * stored in binary format), you should acquire following projection to avoid deserialization:
      * <pre>
-     * IgniteInternalCache<Integer, GridBinaryObject> prj = cache.keepBinary();
+     * IgniteInternalCache&lt;Integer, GridBinaryObject&gt; prj = cache.keepBinary();
      *
      * // Value is not deserialized and returned in binary format.
      * GridBinaryObject po = prj.get(1);
@@ -86,11 +87,15 @@ public interface IgniteCacheProxy<K, V> extends IgniteCache<K, V>, Externalizabl
      */
     public IgniteCache<K, V> skipStore();
 
-    /** {@inheritDoc} */
-    @Override public IgniteCache<K, V> withAllowAtomicOpsInTx();
+    /**
+     * @param appAttrs Application attributes.
+     * @return Cache with application attributes.
+     */
+    public IgniteCache<K, V> withApplicationAttributes(Map<String, String> appAttrs);
 
     /**
-     * @return Internal proxy.
+     * @return Internal proxy with the operation context of the current thread, not of this proxy:
+     *      {@link #withKeepBinary()} and other {@code with*} methods applied to this proxy are ignored.
      */
     public GridCacheProxyImpl<K, V> internalProxy();
 

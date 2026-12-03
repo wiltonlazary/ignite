@@ -17,34 +17,24 @@
 
 package org.apache.ignite.internal.managers.communication;
 
-import java.nio.ByteBuffer;
-
 import org.apache.ignite.IgniteException;
-import org.apache.ignite.plugin.extensions.communication.IgniteMessageFactory;
+import org.apache.ignite.internal.CoreMessagesProvider;
 import org.apache.ignite.plugin.extensions.communication.Message;
 import org.apache.ignite.plugin.extensions.communication.MessageFactory;
 import org.apache.ignite.plugin.extensions.communication.MessageFactoryProvider;
-import org.apache.ignite.plugin.extensions.communication.MessageReader;
-import org.apache.ignite.plugin.extensions.communication.MessageWriter;
-import org.jetbrains.annotations.Nullable;
+import org.apache.ignite.plugin.extensions.communication.MessageSerializer;
 import org.junit.Test;
 
+import static org.apache.ignite.internal.managers.communication.TestMessage1.TEST_MSG_1_TYPE;
+import static org.apache.ignite.internal.managers.communication.TestMessage2.TEST_MSG_2_TYPE;
+import static org.apache.ignite.internal.managers.communication.TestMessage42.TEST_MSG_42_TYPE;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertTrue;
 
 /**
- * Tests for default implementation of {@link IgniteMessageFactory} interface.
+ * Tests for default implementation of {@link CoreMessagesProvider} interface.
  */
 public class IgniteMessageFactoryImplTest {
-    /** Test message 1 type. */
-    private static final short TEST_MSG_1_TYPE = 1;
-
-    /** Test message 2 type. */
-    private static final short TEST_MSG_2_TYPE = 2;
-
-    /** Test message 42 type. */
-    private static final short TEST_MSG_42_TYPE = 42;
-
     /** Unknown message type. */
     private static final short UNKNOWN_MSG_TYPE = 0;
 
@@ -53,11 +43,11 @@ public class IgniteMessageFactoryImplTest {
      */
     @Test(expected = IllegalStateException.class)
     public void testReadOnly() {
-        MessageFactory[] factories = {new TestMessageFactoryPovider(), new TestMessageFactory()};
+        MessageFactoryProvider[] factories = {new TestMessageFactoryPovider(), new TestMessageFactory()};
 
-        IgniteMessageFactory msgFactory = new IgniteMessageFactoryImpl(factories);
+        MessageFactory msgFactory = new IgniteMessageFactoryImpl(factories);
 
-        msgFactory.register((short)0, () -> null);
+        msgFactory.register((short)0, (MessageSerializer)null);
     }
 
     /**
@@ -65,7 +55,7 @@ public class IgniteMessageFactoryImplTest {
      */
     @Test
     public void testCreate() {
-        MessageFactory[] factories = {new TestMessageFactoryPovider(), new TestMessageFactory()};
+        MessageFactoryProvider[] factories = {new TestMessageFactoryPovider(), new TestMessageFactory()};
 
         IgniteMessageFactoryImpl msgFactory = new IgniteMessageFactoryImpl(factories);
 
@@ -82,7 +72,7 @@ public class IgniteMessageFactoryImplTest {
 
         short[] directTypes = msgFactory.registeredDirectTypes();
 
-        assertArrayEquals(directTypes, new short[] {TEST_MSG_1_TYPE, TEST_MSG_2_TYPE, TEST_MSG_42_TYPE});
+        assertArrayEquals(new short[] {TEST_MSG_1_TYPE, TEST_MSG_2_TYPE, TEST_MSG_42_TYPE}, directTypes);
     }
 
     /**
@@ -90,9 +80,9 @@ public class IgniteMessageFactoryImplTest {
      */
     @Test(expected = IgniteException.class)
     public void testCreate_UnknownMessageType() {
-        MessageFactory[] factories = {new TestMessageFactoryPovider(), new TestMessageFactory()};
+        MessageFactoryProvider[] factories = {new TestMessageFactoryPovider(), new TestMessageFactory()};
 
-        IgniteMessageFactory msgFactory = new IgniteMessageFactoryImpl(factories);
+        MessageFactory msgFactory = new IgniteMessageFactoryImpl(factories);
 
         msgFactory.create(UNKNOWN_MSG_TYPE);
     }
@@ -103,10 +93,10 @@ public class IgniteMessageFactoryImplTest {
     @Test(expected = IgniteException.class)
     @SuppressWarnings("ResultOfObjectAllocationIgnored")
     public void testRegisterTheSameType() {
-        MessageFactory[] factories = {
-                new TestMessageFactoryPovider(),
-                new TestMessageFactory(),
-                new TestMessageFactoryPoviderWithTheSameDirectType()
+        MessageFactoryProvider[] factories = {
+            new TestMessageFactoryPovider(),
+            new TestMessageFactory(),
+            new TestMessageFactoryPoviderWithTheSameDirectType()
         };
 
         new IgniteMessageFactoryImpl(factories);
@@ -118,8 +108,8 @@ public class IgniteMessageFactoryImplTest {
     private static class TestMessageFactoryPovider implements MessageFactoryProvider {
         /** {@inheritDoc} */
         @Override public void registerAll(IgniteMessageFactory factory) {
-            factory.register(TEST_MSG_1_TYPE, TestMessage1::new);
-            factory.register(TEST_MSG_42_TYPE, TestMessage42::new);
+            factory.register(TEST_MSG_1_TYPE, new TestMessage1Serializer());
+            factory.register(TEST_MSG_42_TYPE, new TestMessage42Serializer());
         }
     }
 
@@ -129,107 +119,17 @@ public class IgniteMessageFactoryImplTest {
     private static class TestMessageFactoryPoviderWithTheSameDirectType implements MessageFactoryProvider {
         /** {@inheritDoc} */
         @Override public void registerAll(IgniteMessageFactory factory) {
-            factory.register(TEST_MSG_1_TYPE, TestMessage1::new);
+            factory.register(TEST_MSG_1_TYPE, new TestMessage1Serializer());
         }
     }
 
     /**
-     * {@link MessageFactory} implementation whish still uses creation with switch-case.
+     * {@link MessageFactoryProvider} implementation whish still uses creation with switch-case.
      */
-    private static class TestMessageFactory implements MessageFactory {
+    private static class TestMessageFactory implements MessageFactoryProvider {
         /** {@inheritDoc} */
-        @Override public @Nullable Message create(short type) {
-            switch (type) {
-                case TEST_MSG_2_TYPE:
-                    return new TestMessage2();
-
-                default:
-                    return null;
-            }
-        }
-    }
-
-    /** Test message. */
-    private static class TestMessage1 implements Message {
-        /** {@inheritDoc} */
-        @Override public boolean writeTo(ByteBuffer buf, MessageWriter writer) {
-            return false;
-        }
-
-        /** {@inheritDoc} */
-        @Override public boolean readFrom(ByteBuffer buf, MessageReader reader) {
-            return false;
-        }
-
-        /** {@inheritDoc} */
-        @Override public short directType() {
-            return TEST_MSG_1_TYPE;
-        }
-
-        /** {@inheritDoc} */
-        @Override public byte fieldsCount() {
-            return 0;
-        }
-
-        /** {@inheritDoc} */
-        @Override public void onAckReceived() {
-            // No-op.
-        }
-    }
-
-    /** Test message. */
-    private static class TestMessage2 implements Message {
-        /** {@inheritDoc} */
-        @Override public boolean writeTo(ByteBuffer buf, MessageWriter writer) {
-            return false;
-        }
-
-        /** {@inheritDoc} */
-        @Override public boolean readFrom(ByteBuffer buf, MessageReader reader) {
-            return false;
-        }
-
-        /** {@inheritDoc} */
-        @Override public short directType() {
-            return TEST_MSG_2_TYPE;
-        }
-
-        /** {@inheritDoc} */
-        @Override public byte fieldsCount() {
-            return 0;
-        }
-
-        /** {@inheritDoc} */
-        @Override public void onAckReceived() {
-            // No-op.
-        }
-    }
-
-    /** Test message. */
-    private static class TestMessage42 implements Message {
-        /** {@inheritDoc} */
-        @Override public boolean writeTo(ByteBuffer buf, MessageWriter writer) {
-            return false;
-        }
-
-        /** {@inheritDoc} */
-        @Override public boolean readFrom(ByteBuffer buf, MessageReader reader) {
-            return false;
-        }
-
-        /** {@inheritDoc} */
-        @Override public short directType() {
-            return TEST_MSG_42_TYPE;
-        }
-
-        /** {@inheritDoc} */
-        @Override public byte fieldsCount() {
-            return 0;
-        }
-
-        /** {@inheritDoc} */
-        @Override public void onAckReceived() {
-            // No-op.
+        @Override public void registerAll(IgniteMessageFactory factory) {
+            factory.register(TEST_MSG_2_TYPE, new TestMessage2Serializer());
         }
     }
 }

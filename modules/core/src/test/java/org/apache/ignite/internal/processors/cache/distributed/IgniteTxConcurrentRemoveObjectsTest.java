@@ -24,7 +24,6 @@ import org.apache.ignite.cache.CacheAtomicityMode;
 import org.apache.ignite.cache.affinity.rendezvous.RendezvousAffinityFunction;
 import org.apache.ignite.configuration.CacheConfiguration;
 import org.apache.ignite.internal.IgniteEx;
-import org.apache.ignite.internal.processors.cache.CacheGroupContext;
 import org.apache.ignite.internal.processors.cache.KeyCacheObject;
 import org.apache.ignite.internal.processors.cache.distributed.dht.topology.GridDhtLocalPartition;
 import org.apache.ignite.internal.processors.cache.version.GridCacheVersion;
@@ -37,7 +36,6 @@ import org.apache.ignite.transactions.TransactionIsolation;
 import org.junit.Test;
 
 import static org.apache.ignite.IgniteSystemProperties.IGNITE_CACHE_REMOVED_ENTRIES_TTL;
-import static org.apache.ignite.transactions.TransactionIsolation.REPEATABLE_READ;
 import static org.apache.ignite.transactions.TransactionIsolation.SERIALIZABLE;
 
 /**
@@ -97,15 +95,6 @@ public class IgniteTxConcurrentRemoveObjectsTest extends GridCommonAbstractTest 
     }
 
     /**
-     * @throws Exception If failed.
-     */
-    @Test
-    public void testMvccTxLeavesObjectsInLocalPartition() throws Exception {
-        checkTxLeavesObjectsInLocalPartition(cacheConfiguration().setAtomicityMode(CacheAtomicityMode.TRANSACTIONAL_SNAPSHOT),
-            TransactionConcurrency.PESSIMISTIC, REPEATABLE_READ);
-    }
-
-    /**
      * Too many deletes in single transaction may overflow {@link GridDhtLocalPartition#rmvQueue} and entries will be
      * deleted synchronously in {@link GridDhtLocalPartition#onDeferredDelete(int, KeyCacheObject, GridCacheVersion)}.
      * This should not corrupt internal map state in {@link GridDhtLocalPartition}.
@@ -144,7 +133,7 @@ public class IgniteTxConcurrentRemoveObjectsTest extends GridCommonAbstractTest 
 
         GridTestUtils.waitForCondition(
             () -> igniteEx.context().cache().cacheGroups().stream()
-                .filter(CacheGroupContext::userCache)
+                .filter(ctx -> ctx.cacheType().userCache())
                 .flatMap(cgctx -> cgctx.topology().localPartitions().stream())
                 .mapToInt(GridDhtLocalPartition::internalSize)
                 .max().orElse(-1) == 0,

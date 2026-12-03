@@ -37,22 +37,27 @@ import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import javax.net.ssl.SSLEngine;
 import javax.net.ssl.SSLException;
 import org.apache.ignite.IgniteCheckedException;
+import org.apache.ignite.IgniteException;
 import org.apache.ignite.IgniteLogger;
 import org.apache.ignite.IgniteSystemProperties;
 import org.apache.ignite.cluster.ClusterNode;
 import org.apache.ignite.configuration.IgniteConfiguration;
+import org.apache.ignite.internal.CoreMessagesProvider;
 import org.apache.ignite.internal.IgniteInternalFuture;
 import org.apache.ignite.internal.IgniteTooManyOpenFilesException;
 import org.apache.ignite.internal.cluster.ClusterTopologyCheckedException;
-import org.apache.ignite.internal.managers.GridManager;
-import org.apache.ignite.internal.managers.tracing.GridTracingManager;
+import org.apache.ignite.internal.direct.DirectMessageWriter;
+import org.apache.ignite.internal.managers.communication.IgniteMessageFactory;
+import org.apache.ignite.internal.processors.cache.GridCacheMessage;
+import org.apache.ignite.internal.processors.cache.GridCacheMessageDeployer;
 import org.apache.ignite.internal.processors.metric.GridMetricManager;
-import org.apache.ignite.internal.processors.tracing.Tracing;
+import org.apache.ignite.internal.processors.metric.MetricRegistryImpl;
 import org.apache.ignite.internal.util.GridConcurrentFactory;
 import org.apache.ignite.internal.util.IgniteExceptionRegistry;
 import org.apache.ignite.internal.util.function.ThrowableBiFunction;
@@ -70,7 +75,6 @@ import org.apache.ignite.internal.util.nio.GridNioServer;
 import org.apache.ignite.internal.util.nio.GridNioServerListener;
 import org.apache.ignite.internal.util.nio.GridNioSession;
 import org.apache.ignite.internal.util.nio.GridNioSessionMetaKey;
-import org.apache.ignite.internal.util.nio.GridNioTracerFilter;
 import org.apache.ignite.internal.util.nio.GridSelectorNioSessionImpl;
 import org.apache.ignite.internal.util.nio.GridTcpNioCommunicationClient;
 import org.apache.ignite.internal.util.nio.ssl.GridNioSslFilter;
@@ -83,7 +87,9 @@ import org.apache.ignite.lang.IgnitePredicate;
 import org.apache.ignite.plugin.extensions.communication.Message;
 import org.apache.ignite.plugin.extensions.communication.MessageFactory;
 import org.apache.ignite.plugin.extensions.communication.MessageFormatter;
+import org.apache.ignite.plugin.extensions.communication.MessageMarshaller;
 import org.apache.ignite.plugin.extensions.communication.MessageReader;
+import org.apache.ignite.plugin.extensions.communication.MessageSerializer;
 import org.apache.ignite.plugin.extensions.communication.MessageWriter;
 import org.apache.ignite.spi.ExponentialBackoffTimeoutStrategy;
 import org.apache.ignite.spi.IgniteSpiContext;
@@ -93,16 +99,17 @@ import org.apache.ignite.spi.TimeoutStrategy;
 import org.apache.ignite.spi.communication.CommunicationListener;
 import org.apache.ignite.spi.communication.tcp.AttributeNames;
 import org.apache.ignite.spi.communication.tcp.messages.HandshakeMessage;
-import org.apache.ignite.spi.communication.tcp.messages.HandshakeMessage2;
+import org.apache.ignite.spi.communication.tcp.messages.HandshakeWaitMessageSerializer;
 import org.apache.ignite.spi.communication.tcp.messages.NodeIdMessage;
 import org.apache.ignite.spi.communication.tcp.messages.RecoveryLastReceivedMessage;
 import org.apache.ignite.spi.discovery.IgniteDiscoveryThread;
-import org.apache.ignite.thread.IgniteThreadFactory;
+import org.apache.ignite.spi.discovery.tcp.internal.UnsupportedNodeVersionException;
 import org.jetbrains.annotations.Nullable;
 
-import static java.util.concurrent.Executors.newSingleThreadScheduledExecutor;
-import static org.apache.ignite.internal.IgniteFeatures.CHANNEL_COMMUNICATION;
-import static org.apache.ignite.internal.IgniteFeatures.nodeSupports;
+import static org.apache.ignite.internal.direct.IgniteMessageSerializationContext.buildForPeers;
+import static org.apache.ignite.internal.thread.pool.IgniteScheduledThreadPoolExecutor.newSingleThreadScheduledExecutor;
+import static org.apache.ignite.internal.util.nio.GridNioServer.RECOVERY_DESC_META_KEY;
+import static org.apache.ignite.internal.util.nio.GridNioSessionMetaKey.MSG_SER_CTX;
 import static org.apache.ignite.internal.util.nio.GridNioSessionMetaKey.SSL_META;
 import static org.apache.ignite.spi.communication.tcp.TcpCommunicationSpi.COMMUNICATION_METRICS_GROUP_NAME;
 import static org.apache.ignite.spi.communication.tcp.TcpCommunicationSpi.CONN_IDX_META;
@@ -131,11 +138,14 @@ public class GridNioServerWrapper {
     /** Default delay between reconnects attempts in case of temporary network issues. */
     private static final int DFLT_RECONNECT_DELAY = 50;
 
+    /** Minimum frequency (in milliseconds) of high message queue size warning. */
+    private static final long MIN_MSG_QUEUE_SIZE_WARN_FREQUENCY = 30_000L;
+
     /** Channel meta used for establishing channel connections. */
     static final int CHANNEL_FUT_META = GridNioSessionMetaKey.nextUniqueKey();
 
     /** Maximum {@link GridNioSession} connections per node. */
-    public static final int MAX_CONN_PER_NODE = 1024;
+    static final int MAX_CONN_PER_NODE = 1024;
 
     /** Logger. */
     private final IgniteLogger log;
@@ -145,9 +155,6 @@ public class GridNioServerWrapper {
 
     /** Attribute names. */
     private final AttributeNames attrs;
-
-    /** Tracing. */
-    private final Tracing tracing;
 
     /** Node getter. */
     private final Function<UUID, ClusterNode> nodeGetter;
@@ -197,14 +204,18 @@ public class GridNioServerWrapper {
     private final CommunicationListener<Message> lsnr;
 
     /** Recovery and idle clients handler. */
-    private volatile CommunicationWorker commWorker;
+    private volatile CommunicationConnectionStateHandler connStateHnd;
 
     /** Socket channel factory. */
     private volatile ThrowableSupplier<SocketChannel, IOException> socketChannelFactory = SocketChannel::open;
 
     /** Enable forcible node kill. */
-    private boolean forcibleNodeKillEnabled = IgniteSystemProperties
+    private final boolean forcibleNodeKillEnabled = IgniteSystemProperties
         .getBoolean(IgniteSystemProperties.IGNITE_ENABLE_FORCIBLE_NODE_KILL);
+
+    /** Message queue size to print warning. */
+    private final int msgQueueWarningSize = IgniteSystemProperties.getInteger(
+        IgniteSystemProperties.IGNITE_TCP_COMM_MSG_QUEUE_WARN_SIZE, 0);
 
     /** NIO server. */
     private GridNioServer<Message> nioSrv;
@@ -213,7 +224,7 @@ public class GridNioServerWrapper {
     private volatile boolean stopping = false;
 
     /** Channel connection index provider. */
-    private ConnectionPolicy chConnPlc;
+    private final ConnectionPolicy chConnPlc;
 
     /** Scheduled executor service which closed the socket if handshake timeout is out. **/
     private final ScheduledExecutorService handshakeTimeoutExecutorService;
@@ -221,17 +232,19 @@ public class GridNioServerWrapper {
     /** Executor for establishing a connection to a node. */
     private final TcpHandshakeExecutor tcpHandshakeExecutor;
 
+    /** Timestamp of the last high message queue size warning. */
+    private final AtomicLong lastMsqQueueSizeWarningTs = new AtomicLong();
+
     /**
      * @param log Logger.
      * @param cfg Config.
      * @param attributeNames Attribute names.
-     * @param tracing Tracing.
      * @param nodeGetter Node getter.
      * @param locNodeSupplier Local node supplier.
      * @param connectGate Connect gate.
      * @param stateProvider State provider.
      * @param eRegistrySupplier Exception registry supplier.
-     * @param commWorker Communication worker.
+     * @param connStateHnd Communication connection state handler.
      * @param igniteCfg Ignite config.
      * @param srvLsnr Server listener.
      * @param igniteInstanceName Ignite instance name.
@@ -243,13 +256,12 @@ public class GridNioServerWrapper {
         IgniteLogger log,
         TcpCommunicationConfiguration cfg,
         AttributeNames attributeNames,
-        Tracing tracing,
         Function<UUID, ClusterNode> nodeGetter,
         Supplier<ClusterNode> locNodeSupplier,
         ConnectGateway connectGate,
         ClusterStateProvider stateProvider,
         Supplier<IgniteExceptionRegistry> eRegistrySupplier,
-        CommunicationWorker commWorker,
+        CommunicationConnectionStateHandler connStateHnd,
         IgniteConfiguration igniteCfg,
         GridNioServerListener<Message> srvLsnr,
         String igniteInstanceName,
@@ -262,13 +274,12 @@ public class GridNioServerWrapper {
         this.log = log;
         this.cfg = cfg;
         this.attrs = attributeNames;
-        this.tracing = tracing;
         this.nodeGetter = nodeGetter;
         this.locNodeSupplier = locNodeSupplier;
         this.connectGate = connectGate;
         this.stateProvider = stateProvider;
         this.eRegistrySupplier = eRegistrySupplier;
-        this.commWorker = commWorker;
+        this.connStateHnd = connStateHnd;
         this.igniteCfg = igniteCfg;
         this.srvLsnr = srvLsnr;
         this.igniteInstanceName = igniteInstanceName;
@@ -287,9 +298,7 @@ public class GridNioServerWrapper {
         };
         this.tcpHandshakeExecutor = tcpHandshakeExecutor;
 
-        this.handshakeTimeoutExecutorService = newSingleThreadScheduledExecutor(
-            new IgniteThreadFactory(igniteInstanceName, "handshake-timeout-nio")
-        );
+        this.handshakeTimeoutExecutorService = newSingleThreadScheduledExecutor("handshake-timeout-nio", igniteInstanceName);
     }
 
     /**
@@ -330,8 +339,8 @@ public class GridNioServerWrapper {
      * <li>The remote GridNioAcceptWorker thread accepts new connection.</li>
      * <li>The remote node sends back the {@link NodeIdMessage}.</li>
      * <li>The local node reads NodeIdMessage from created channel.</li>
-     * <li>The local node sends the {@link HandshakeMessage2} to remote.</li>
-     * <li>The remote node processes {@link HandshakeMessage2} in {@link GridNioServerListener#onMessage(GridNioSession,
+     * <li>The local node sends the {@link HandshakeMessage} to remote.</li>
+     * <li>The remote node processes {@link HandshakeMessage} in {@link GridNioServerListener#onMessage(GridNioSession,
      * Object)}.</li>
      * <li>The remote node sends back the {@link RecoveryLastReceivedMessage}.</li>
      * </ol>
@@ -349,7 +358,7 @@ public class GridNioServerWrapper {
      * @throws IgniteCheckedException If establish connection fails.
      */
     public GridNioSession createNioSession(ClusterNode node, int connIdx) throws IgniteCheckedException {
-        boolean locNodeIsSrv = !locNodeSupplier.get().isClient() && !locNodeSupplier.get().isDaemon();
+        boolean locNodeIsSrv = !locNodeSupplier.get().isClient();
 
         if (!(Thread.currentThread() instanceof IgniteDiscoveryThread) && locNodeIsSrv) {
             if (node.isClient() && forceClientToServerConnections(node)) {
@@ -486,7 +495,7 @@ public class GridNioServerWrapper {
                             node.id(),
                             timeout,
                             sslMeta,
-                            new HandshakeMessage2(locNode.id(),
+                            new HandshakeMessage(locNode.id(),
                                 recoveryDesc.incrementConnectCount(),
                                 recoveryDesc.received(),
                                 connIdx));
@@ -520,7 +529,8 @@ public class GridNioServerWrapper {
 
                         meta.put(CONSISTENT_ID_META, node.consistentId());
                         meta.put(CONN_IDX_META, connKey);
-                        meta.put(GridNioServer.RECOVERY_DESC_META_KEY, recoveryDesc);
+                        meta.put(RECOVERY_DESC_META_KEY, recoveryDesc);
+                        meta.put(MSG_SER_CTX.ordinal(), buildForPeers(stateProvider.ignite(), node));
 
                         ses = nioSrv.createSession(ch, meta, false, null).get();
                     }
@@ -569,7 +579,7 @@ public class GridNioServerWrapper {
                         break;
                     }
                 }
-                catch (ClusterTopologyCheckedException e) {
+                catch (ClusterTopologyCheckedException | UnsupportedNodeVersionException e) {
                     throw e;
                 }
                 catch (Exception e) {
@@ -633,7 +643,7 @@ public class GridNioServerWrapper {
                     connectGate.leave();
                 }
 
-                CommunicationWorker commWorker0 = commWorker;
+                CommunicationConnectionStateHandler commWorker0 = connStateHnd;
 
                 if (commWorker0 != null && commWorker0.runner() == Thread.currentThread())
                     commWorker0.updateHeartbeat();
@@ -801,39 +811,67 @@ public class GridNioServerWrapper {
 
         for (int port = cfg.localPort(); port <= lastPort; port++) {
             try {
-                MessageFactory msgFactory = new MessageFactory() {
-                    private MessageFactory impl;
+                MessageFactory<Message> msgFactory = new IgniteMessageFactory<>() {
+                    private IgniteMessageFactory<Message, GridCacheMessage> impl;
+
+                    @Override public void register(
+                        short directType,
+                        MessageSerializer<Message> serializer,
+                        @Nullable MessageMarshaller<Message> marshaller,
+                        @Nullable GridCacheMessageDeployer<GridCacheMessage> deployer
+                    ) throws IgniteException {
+                        get().register(directType, serializer, marshaller, deployer);
+                    }
 
                     @Nullable @Override public Message create(short type) {
-                        if (impl == null)
-                            impl = stateProvider.getSpiContext().messageFactory();
+                        return get().create(type);
+                    }
 
-                        assert impl != null;
+                    @Override public MessageSerializer serializer(short type) {
+                        // Enable sending wait message for a communication peer while context isn't initialized.
+                        if (impl == null && type == CoreMessagesProvider.HANDSHAKE_WAIT_MSG_TYPE)
+                            return new HandshakeWaitMessageSerializer();
 
-                        return impl.create(type);
+                        return get().serializer(type);
+                    }
+
+                    @Nullable @Override public MessageMarshaller<Message> marshaller(short type) {
+                        return get().marshaller(type);
+                    }
+
+                    @Nullable @Override public GridCacheMessageDeployer<GridCacheMessage> deployer(short type) {
+                        return get().deployer(type);
+                    }
+
+                    private IgniteMessageFactory<Message, GridCacheMessage> get() {
+                        if (impl == null) {
+                            impl = (IgniteMessageFactory<Message, GridCacheMessage>)stateProvider.getSpiContext().messageFactory();
+
+                            assert impl != null;
+                        }
+
+                        return impl;
                     }
                 };
 
                 GridNioMessageReaderFactory readerFactory = new GridNioMessageReaderFactory() {
-                    private IgniteSpiContext context;
+                    private IgniteSpiContext spiCtx;
 
                     private MessageFormatter formatter;
 
-                    @Override public MessageReader reader(GridNioSession ses, MessageFactory msgFactory)
+                    @Override public MessageReader reader(GridNioSession ses, MessageFactory<? extends Message> msgFactory)
                         throws IgniteCheckedException {
                         final IgniteSpiContext ctx = stateProvider.getSpiContextWithoutInitialLatch();
 
-                        if (formatter == null || context != ctx) {
-                            context = ctx;
+                        if (formatter == null || spiCtx != ctx) {
+                            spiCtx = ctx;
 
-                            formatter = context.messageFormatter();
+                            formatter = spiCtx.messageFormatter();
                         }
 
                         assert formatter != null;
 
-                        ConnectionKey key = ses.meta(CONN_IDX_META);
-
-                        return key != null ? formatter.reader(key.nodeId(), msgFactory) : null;
+                        return formatter.reader(msgFactory);
                     }
                 };
 
@@ -843,6 +881,10 @@ public class GridNioServerWrapper {
                     private MessageFormatter formatter;
 
                     @Override public MessageWriter writer(GridNioSession ses) throws IgniteCheckedException {
+                        // Enable sending wait message for a communication peer while context isn't initialized.
+                        if (!stateProvider.spiContextAvailable())
+                            return new DirectMessageWriter(msgFactory, igniteCfg.getNetworkCompressionLevel());
+
                         final IgniteSpiContext ctx = stateProvider.getSpiContextWithoutInitialLatch();
 
                         if (formatter == null || context != ctx) {
@@ -853,9 +895,7 @@ public class GridNioServerWrapper {
 
                         assert formatter != null;
 
-                        ConnectionKey key = ses.meta(CONN_IDX_META);
-
-                        return key != null ? formatter.writer(key.nodeId()) : null;
+                        return formatter.writer(msgFactory);
                     }
                 };
 
@@ -868,19 +908,18 @@ public class GridNioServerWrapper {
                 boolean clientMode = Boolean.TRUE.equals(igniteCfg.isClientMode());
 
                 IgniteBiInClosure<GridNioSession, Integer> queueSizeMonitor =
-                    !clientMode && cfg.slowClientQueueLimit() > 0 ? this::checkClientQueueSize : null;
+                    !clientMode && (cfg.slowClientQueueLimit() > 0 || msgQueueWarningSize > 0)
+                        ? msgQueueWarningSize > 0 ? this::checkNodeQueueSize : this::checkClientQueueSize
+                        : null;
 
                 List<GridNioFilter> filters = new ArrayList<>();
-
-                if (tracing instanceof GridTracingManager && ((GridManager)tracing).enabled())
-                    filters.add(new GridNioTracerFilter(log, tracing));
 
                 filters.add(new GridNioCodecFilter(parser, log, true));
                 filters.add(new GridConnectionBytesVerifyFilter(log));
 
                 if (stateProvider.isSslEnabled()) {
-                    GridNioSslFilter sslFilter = new GridNioSslFilter(
-                        igniteCfg.getSslContextFactory().create(),
+                    GridNioSslFilter sslFilter = U.sslFilter(
+                        igniteCfg.getSslContextFactory(),
                         true,
                         ByteOrder.LITTLE_ENDIAN,
                         log,
@@ -893,6 +932,11 @@ public class GridNioServerWrapper {
 
                     filters.add(sslFilter);
                 }
+
+                GridNioFilter[] filtersArr = filters.toArray(new GridNioFilter[filters.size()]);
+
+                MetricRegistryImpl mreg = metricMgr != null ?
+                    metricMgr.registry(COMMUNICATION_METRICS_GROUP_NAME) : null;
 
                 GridNioServer.Builder<Message> builder = GridNioServer.<Message>builder()
                     .address(cfg.localHost())
@@ -911,19 +955,23 @@ public class GridNioServerWrapper {
                     .directMode(true)
                     .writeTimeout(cfg.socketWriteTimeout())
                     .selectorSpins(cfg.selectorSpins())
-                    .filters(filters.toArray(new GridNioFilter[filters.size()]))
+                    .filters(filtersArr)
                     .writerFactory(writerFactory)
                     .skipRecoveryPredicate(skipRecoveryPred)
                     .messageQueueSizeListener(queueSizeMonitor)
-                    .tracing(tracing)
-                    .readWriteSelectorsAssign(cfg.usePairedConnections());
+                    .readWriteSelectorsAssign(cfg.usePairedConnections())
+                    .messageFactory(msgFactory);
 
-                if (metricMgr != null) {
-                    builder.workerListener(workersRegistry)
-                        .metricRegistry(metricMgr.registry(COMMUNICATION_METRICS_GROUP_NAME));
+                if (mreg != null) {
+                    builder.workerListener(workersRegistry);
+
+                    U.setNioServerMetrics(builder, mreg);
                 }
 
                 GridNioServer<Message> srvr = builder.build();
+
+                if (mreg != null)
+                    U.registerNioServerMetrics(srvr, filtersArr, mreg);
 
                 cfg.boundTcpPort(port);
 
@@ -1069,8 +1117,6 @@ public class GridNioServerWrapper {
         assert !remote.isLocal() : remote;
         assert initMsg != null;
         assert chConnPlc != null;
-        assert nodeSupports(remote, CHANNEL_COMMUNICATION) : "Node doesn't support direct connection over socket channel " +
-            "[nodeId=" + remote.id() + ']';
 
         ConnectionKey key = new ConnectionKey(remote.id(), chConnPlc.connectionIndex());
 
@@ -1125,6 +1171,14 @@ public class GridNioServerWrapper {
     }
 
     /**
+     * @param connIdx Connection index to check.
+     * @return {@code true} if connection index is related to the channel create request\response.
+     */
+    static boolean isChannelConnIdx(int connIdx) {
+        return connIdx > MAX_CONN_PER_NODE;
+    }
+
+    /**
      * @param key The connection key to cleanup descriptors on local node.
      */
     private void cleanupLocalNodeRecoveryDescriptor(ConnectionKey key) {
@@ -1159,7 +1213,7 @@ public class GridNioServerWrapper {
      * @param rmtNodeId Remote node.
      * @param timeout Timeout for handshake.
      * @param sslMeta Session meta.
-     * @param msg {@link HandshakeMessage} or {@link HandshakeMessage2} to send.
+     * @param msg {@link HandshakeMessage} to send.
      * @return Handshake response.
      * @throws IgniteCheckedException If handshake failed or wasn't completed withing timeout.
      */
@@ -1171,21 +1225,15 @@ public class GridNioServerWrapper {
         GridSslMeta sslMeta,
         HandshakeMessage msg
     ) throws IgniteCheckedException {
-        HandshakeTimeoutObject timeoutObject = new HandshakeTimeoutObject(ch);
+        HandshakeTimeoutObject timeoutObj = new HandshakeTimeoutObject(ch);
 
-        handshakeTimeoutExecutorService.schedule(timeoutObject, timeout, TimeUnit.MILLISECONDS);
+        handshakeTimeoutExecutorService.schedule(timeoutObj, timeout, TimeUnit.MILLISECONDS);
 
         try {
-            return tcpHandshakeExecutor.tcpHandshake(ch, rmtNodeId, sslMeta, msg);
-        }
-        catch (IOException e) {
-            if (log.isDebugEnabled())
-                log.debug("Failed to read from channel: " + e);
-
-            throw new IgniteCheckedException("Failed to read from channel.", e);
+            return tcpHandshakeExecutor.tcpHandshake(ch, rmtNodeId, sslMeta, msg, stateProvider.getSpiContext());
         }
         finally {
-            if (!timeoutObject.cancel())
+            if (!timeoutObj.cancel())
                 throw handshakeTimeoutException();
         }
     }
@@ -1234,10 +1282,35 @@ public class GridNioServerWrapper {
     }
 
     /**
-     * @param commWorker New recovery and idle clients handler.
+     * Checks node message queue size and produce warning if message queue size exceeds the configured threshold.
+     *
+     * @param ses Node communication session.
+     * @param msgQueueSize Message queue size.
      */
-    public void communicationWorker(CommunicationWorker commWorker) {
-        this.commWorker = commWorker;
+    private void checkNodeQueueSize(GridNioSession ses, int msgQueueSize) {
+        if (msgQueueWarningSize > 0 && msgQueueSize > msgQueueWarningSize) {
+            long lastWarnTs = lastMsqQueueSizeWarningTs.get();
+
+            if (U.currentTimeMillis() > lastWarnTs + MIN_MSG_QUEUE_SIZE_WARN_FREQUENCY) {
+                if (lastMsqQueueSizeWarningTs.compareAndSet(lastWarnTs, U.currentTimeMillis())) {
+                    ConnectionKey id = ses.meta(CONN_IDX_META);
+                    if (id != null) {
+                        log.warning("Outbound message queue size for node exceeded configured " +
+                            "messageQueueWarningSize value, it may be caused by node failure or a network problems " +
+                            "[node=" + id.nodeId() + ", msqQueueSize=" + msgQueueSize + ']');
+                    }
+                }
+            }
+        }
+
+        checkClientQueueSize(ses, msgQueueSize);
+    }
+
+    /**
+     * @param connStateHnd New recovery and idle clients handler.
+     */
+    public void communicationConnectionStateHnd(CommunicationConnectionStateHandler connStateHnd) {
+        this.connStateHnd = connStateHnd;
     }
 
     /**

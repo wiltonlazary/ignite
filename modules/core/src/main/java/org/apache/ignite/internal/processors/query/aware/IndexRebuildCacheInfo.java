@@ -18,12 +18,10 @@
 package org.apache.ignite.internal.processors.query.aware;
 
 import java.io.Externalizable;
-import java.io.IOException;
-import java.io.ObjectInput;
-import java.io.ObjectOutput;
+import org.apache.ignite.internal.Order;
 import org.apache.ignite.internal.dto.IgniteDataTransferObject;
+import org.apache.ignite.internal.managers.indexing.IndexesRebuildTask;
 import org.apache.ignite.internal.util.typedef.internal.S;
-import org.apache.ignite.internal.util.typedef.internal.U;
 
 /**
  * Information about the cache for which index rebuilding was started.
@@ -34,7 +32,15 @@ public class IndexRebuildCacheInfo extends IgniteDataTransferObject {
     private static final long serialVersionUID = 0L;
 
     /** Cache name. */
-    private String cacheName;
+    @Order(0)
+    String cacheName;
+
+    /**
+     * {@code True} if index.bin recreating, {@code false} otherwise.
+     * @see IndexesRebuildTask
+     */
+    @Order(1)
+    boolean recreate;
 
     /**
      * Default constructor for {@link Externalizable}.
@@ -46,22 +52,11 @@ public class IndexRebuildCacheInfo extends IgniteDataTransferObject {
      * Constructor.
      *
      * @param cacheName Cache name.
+     * @param recreate {@code True} if index.bin recreating, {@code false} otherwise.
      */
-    public IndexRebuildCacheInfo(String cacheName) {
+    public IndexRebuildCacheInfo(String cacheName, boolean recreate) {
         this.cacheName = cacheName;
-    }
-
-    /** {@inheritDoc} */
-    @Override protected void writeExternalData(ObjectOutput out) throws IOException {
-        U.writeLongString(out, cacheName);
-    }
-
-    /** {@inheritDoc} */
-    @Override protected void readExternalData(
-        byte protoVer,
-        ObjectInput in
-    ) throws IOException, ClassNotFoundException {
-        cacheName = U.readLongString(in);
+        this.recreate = recreate;
     }
 
     /**
@@ -71,6 +66,11 @@ public class IndexRebuildCacheInfo extends IgniteDataTransferObject {
      */
     public String cacheName() {
         return cacheName;
+    }
+
+    /** @return {@code True} if index.bin recreating, {@code false} otherwise. */
+    public boolean recreate() {
+        return recreate;
     }
 
     /** {@inheritDoc} */

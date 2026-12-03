@@ -30,7 +30,6 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.atomic.AtomicReference;
-import org.apache.ignite.IgniteCacheRestartingException;
 import org.apache.ignite.IgniteCheckedException;
 import org.apache.ignite.IgniteLogger;
 import org.apache.ignite.cluster.ClusterNode;
@@ -38,7 +37,6 @@ import org.apache.ignite.internal.IgniteInternalFuture;
 import org.apache.ignite.internal.cluster.ClusterTopologyCheckedException;
 import org.apache.ignite.internal.cluster.ClusterTopologyServerNotFoundException;
 import org.apache.ignite.internal.processors.affinity.AffinityTopologyVersion;
-import org.apache.ignite.internal.processors.cache.CacheEntryPredicate;
 import org.apache.ignite.internal.processors.cache.CacheObject;
 import org.apache.ignite.internal.processors.cache.CacheStoppedException;
 import org.apache.ignite.internal.processors.cache.GridCacheCompoundIdentityFuture;
@@ -63,15 +61,12 @@ import org.apache.ignite.internal.util.future.GridEmbeddedFuture;
 import org.apache.ignite.internal.util.future.GridFutureAdapter;
 import org.apache.ignite.internal.util.tostring.GridToStringExclude;
 import org.apache.ignite.internal.util.tostring.GridToStringInclude;
-import org.apache.ignite.internal.util.typedef.C1;
 import org.apache.ignite.internal.util.typedef.C2;
-import org.apache.ignite.internal.util.typedef.CI1;
 import org.apache.ignite.internal.util.typedef.F;
 import org.apache.ignite.internal.util.typedef.internal.CU;
 import org.apache.ignite.internal.util.typedef.internal.S;
 import org.apache.ignite.internal.util.typedef.internal.U;
 import org.apache.ignite.lang.IgniteBiTuple;
-import org.apache.ignite.lang.IgniteInClosure;
 import org.apache.ignite.lang.IgniteUuid;
 import org.apache.ignite.transactions.TransactionDeadlockException;
 import org.apache.ignite.transactions.TransactionIsolation;
@@ -104,7 +99,7 @@ public final class GridNearLockFuture extends GridCacheCompoundIdentityFuture<Bo
 
     /** Lock owner thread. */
     @GridToStringInclude
-    private long threadId;
+    private final long threadId;
 
     /** Keys to lock. */
     @GridToStringInclude
@@ -117,7 +112,7 @@ public final class GridNearLockFuture extends GridCacheCompoundIdentityFuture<Bo
     private final GridCacheVersion lockVer;
 
     /** Read flag. */
-    private boolean read;
+    private final boolean read;
 
     /** Flag to return value. */
     private final boolean retval;
@@ -128,15 +123,21 @@ public final class GridNearLockFuture extends GridCacheCompoundIdentityFuture<Bo
     /** Timed out flag. */
     private volatile boolean timedOut;
 
+    /** Transaction lock timeout flag. */
+    private volatile boolean txLockTimedOut;
+
     /** Timeout object. */
     @GridToStringExclude
     private volatile LockTimeoutObject timeoutObj;
 
-    /** Lock timeout. */
+    /** Transaction timeout. */
     private final long timeout;
 
-    /** Filter. */
-    private final CacheEntryPredicate[] filter;
+    /** Lock wait timeout. */
+    private final long waitTimeout;
+
+    /** Time when the first primary batch starts, or zero before mapping. */
+    private long lockWaitStartTime;
 
     /** Transaction. */
     @GridToStringExclude
@@ -153,16 +154,22 @@ public final class GridNearLockFuture extends GridCacheCompoundIdentityFuture<Bo
 
     /** Keys locked so far. */
     @GridToStringExclude
-    private List<GridDistributedCacheEntry> entries;
+    private final List<GridDistributedCacheEntry> entries;
 
     /** TTL for create operation. */
-    private long createTtl;
+    private final long createTtl;
 
     /** TTL for read operation. */
-    private long accessTtl;
+    private final long accessTtl;
 
     /** Skip store flag. */
     private final boolean skipStore;
+
+    /** Skip read-through cache store flag. */
+    private final boolean skipReadThrough;
+
+    /** Handle binary in interceptor operation flag. */
+    private final boolean keepBinaryInInterceptor;
 
     /** Mappings to proceed. */
     @GridToStringExclude
@@ -183,11 +190,13 @@ public final class GridNearLockFuture extends GridCacheCompoundIdentityFuture<Bo
      * @param tx Transaction.
      * @param read Read flag.
      * @param retval Flag to return value or not.
-     * @param timeout Lock acquisition timeout.
+     * @param timeout Transaction timeout.
+     * @param waitTimeout Lock wait timeout.
      * @param createTtl TTL for create operation.
      * @param accessTtl TTL for read operation.
-     * @param filter Filter.
      * @param skipStore skipStore
+     * @param skipReadThrough Skip read-through cache store flag.
+     * @param keepBinaryInInterceptor Handle binary in interceptor operation flag.
      * @param keepBinary Keep binary flag.
      * @param recovery Recovery flag.
      */
@@ -198,17 +207,19 @@ public final class GridNearLockFuture extends GridCacheCompoundIdentityFuture<Bo
         boolean read,
         boolean retval,
         long timeout,
+        long waitTimeout,
         long createTtl,
         long accessTtl,
-        CacheEntryPredicate[] filter,
         boolean skipStore,
+        boolean skipReadThrough,
+        boolean keepBinaryInInterceptor,
         boolean keepBinary,
         boolean recovery
     ) {
         super(CU.boolReducer());
 
         assert keys != null;
-        assert (tx != null && timeout >= 0) || tx == null;
+        assert tx == null || timeout >= 0;
 
         this.cctx = cctx;
         this.keys = keys;
@@ -216,10 +227,12 @@ public final class GridNearLockFuture extends GridCacheCompoundIdentityFuture<Bo
         this.read = read;
         this.retval = retval;
         this.timeout = timeout;
+        this.waitTimeout = waitTimeout;
         this.createTtl = createTtl;
         this.accessTtl = accessTtl;
-        this.filter = filter;
         this.skipStore = skipStore;
+        this.skipReadThrough = skipReadThrough;
+        this.keepBinaryInInterceptor = keepBinaryInInterceptor;
         this.keepBinary = keepBinary;
         this.recovery = recovery;
 
@@ -316,7 +329,7 @@ public final class GridNearLockFuture extends GridCacheCompoundIdentityFuture<Bo
      */
     private boolean locked(GridCacheEntryEx cached) throws GridCacheEntryRemovedException {
         // Reentry-aware check (If filter failed, lock is failed).
-        return cached.lockedLocallyByIdOrThread(lockVer, threadId) && filter(cached);
+        return cached.lockedLocallyByIdOrThread(lockVer, threadId);
     }
 
     /**
@@ -364,7 +377,7 @@ public final class GridNearLockFuture extends GridCacheCompoundIdentityFuture<Bo
             if (log.isDebugEnabled())
                 log.debug("Failed to acquire lock with negative timeout: " + entry);
 
-            onFailed(false);
+            onFailed();
 
             return null;
         }
@@ -426,21 +439,11 @@ public final class GridNearLockFuture extends GridCacheCompoundIdentityFuture<Bo
         cctx.mvcc().recheckPendingLocks();
     }
 
-    /**
-     *
-     * @param dist {@code True} if need to distribute lock release.
-     */
-    private void onFailed(boolean dist) {
-        undoLocks(dist, true);
+    /** */
+    private void onFailed() {
+        undoLocks(false, true);
 
-        complete(false);
-    }
-
-    /**
-     * @param success Success flag.
-     */
-    public void complete(boolean success) {
-        onComplete(success, true);
+        onComplete(false, true);
     }
 
     /**
@@ -617,30 +620,6 @@ public final class GridNearLockFuture extends GridCacheCompoundIdentityFuture<Bo
     }
 
     /**
-     * @param cached Entry to check.
-     * @return {@code True} if filter passed.
-     */
-    private boolean filter(GridCacheEntryEx cached) {
-        try {
-            if (!cctx.isAll(cached, filter)) {
-                if (log.isDebugEnabled())
-                    log.debug("Filter didn't pass for entry (will fail lock): " + cached);
-
-                onFailed(true);
-
-                return false;
-            }
-
-            return true;
-        }
-        catch (IgniteCheckedException e) {
-            onError(e);
-
-            return false;
-        }
-    }
-
-    /**
      * Callback for whenever entry lock ownership changes.
      *
      * @param entry Entry whose lock ownership changed.
@@ -718,7 +697,7 @@ public final class GridNearLockFuture extends GridCacheCompoundIdentityFuture<Bo
             log.debug("Received onDone(..) callback [success=" + success + ", err=" + err + ", fut=" + this + ']');
 
         if (inTx() && cctx.tm().deadlockDetectionEnabled() &&
-            (this.err instanceof IgniteTxTimeoutCheckedException || timedOut))
+            (this.err instanceof IgniteTxTimeoutCheckedException || txLockTimedOut))
             return false;
 
         // If locks were not acquired yet, delay completion.
@@ -731,6 +710,9 @@ public final class GridNearLockFuture extends GridCacheCompoundIdentityFuture<Bo
         if (err != null)
             success = false;
 
+        if (!success && err == null && CU.isWaitTimeoutExpiresFirst(waitTimeout, timeout))
+            return onComplete(false, true, false);
+
         return onComplete(success, true);
     }
 
@@ -742,6 +724,18 @@ public final class GridNearLockFuture extends GridCacheCompoundIdentityFuture<Bo
      * @return {@code True} if complete by this operation.
      */
     private boolean onComplete(boolean success, boolean distribute) {
+        return onComplete(success, distribute, !success);
+    }
+
+    /**
+     * Completeness callback.
+     *
+     * @param success {@code True} if lock was acquired.
+     * @param distribute {@code True} if need to distribute lock removal in case of failure.
+     * @param rollback {@code True} if should rollback tx on failure.
+     * @return {@code True} if complete by this operation.
+     */
+    private boolean onComplete(boolean success, boolean distribute, boolean rollback) {
         if (log.isDebugEnabled()) {
             log.debug("Received onComplete(..) callback [success=" + success + ", distribute=" + distribute +
                 ", fut=" + this + ']');
@@ -750,13 +744,13 @@ public final class GridNearLockFuture extends GridCacheCompoundIdentityFuture<Bo
         if (!DONE_UPD.compareAndSet(this, 0, 1))
             return false;
 
-        if (!success)
+        if (!success && rollback)
             undoLocks(distribute, true);
 
         if (tx != null) {
             cctx.tm().txContext(tx);
 
-            if (success)
+            if (!rollback)
                 tx.clearLockFuture(this);
         }
 
@@ -783,16 +777,14 @@ public final class GridNearLockFuture extends GridCacheCompoundIdentityFuture<Bo
 
     /** {@inheritDoc} */
     @Override public String toString() {
-        Collection<String> futs = F.viewReadOnly(futures(), new C1<IgniteInternalFuture<?>, String>() {
-            @Override public String apply(IgniteInternalFuture<?> f) {
-                if (isMini(f)) {
-                    MiniFuture m = (MiniFuture)f;
+        Collection<String> futs = F.viewReadOnly(futures(), (IgniteInternalFuture<?> f) -> {
+            if (isMini(f)) {
+                MiniFuture m = (MiniFuture)f;
 
-                    return "[node=" + m.node().id() + ", loc=" + m.node().isLocal() + ", done=" + f.isDone() + "]";
-                }
-                else
-                    return "[loc=true, done=" + f.isDone() + "]";
+                return "[node=" + m.node().id() + ", loc=" + m.node().isLocal() + ", done=" + f.isDone() + "]";
             }
+            else
+                return "[loc=true, done=" + f.isDone() + "]";
         });
 
         return S.toString(GridNearLockFuture.class, this,
@@ -875,10 +867,7 @@ public final class GridNearLockFuture extends GridCacheCompoundIdentityFuture<Bo
 
         try {
             if (cctx.topology().stopping()) {
-                onDone(
-                    cctx.shared().cache().isCacheRestarting(cctx.name()) ?
-                        new IgniteCacheRestartingException(cctx.name()) :
-                        new CacheStoppedException(cctx.name()));
+                onDone(new CacheStoppedException(cctx.name()));
 
                 return;
             }
@@ -915,19 +904,17 @@ public final class GridNearLockFuture extends GridCacheCompoundIdentityFuture<Bo
                 markInitialized();
             }
             else {
-                fut.listen(new CI1<IgniteInternalFuture<AffinityTopologyVersion>>() {
-                    @Override public void apply(IgniteInternalFuture<AffinityTopologyVersion> fut) {
-                        try {
-                            fut.get();
+                fut.listen(() -> {
+                    try {
+                        fut.get();
 
-                            mapOnTopology(remap);
-                        }
-                        catch (IgniteCheckedException e) {
-                            onDone(e);
-                        }
-                        finally {
-                            cctx.shared().txContextReset();
-                        }
+                        mapOnTopology(remap);
+                    }
+                    catch (IgniteCheckedException e) {
+                        onDone(e);
+                    }
+                    finally {
+                        cctx.shared().txContextReset();
                     }
                 });
             }
@@ -1024,15 +1011,6 @@ public final class GridNearLockFuture extends GridCacheCompoundIdentityFuture<Bo
                             try {
                                 entry = cctx.near().entryExx(key, topVer);
 
-                                if (!cctx.isAll(entry, filter)) {
-                                    if (log.isDebugEnabled())
-                                        log.debug("Entry being locked did not pass filter (will not lock): " + entry);
-
-                                    onComplete(false, false);
-
-                                    return;
-                                }
-
                                 // Removed exception may be thrown here.
                                 GridCacheMvccCandidate cand = addEntry(
                                     topVer,
@@ -1111,10 +1089,11 @@ public final class GridNearLockFuture extends GridCacheCompoundIdentityFuture<Bo
                                                 read ? createTtl : -1L,
                                                 read ? accessTtl : -1L,
                                                 skipStore,
+                                                skipReadThrough,
+                                                keepBinaryInInterceptor,
                                                 keepBinary,
                                                 clientFirst,
                                                 true,
-                                                cctx.deploymentEnabled(),
                                                 inTx() ? tx.label() : null);
 
                                             mapping.request(req);
@@ -1128,9 +1107,8 @@ public final class GridNearLockFuture extends GridCacheCompoundIdentityFuture<Bo
                                         req.addKeyBytes(
                                             key,
                                             retval && dhtVer == null,
-                                            dhtVer,
-                                            // Include DHT version to match remote DHT entry.
-                                            cctx);
+                                            dhtVer); // Include DHT version to match remote DHT entry.
+
                                     }
 
                                     if (cand.reentry())
@@ -1221,8 +1199,20 @@ public final class GridNearLockFuture extends GridCacheCompoundIdentityFuture<Bo
         final Collection<KeyCacheObject> mappedKeys = map.distributedKeys();
         final ClusterNode node = map.node();
 
-        if (filter != null && filter.length != 0)
-            req.filter(filter, cctx);
+        long remainingWaitTimeout = waitTimeout;
+
+        if (waitTimeout > 0) {
+            long now = U.currentTimeMillis();
+
+            if (lockWaitStartTime == 0)
+                lockWaitStartTime = now;
+
+            long elapsed = now - lockWaitStartTime;
+
+            remainingWaitTimeout = elapsed < waitTimeout ? waitTimeout - elapsed : -1;
+        }
+
+        req.waitTimeout(remainingWaitTimeout);
 
         if (node.isLocal()) {
             req.miniId(-1);
@@ -1230,7 +1220,7 @@ public final class GridNearLockFuture extends GridCacheCompoundIdentityFuture<Bo
             if (log.isDebugEnabled())
                 log.debug("Before locally locking near request: " + req);
 
-            IgniteInternalFuture<GridNearLockResponse> fut = dht().lockAllAsync(cctx, cctx.localNode(), req, filter);
+            IgniteInternalFuture<GridNearLockResponse> fut = dht().lockAllAsync(cctx, cctx.localNode(), req);
 
             // Add new future.
             add(new GridEmbeddedFuture<>(
@@ -1257,6 +1247,9 @@ public final class GridNearLockFuture extends GridCacheCompoundIdentityFuture<Bo
 
                             return false;
                         }
+
+                        if (!res.lockAcquired())
+                            return false;
 
                         if (log.isDebugEnabled())
                             log.debug("Acquired lock for local DHT mapping [locId=" + cctx.nodeId() +
@@ -1296,8 +1289,8 @@ public final class GridNearLockFuture extends GridCacheCompoundIdentityFuture<Bo
                                         // returned value if any.
                                         entry.resetFromPrimary(newVal, lockVer, dhtVer, node.id(), topVer);
 
-                                        entry.readyNearLock(lockVer, mappedVer, res.committedVersions(),
-                                            res.rolledbackVersions(), res.pending());
+                                        entry.readyNearLock(lockVer, mappedVer, F.emptyIfNull(res.committedVersions()),
+                                            F.emptyIfNull(res.rolledbackVersions()), res.pending());
 
                                         if (inTx() && implicitTx() && tx.onePhaseCommit()) {
                                             boolean pass = res.filterResult(i);
@@ -1456,6 +1449,8 @@ public final class GridNearLockFuture extends GridCacheCompoundIdentityFuture<Bo
 
             timedOut = true;
 
+            txLockTimedOut = true;
+
             if (inTx()) {
                 if (cctx.tm().deadlockDetectionEnabled()) {
                     synchronized (GridNearLockFuture.this) {
@@ -1473,30 +1468,33 @@ public final class GridNearLockFuture extends GridCacheCompoundIdentityFuture<Bo
 
                     IgniteInternalFuture<TxDeadlock> fut = cctx.tm().detectDeadlock(tx, keys);
 
-                    fut.listen(new IgniteInClosure<IgniteInternalFuture<TxDeadlock>>() {
-                        @Override public void apply(IgniteInternalFuture<TxDeadlock> fut) {
-                            try {
-                                TxDeadlock deadlock = fut.get();
+                    fut.listen(() -> {
+                        try {
+                            TxDeadlock deadlock = fut.get();
 
-                                err = new IgniteTxTimeoutCheckedException("Failed to acquire lock within provided " +
-                                    "timeout for transaction [timeout=" + tx.timeout() + ", tx=" + CU.txString(tx) + ']',
-                                    deadlock != null ? new TransactionDeadlockException(deadlock.toString(cctx.shared())) :
-                                        null);
-                            }
-                            catch (IgniteCheckedException e) {
-                                err = e;
+                            err = new IgniteTxTimeoutCheckedException("Failed to acquire lock within provided " +
+                                "timeout for transaction [timeout=" + tx.timeout() + ", tx=" + CU.txString(tx) + ']',
+                                deadlock != null ? new TransactionDeadlockException(deadlock.toString(cctx.shared())) :
+                                    null);
+                        }
+                        catch (IgniteCheckedException e) {
+                            err = e;
 
-                                U.warn(log, "Failed to detect deadlock.", e);
-                            }
+                            U.warn(log, "Failed to detect deadlock.", e);
+                        }
 
-                            synchronized (LockTimeoutObject.this) {
-                                onComplete(false, true);
-                            }
+                        synchronized (LockTimeoutObject.this) {
+                            onComplete(false, true);
                         }
                     });
                 }
-                else
+                else {
                     err = tx.timeoutException();
+
+                    synchronized (this) {
+                        onComplete(false, true);
+                    }
+                }
             }
             else {
                 synchronized (this) {
@@ -1521,11 +1519,11 @@ public final class GridNearLockFuture extends GridCacheCompoundIdentityFuture<Bo
 
         /** Node ID. */
         @GridToStringExclude
-        private ClusterNode node;
+        private final ClusterNode node;
 
         /** Keys. */
         @GridToStringInclude(sensitive = true)
-        private Collection<KeyCacheObject> keys;
+        private final Collection<KeyCacheObject> keys;
 
         /** */
         private boolean rcvRes;
@@ -1557,13 +1555,6 @@ public final class GridNearLockFuture extends GridCacheCompoundIdentityFuture<Bo
          */
         public ClusterNode node() {
             return node;
-        }
-
-        /**
-         * @return Keys.
-         */
-        public Collection<KeyCacheObject> keys() {
-            return keys;
         }
 
         /**
@@ -1621,6 +1612,12 @@ public final class GridNearLockFuture extends GridCacheCompoundIdentityFuture<Bo
                 return;
             }
 
+            if (!res.lockAcquired()) {
+                onDone(false);
+
+                return;
+            }
+
             if (res.clientRemapVersion() != null) {
                 assert cctx.kernalContext().clientNode();
 
@@ -1646,19 +1643,17 @@ public final class GridNearLockFuture extends GridCacheCompoundIdentityFuture<Bo
 
                     if (!affFut.isDone()) {
                         // TODO FIXME https://ggsystems.atlassian.net/browse/GG-23288
-                        affFut.listen(new CI1<IgniteInternalFuture<?>>() {
-                            @Override public void apply(IgniteInternalFuture<?> fut) {
-                                try {
-                                    fut.get();
+                        affFut.listen(() -> {
+                            try {
+                                affFut.get();
 
-                                    remap();
-                                }
-                                catch (IgniteCheckedException e) {
-                                    onDone(e);
-                                }
-                                finally {
-                                    cctx.shared().txContextReset();
-                                }
+                                remap();
+                            }
+                            catch (IgniteCheckedException e) {
+                                onDone(e);
+                            }
+                            finally {
+                                cctx.shared().txContextReset();
                             }
                         });
                     }
@@ -1728,8 +1723,8 @@ public final class GridNearLockFuture extends GridCacheCompoundIdentityFuture<Bo
 
                         entry.readyNearLock(lockVer,
                             mappedVer,
-                            res.committedVersions(),
-                            res.rolledbackVersions(),
+                            F.emptyIfNull(res.committedVersions()),
+                            F.emptyIfNull(res.rolledbackVersions()),
                             res.pending());
 
                         if (retval) {

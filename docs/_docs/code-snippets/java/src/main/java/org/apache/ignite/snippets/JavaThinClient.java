@@ -25,6 +25,8 @@ import javax.cache.Cache;
 import javax.cache.event.CacheEntryEvent;
 import javax.cache.event.CacheEntryListenerException;
 import javax.cache.event.CacheEntryUpdatedListener;
+import javax.cache.processor.EntryProcessor;
+import javax.cache.processor.MutableEntry;
 import org.apache.ignite.Ignite;
 import org.apache.ignite.IgniteBinary;
 import org.apache.ignite.Ignition;
@@ -32,6 +34,8 @@ import org.apache.ignite.binary.BinaryObject;
 import org.apache.ignite.cache.CacheAtomicityMode;
 import org.apache.ignite.cache.CacheMode;
 import org.apache.ignite.cache.CacheWriteSynchronizationMode;
+import org.apache.ignite.cache.affinity.AffinityFunction;
+import org.apache.ignite.cache.affinity.rendezvous.RendezvousAffinityFunction;
 import org.apache.ignite.cache.query.ContinuousQuery;
 import org.apache.ignite.cache.query.FieldsQueryCursor;
 import org.apache.ignite.cache.query.Query;
@@ -39,6 +43,7 @@ import org.apache.ignite.cache.query.QueryCursor;
 import org.apache.ignite.cache.query.ScanQuery;
 import org.apache.ignite.cache.query.SqlFieldsQuery;
 import org.apache.ignite.client.ClientAddressFinder;
+import org.apache.ignite.client.ClientAffinityConfiguration;
 import org.apache.ignite.client.ClientAuthenticationException;
 import org.apache.ignite.client.ClientCache;
 import org.apache.ignite.client.ClientCacheConfiguration;
@@ -47,6 +52,8 @@ import org.apache.ignite.client.ClientClusterGroup;
 import org.apache.ignite.client.ClientConnectionException;
 import org.apache.ignite.client.ClientDisconnectListener;
 import org.apache.ignite.client.ClientException;
+import org.apache.ignite.client.ClientPartitionAwarenessMapper;
+import org.apache.ignite.client.ClientPartitionAwarenessMapperFactory;
 import org.apache.ignite.client.ClientTransaction;
 import org.apache.ignite.client.ClientTransactions;
 import org.apache.ignite.client.IgniteClient;
@@ -160,6 +167,7 @@ public class JavaThinClient {
         // tag::getOrCreateCache[]
         ClientCacheConfiguration cacheCfg = new ClientCacheConfiguration().setName("References")
                 .setCacheMode(CacheMode.REPLICATED)
+                .setAffinityConfiguration(new ClientAffinityConfiguration().setPartitions(64))
                 .setWriteSynchronizationMode(CacheWriteSynchronizationMode.FULL_SYNC);
 
         ClientCache<Integer, String> cache = client.getOrCreateCache(cacheCfg);
@@ -182,11 +190,12 @@ public class JavaThinClient {
         cache.put(101, "101");
 
         cache.removeAll(data.keySet());
-        assert cache.size() == 1;
+        long cacheSize = cache.sizeLong();
+        assert cacheSize == 1;
         assert "101".equals(cache.get(101));
 
         cache.removeAll();
-        assert 0 == cache.size();
+        assert cache.sizeLong() == 0;
         // end::key-value-operations[]
         System.out.println("done");
     }
@@ -331,12 +340,12 @@ public class JavaThinClient {
         try (IgniteClient igniteClient = Ignition.startClient(cfg)) {
 
             // getting the id of the first node
-            UUID nodeId = (UUID) igniteClient.query(new SqlFieldsQuery("SELECT * from NODES").setSchema("IGNITE"))
+            UUID nodeId = (UUID) igniteClient.query(new SqlFieldsQuery("SELECT * from NODES").setSchema("SYS"))
             .getAll().iterator().next().get(0);
 
             double cpu_load = (Double) igniteClient
             .query(new SqlFieldsQuery("select CUR_CPU_LOAD * 100 from NODE_METRICS where NODE_ID = ? ")
-            .setSchema("IGNITE").setArgs(nodeId.toString()))
+            .setSchema("SYS").setArgs(nodeId.toString()))
             .getAll().iterator().next().get(0);
 
             System.out.println("node's cpu load = " + cpu_load);
@@ -359,10 +368,39 @@ public class JavaThinClient {
         try (IgniteClient client = Ignition.startClient(cfg)) {
             ClientCache<Integer, String> cache = client.cache("myCache");
             // Put, get or remove data from the cache...
+
+            // Route the scan query to a node that owns the specified partition.
+            ScanQuery<Integer, String> scanQuery = new ScanQuery<Integer, String>().setPartition(0);
+
+            cache.query(scanQuery);
         } catch (ClientException e) {
             System.err.println(e.getMessage());
         }
         //end::partition-awareness[]
+    }
+
+    void partitionAwarenessWithCustomMapper() throws Exception {
+        //tag::partition-awareness-with-mapper[]
+        // Partition awarenes is enabled by default since Apache Ignite 2.11 release.
+        ClientConfiguration cfg = new ClientConfiguration()
+            .setAddresses("node1_address:10800", "node2_address:10800", "node3_address:10800")
+            .setPartitionAwarenessMapperFactory(new ClientPartitionAwarenessMapperFactory() {
+                /** {@inheritDoc} */
+                @Override public ClientPartitionAwarenessMapper create(String cacheName, int partitions) {
+                    AffinityFunction aff = new RendezvousAffinityFunction(false, partitions);
+
+                    return aff::partition;
+                }
+            });
+
+        try (IgniteClient client = Ignition.startClient(cfg)) {
+            ClientCache<Integer, String> cache = client.cache("partitioned_custom_affinity_cache");
+            // Put, get or remove data from the cache, partition awarenes will be enabled.
+        }
+        catch (ClientException e) {
+            System.err.println(e.getMessage());
+        }
+        //end::partition-awareness-with-mapper[]
     }
 
     private String[] fetchServerAddresses() {
@@ -458,6 +496,9 @@ public class JavaThinClient {
 
         IgniteClientFuture<String> getFut = cache.getAsync(1);
         getFut.thenAccept(val -> System.out.println(val)); // Non-blocking continuation.
+
+        IgniteClientFuture<Long> sizeFut = cache.sizeLongAsync();
+        sizeFut.thenAccept(size -> System.out.println("Cache size: " + size));
         //end::async-api[]
     }
 
@@ -494,4 +535,24 @@ public class JavaThinClient {
     private static interface MyService {
         public void myServiceMethod();
     }
+
+    void entryProcessor() throws Exception {
+        ClientConfiguration clientCfg = new ClientConfiguration().setAddresses("127.0.0.1:10800");
+
+        try (IgniteClient client = Ignition.startClient(clientCfg)) {
+            //tag::entry-processor[]
+            ClientCache<Integer, Integer> cache = client.getOrCreateCache("myCache");
+            cache.invoke(0, new IncrementProcessor());
+            //end::entry-processor[]
+        }
+    }
+
+    //tag::entry-processor-class[]
+    public class IncrementProcessor implements EntryProcessor<Integer, Integer, Integer> {
+        @Override public Integer process(MutableEntry<Integer, Integer> entry, Object... arguments) {
+            entry.setValue(entry.getValue() == null ? 1 : entry.getValue() + 1);
+            return entry.getValue();
+        }
+    }
+    //end::entry-processor-class[]
 }

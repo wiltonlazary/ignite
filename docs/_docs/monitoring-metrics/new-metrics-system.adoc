@@ -12,17 +12,16 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-= New Metrics System
+= Metrics System
 
 :javaFile: {javaCodeDir}/ConfiguringMetrics.java
 
 == Overview
 
-Ignite 2.8 introduced a new mechanism for collecting metrics, which is intended to replace the link:monitoring-metrics/metrics[legacy metrics system].
-This section explains the new system and how you can use it to monitor your cluster.
-//the types of metrics and how to export them, but first let's explore the basic concepts of the new metrics mechanism in Ignite.
+This section explains the metrics system and how you can use it to monitor your cluster.
+//the types of metrics and how to export them, but first let's explore the basic concepts of the metrics mechanism in Ignite.
 
-Let's explore the basic concepts of the new metrics system in Ignite.
+Let's explore the basic concepts of the metrics system in Ignite.
 First, there are different metrics.
 Each metric has a name and a return value.
 The return value can be a simple value like `String`, `long`, or `double`, or can represent a Java object.
@@ -30,39 +29,40 @@ Some metrics represent <<histograms>>.
 
 And then there are different ways to export the metrics — what we call _exporters_.
 To put it another way, the exporter are different ways you can access the metrics.
-Each exporter always gives access to all available metrics.
+Unless an export filter is configured, each exporter gives access to all available metrics.
 
 Ignite includes the following exporters:
 
-* JMX
+* JMX (default)
 * SQL Views
 * Log files
 * OpenCensus
 
 You can create a custom exporter by implementing the javadoc:org.apache.ignite.spi.metric.MetricExporterSpi[] interface.
 
+== Metric Registries [[registry]]
 
-== Metric Registers
+Metrics are grouped into categories (called _registries_).
+Each registry has a name.
+The full name of a specific metric within the registry consists of the registry name followed by a dot, followed by the name of the metric: `<registry_name>.<metric_name>`.
+For example, the registry for data storage metrics is called `io.datastorage`.
+The metric that returns the storage size is called `io.datastorage.StorageSize`.
 
-Metrics are grouped into categories (called _registers_).
-Each register has a name.
-The full name of a specific metric within the register consists of the register name followed by a dot, followed by the name of the metric: `<register_name>.<metric_name>`.
-For example, the register for data storage metrics is called `io.datastorage`.
-The metric that return the storage size is called `io.datastorage.StorageSize`.
-
-The list of all registers and the metrics  they contain are described link:monitoring-metrics/new-metrics[here].
+The list of all registries and the metrics they contain are described link:monitoring-metrics/new-metrics[here].
 
 == Metric Exporters
 
-If you want to enable metrics, configure one or multiple metric exporters in the node configuration.
-This is a node-specific configuration, which means it enables metrics only on the node where it is specified.
+Metrics are collected regardless of the exporters configured; exporters only define how the metrics are exposed.
+By default, a node registers the JMX exporter and, if an SQL engine module is on the classpath, the `SYS.METRICS` view.
+To change the set of exporters, configure them in the node configuration.
+This is a node-specific configuration, which means it affects only the node where it is specified.
 
 [tabs]
 --
 tab:XML[]
 [source, xml]
 ----
-include::code-snippets/xml/metrics.xml[tags=ignite-config;!discovery, indent=0]
+include::code-snippets/xml/metrics.xml[tags=ignite-config;!discovery;!opencensus-exporter, indent=0]
 ----
 
 tab:Java[]
@@ -78,7 +78,6 @@ tab:C++[unsupported]
 --
 
 The following sections describe the exporters available in Ignite by default.
-
 
 === JMX
 
@@ -97,10 +96,77 @@ tab:C#/.NET[]
 tab:C++[unsupported]
 --
 
+[NOTE]
+====
+This exporter is enabled by default if nothing is set with `IgniteConfiguration.setMetricExporterSpi(...)`.
+====
+
+[tabs]
+--
+tab:Java[]
+[source, java]
+----
+include::{javaFile}[tags=disable-default-jmx-exporter, indent=0]
+----
+
+tab:C#/.NET[]
+
+tab:C++[unsupported]
+--
+
+==== Enabling Remote JMX Access
+
+Ignite registers its MBeans in the platform MBean server of the node process, so a local JMX client, such as JConsole
+running on the same host, needs no additional configuration.
+To connect from another host, enable remote JMX with the standard JVM options.
+For `ignite.sh`, add them to the `JVM_OPTS` environment variable; for a node embedded into an application, pass them to
+the JVM of the application.
+For example:
+
+[source,shell]
+----
+export JVM_OPTS="$JVM_OPTS -Dcom.sun.management.jmxremote -Dcom.sun.management.jmxremote.port=<port> \
+-Dcom.sun.management.jmxremote.authenticate=false -Dcom.sun.management.jmxremote.ssl=false"
+----
+
+// link:monitoring-metrics/configuring-metrics[Configuring Metrics]
+
+==== Understanding MBean's ObjectName
+
+Every JMX Mbean has an https://docs.oracle.com/en/java/javase/11/docs/api/java.management/javax/management/ObjectName.html[ObjectName,window=_blank].
+The ObjectName is used to identify the bean.
+The ObjectName consists of a domain and a list of key properties, and can be represented as a string as follows:
+
+   domain: key1 = value1 , key2 = value2
+
+All Ignite MBeans have the same domain: `org.apache`. The key properties are:
+
+* `clsLdr` - the hash code of the class loader that loaded Ignite, as a hex string. Present by default; omitted if you
+set the `IGNITE_MBEAN_APPEND_CLASS_LOADER_ID` system property to `false`.
+* `jvmId` - the name of the JVM (`<pid>@<host>`). Present only if the `IGNITE_MBEAN_APPEND_JVM_ID` system property is
+set to `true`.
+* `igniteInstanceName` - the instance name of the node. Present only if the node has one.
+* `group` and `name` - for a metric register, `group` is the part of the register name before the first dot and `name`
+is the rest. Registers without a dot in the name, such as `tx`, have no `group` property.
+
+For example, the `io.discovery` and `tx` registers are exposed as:
+
+    org.apache:clsLdr=5ffd2b27,group=io,name=discovery
+    org.apache:clsLdr=5ffd2b27,name=tx
+
+The MBean ObjectName can be used to identify the bean in UI tools like JConsole.
+For example, JConsole displays MBeans in a tree-like structure where beans are grouped by domain and then by the key
+properties in the order listed above:
+
+image::images/jconsole.png[]
+
+{sp}+
 
 === SQL View
 
-`org.apache.ignite.spi.metric.sql.SqlViewMetricExporterSpi` exposes metrics via the `SYS.METRICS` view.
+The `SYS.METRICS` view is registered automatically on every node that has an SQL engine module (`ignite-indexing` or
+`ignite-calcite`) on the classpath.
+It does not need to be configured and cannot be filtered.
 Each metric is displayed as a single record.
 You can use any supported SQL tool to view the metrics:
 
@@ -116,31 +182,9 @@ You can use any supported SQL tool to view the metrics:
 | cache.myCache.QueryFailed         | 0                              |
 | cache.myCache.EstimatedRebalancingKeys | 0                         |
 | cache.myCache.CacheEvictions      | 0                              |
-| cache.myCache.CommitTime          | [J@2eb66498                    |
+| cache.myCache.CommitTime          | [0, 0, 0, 0, 0, 0]             |
 ....
 ----
-
-This is how you can configure the SQL View exporter:
-
-[tabs]
---
-tab:XML[]
-[source, xml]
-----
-include::code-snippets/xml/metrics.xml[tags=!*;ignite-config;sql-exporter, indent=0]
-----
-
-tab:Java[]
-
-[source, java]
-----
-include::{javaFile}[tags=sql-exporter, indent=0]
-----
-
-tab:C#/.NET[]
-
-tab:C++[unsupported]
---
 
 === Log
 
@@ -154,7 +198,6 @@ tab:XML[]
 ----
 include::code-snippets/xml/metrics.xml[tags=!*;ignite-config;log-exporter, indent=0]
 ----
-
 
 tab:Java[]
 
@@ -179,7 +222,6 @@ To use the OpenCensus exporter:
 . Add `org.apache.ignite.spi.metric.opencensus.OpenCensusMetricExporterSpi` to the list of exporters in the node configuration.
 . Configure OpenCensus StatsCollector to export to a specific system. See link:{githubUrl}/examples/src/main/java/org/apache/ignite/examples/opencensus/OpenCensusMetricsExporterExample.java[OpenCensusMetricsExporterExample.java] for an example and OpenCensus documentation for additional information.
 
-
 Configuration parameters:
 
 * `filter` - predicate that filters metrics.
@@ -188,14 +230,12 @@ Configuration parameters:
 * `sendNodeId` - if enabled, a tag with the Ignite node id is added to each metric.
 * `sendConsistentId` - if enabled, a tag with the Ignite node consistent id is added to each metric.
 
-
-
-
 == Histograms
 
-The metrics that represent histograms are available in the JMX exporter only.
-Histogram metrics are exported as a set of values where each value corresponds to a specific bucket and is available through a separate JMX bean attribute.
-The attribute names of a histogram metric have the following format:
+Histogram metrics are available through every exporter, but the format differs.
+
+The JMX exporter, the OpenCensus exporter, and the `control.sh --metric` command expose each bucket as a separate value.
+The names of the buckets have the following format:
 
 ```
 {metric_name}_{low_bound}_{high_bound}
@@ -207,12 +247,236 @@ where
 * `{low_bound}` - start of the bound. `0` for the first bound.
 * `{high_bound}` - end of the bound. `inf` for the last bound.
 
-
-Example of the metric names if the bounds are [10,100]:
+Example of the bucket names if the bounds are [10,100]:
 
 * `histogram_0_10` - less than 10.
 * `histogram_10_100` - between 10 and 100.
 * `histogram_100_inf` - more than 100.
 
+The `SYS.METRICS` system view and the log exporter report the whole histogram as a single value: an array of bucket
+counters, for example `[3, 15, 2]`. Bucket bounds are not exposed there yet, so to see them read the same metric through
+JMX, the OpenCensus exporter, or `control.sh --metric`, where every bucket name carries its bounds.
 
+== Common Monitoring Tasks
+=== Monitoring the Amount of Data
 
+If you do not use link:persistence/native-persistence[Native persistence] (i.e., all your data is kept in memory), you would want to monitor RAM usage.
+If you use Native persistence, in addition to RAM, you should monitor the size of the data storage on disk.
+
+The size of the data loaded into a node is available at different levels of aggregation. You can monitor for:
+
+* The total size of the data the node keeps on disk or in RAM. This amount is the sum of the size of each configured data region (in the simplest case, only the default data region) plus the sizes of the system data regions.
+* The size of a specific link:memory-configuration/data-regions[data region] on that node. The data region size is the sum of the sizes of all cache groups.
+* The size of a specific cache/cache group on that node, including the backup partitions.
+
+==== Allocated Space vs. Actual Size of Data
+
+There is no way to get the exact size of the data (neither in RAM nor on disk). Instead, there are two ways to estimate it.
+
+You can get the size of the space _allocated_ for storing the data.
+(The "space" here refers either to the space in RAM or on disk depending on whether you use Native persistence or not.)
+Space is allocated when the size of the storage gets full and more entries need to be added.
+However, when you remove entries from caches, the space is not deallocated.
+It is reused when new entries need to be added to the storage on subsequent write operations. Therefore, the allocated size does not decrease when you remove entries from the caches.
+The allocated size is available at the level of data storage, data region, and cache group metrics.
+The metric is called `TotalAllocatedSize`.
+
+For link:memory-configuration/data-regions[data region] metrics, Ignite also exposes the `SizeUsedByData` metric.
+It estimates how many bytes are currently occupied by data in the region.
+The metric is calculated as `(TotalAllocatedPages - EmptyDataPages) * pageSize * PagesFillFactor`. `PagesFillFactor` is the average ratio of data bytes to page size in non-empty data pages.
+Use `SizeUsedByData` when you need a more direct estimate of how much data is stored in the region, and use `TotalAllocatedSize` when you need to monitor how much space has already been allocated for that region.
+
+Add up the estimated size of all data regions to get the estimated total amount of data on the node.
+
+:allocsize_note: Note that when Native persistence is disabled, this metric shows the total size of the allocated space in RAM.
+
+==== Monitoring RAM Memory Usage
+The amount of data in RAM can be monitored for each data region through the following metrics:
+
+* `PagesFillFactor` - The average size of data in pages as a ratio of the page size. When Native persistence is enabled, this metric is applicable only to the persistent storage (i.e. pages on disk).
+* `TotalUsedPages` - The number of data pages that are currently in use. When Native persistence is enabled, this metric is applicable only to the persistent storage (i.e. pages on disk).
+* `PhysicalMemoryPages` - The number of the allocated pages in RAM.
+* `PhysicalMemorySize` - The size of the allocated space in RAM in bytes.
+
+The metrics belong to the `io.dataregion.{data_region_name}` register, see link:monitoring-metrics/new-metrics#data-region-io[Data Region IO].
+
+If you have multiple data regions, add up the sizes of all data regions to get the total size of the data on the node.
+
+==== Monitoring Storage Size
+
+Persistent storage, when enabled, saves all application data on disk.
+The total amount of data each node keeps on disk consists of the persistent storage (application data), the link:persistence/native-persistence#write-ahead-log[WAL files], and link:persistence/native-persistence#wal-archive[WAL Archive] files.
+
+===== Persistent Storage Size
+To monitor the size of the persistent storage on disk, use the following metrics:
+
+* `TotalAllocatedSize` - The size of the space allocated on disk for the entire data storage (in bytes). {allocsize_note}
+* `WalTotalSize` - Total size of the WAL files in bytes, including the WAL archive files.
+* `WalArchiveSegments` - The number of WAL segments in the archive.
+
+The metrics belong to the `io.datastorage` register, see link:monitoring-metrics/new-metrics#data-storage[Data Storage].
+
+[NOTE]
+====
+The `io.datastorage` register is collected only when persistence metrics are enabled in the
+link:monitoring-metrics/configuring-metrics#enabling-persistence-related-metrics[data storage configuration]; otherwise
+its metrics report zero, except `LastArchivedSegment`, which reports `-1`.
+====
+
+===== Data Region Size
+
+`PagesFillFactor` requires data region metrics to be enabled in the
+link:monitoring-metrics/configuring-metrics#enabling-data-region-metrics[data region configuration], and so do
+`PhysicalMemoryPages` and `PhysicalMemorySize` for regions with persistence enabled; the other metrics listed below are
+always collected.
+
+The size of the data region on a node comprises the size of all partitions (including backup partitions) that this node owns for all caches in that data region.
+
+* `TotalAllocatedSize` - The size of the space allocated for this data region (in bytes). {allocsize_note}
+* `SizeUsedByData` - The estimated number of bytes occupied by data in this data region, taking into account free space inside non-empty pages.
+* `PagesFillFactor` - The average amount of data in non-empty pages as a ratio of the page size.
+* `TotalUsedPages` - The number of data pages that are currently in use.
+* `PhysicalMemoryPages` - The number of data pages in this data region held in RAM.
+* `PhysicalMemorySize` - The size of the allocated space in RAM in bytes.
+
+The metrics belong to the `io.dataregion.{data_region_name}` register, see link:monitoring-metrics/new-metrics#data-region-io[Data Region IO].
+
+===== Cache Group Size
+
+If you don't use link:configuring-caches/cache-groups[cache groups], each cache will be its own group.
+
+* `TotalAllocatedSize` - The amount of space allocated for the cache group on this node.
+
+The metrics belong to the `cacheGroups.{group_name}` register, see link:monitoring-metrics/new-metrics#cache-groups[Cache Groups].
+
+=== Monitoring Checkpointing Operations
+Checkpointing may slow down cluster operations.
+You may want to monitor how much time each checkpoint operation takes, so that you can tune the properties that affect checkpointing.
+You may also want to monitor the disk performance to see if the slow-down is caused by external reasons.
+
+See link:persistence/persistence-tuning#pages-writes-throttling[Pages Writes Throttling] and link:persistence/persistence-tuning#adjusting-checkpointing-buffer-size[Checkpointing Buffer Size] for performance tips.
+
+* `DirtyPages` - The number of pages in memory that have been changed but not yet synchronized to disk. Those will be written to disk during next checkpoint.
+* `LastCheckpointDuration` - The time in milliseconds it took to create the last checkpoint.
+* `CheckpointBufferSize` - The size of the checkpointing buffer.
+
+The metrics belong to the `io.datastorage` register, see link:monitoring-metrics/new-metrics#data-storage[Data Storage];
+they require persistence metrics to be enabled in the
+link:monitoring-metrics/configuring-metrics#enabling-persistence-related-metrics[data storage configuration].
+`DirtyPages` and `CheckpointBufferSize` are summed over data regions, so they also require
+link:monitoring-metrics/configuring-metrics#enabling-data-region-metrics[data region metrics] to be enabled.
+
+=== Monitoring Rebalancing
+link:data-rebalancing[Rebalancing] is the process of moving partitions between the cluster nodes so that the data is always distributed in a balanced manner. Rebalancing is triggered when a new node joins, or an existing node leaves the cluster.
+
+If you have multiple caches, they will be rebalanced sequentially.
+There are several metrics that you can use to monitor the progress of the rebalancing process for a specific cache.
+
+* `RebalancingStartTime` - The time the first partition demand message was sent. If there are no messages to send, the rebalancing time will be undefined. Belongs to the `cacheGroups.{group_name}` register, see link:monitoring-metrics/new-metrics#cache-groups[Cache Groups].
+* `RebalancingKeysRate`, `RebalancingBytesRate`, `EstimatedRebalancingKeys`, `RebalancedKeys` - Rebalancing progress of a cache, see link:monitoring-metrics/new-metrics#caches[Caches].
+* `EstimatedRebalancingFinishTime` and `KeysToRebalanceLeft` - Available only through the `CacheMetrics` Java API (`IgniteCache.metrics()`); the latter equals `EstimatedRebalancingKeys - RebalancedKeys`.
+
+=== Monitoring Topology
+Topology refers to the set of nodes in a cluster. There are a number of metrics that expose the information about the topology of the cluster. If the topology changes too frequently or has a size that is different from what you expect, you may want to look into whether there are network problems.
+
+* `TotalServerNodes` - The number of server nodes in the cluster.
+* `TotalClientNodes` - The number of client nodes in the cluster.
+* `TotalBaselineNodes` - The number of nodes that are registered in the
+link:clustering/baseline-topology[baseline topology]. When a node goes down, it remains registered in the baseline
+topology and you need to remove it manually, unless
+link:clustering/baseline-topology#baseline-topology-autoadjustment[baseline topology autoadjustment] is enabled (the
+default for in-memory clusters).
+* `ActiveBaselineNodes` - The number of nodes that are currently active in the baseline topology.
+
+The metrics belong to the `cluster` register, see link:monitoring-metrics/new-metrics#cluster[Cluster].
+
+* `Coordinator` - The node ID of the current coordinator node (`io.discovery` register, see link:monitoring-metrics/new-metrics#discovery-io[Discovery IO]).
+* `currentCoordinatorFormatted` - Detailed information about the coordinator node (`ignite` register, see link:monitoring-metrics/new-metrics#node[Node]), for example:
+
+....
+TcpDiscoveryNode [id=e07ad289-ff5b-4a73-b3d4-d323a661b6d4,
+consistentId=fa65ff2b-e7e2-4367-96d9-fd0915529c25,
+addrs=[0:0:0:0:0:0:0:1%lo, 127.0.0.1, 172.25.4.200],
+sockAddrs=[mymachine.local/172.25.4.200:47500,
+/0:0:0:0:0:0:0:1%lo:47500, /127.0.0.1:47500], discPort=47500,
+order=2, intOrder=2, lastExchangeTime=1568187777249, loc=false,
+ver=8.7.5#20190520-sha1:d159cd7a, isClient=false]
+....
+
+=== Monitoring Caches
+
+See the new metric system, link:monitoring-metrics/new-metrics#caches[Cache metrics].
+
+==== Monitoring Build and Rebuild Indexes
+
+To get an estimate on how long it takes to rebuild cache indexes, you can use one of the metrics listed below:
+
+. `IsIndexRebuildInProgress` - tells whether indexes are being rebuilt at the moment;
+. `IndexBuildCountPartitionsLeft` - gives the remaining number of partitions (by cache group) for indexes to rebuild.
+
+Note that the `IndexBuildCountPartitionsLeft` metric allows to estimate only an approximate number of indexes left to rebuild.
+For a more accurate estimate, use the `IndexRebuildKeyProcessed` cache metric:
+
+* Use `IsIndexRebuildInProgress` to know whether the indexes are being rebuilt for the cache.
+
+* Use `IndexRebuildKeyProcessed` to know the number of keys with rebuilt indexes. If the rebuilding is in progress, it gives a number of keys with indexes being rebuilt at the current moment. Otherwise, it gives a total number of the of keys with rebuilt indexes. The values are reset before the start of each rebuilding.
+
+=== Monitoring Transactions
+The commit and rollback counters are updated only on the node that started the transaction, no matter how many nodes
+store the affected keys, so the sum of `txCommits` over all nodes, including client nodes, is the number of
+transactions committed in the cluster.
+
+* `LockedKeysNumber` - The number of keys locked on the node.
+* `TransactionsCommittedNumber` - The number of transactions that have been committed on the node. Exposed as `txCommits` in the `tx` register.
+* `TransactionsRolledBackNumber` - The number of transactions that were rolled back. Exposed as `txRollbacks` in the `tx` register.
+* `OwnerTransactionsNumber` - The number of transactions initiated on the node.
+* `TransactionsHoldingLockNumber` - The number of open transactions that hold a lock on at least one key on the node.
+
+The metrics belong to the `tx` register, see link:monitoring-metrics/new-metrics#transactions[Transactions].
+
+=== Monitoring Snapshots
+
+* `LastSnapshotStartTime` - The system time of the last cluster snapshot request start time on this node.
+* `LastSnapshotEndTime` - The system time of the last cluster snapshot request end time on this node.
+* `LastSnapshotName` - The name of last started cluster snapshot request on this node.
+* `LastSnapshotErrorMessage` - The error message of last started cluster snapshot request which fail with an error. This value will be empty if last snapshot request has been completed successfully.
+* `LastRequestId` - The ID of the last started snapshot operation.
+* `LocalSnapshotNames` - The list of names of all snapshots currently saved on the local node with respect to the configured via IgniteConfiguration snapshot working path.
+* `CurrentSnapshotTotalSize` - Estimated size of current cluster snapshot in bytes on this node. The value may grow during snapshot creation.
+* `CurrentSnapshotProcessedSize` - Processed size of current cluster snapshot in bytes on this node.
+
+The metrics belong to the `snapshot` register, see link:monitoring-metrics/new-metrics#snapshot[Snapshot].
+
+=== Monitoring Client Connections
+Metrics related to JDBC/ODBC or thin client connections.
+
+* `ActiveSessionsCount`, `thin.ActiveSessions`, `jdbc.ActiveSessions`, `odbc.ActiveSessions` - The number of active connections, total and per client type (`client.connector` register, see link:monitoring-metrics/new-metrics#ignite-thin-client-connector[Ignite Thin Client Connector]).
+* `MaxRunningComputeTasksPerConnection` - The maximum number of running user compute tasks per thin client connection over the configured time interval. The interval is 60 seconds by default and can be changed with `control.sh --metric --configure-max-value` (see link:tools/control-script#metric-configure-command[Metric configure command]). Set it longer than the polling period of your monitoring system, so peaks between polls are not missed (`client.connector` register, see link:monitoring-metrics/new-metrics#ignite-thin-client-connector[Ignite Thin Client Connector]).
+* The link:monitoring-metrics/system-views#client_connections[CLIENT_CONNECTIONS] system view lists every connection with its user, addresses and the current number of active user compute tasks.
+* `Connections` - Attribute of the `ClientProcessorMXBean` MBean, not available in the metric registers. A list of strings, each string containing information about a connection:
+
+....
+JdbcClient [id=4294967297, user=<anonymous>,
+rmtAddr=127.0.0.1:39264, locAddr=127.0.0.1:10800]
+....
+
+=== Monitoring Message Queues
+When thread pools queues' are growing, it means that the node cannot keep up with the load, or there was an error while processing messages in the queue.
+Continuous growth of the queue size can lead to OOM errors.
+
+==== Communication Message Queue
+The queue of outgoing communication messages contains communication messages that are waiting to be sent to other nodes.
+If the size is growing, it means there is a problem.
+
+* `OutboundMessagesQueueSize` - The size of the queue of outgoing communication messages.
+
+The metrics belong to the `io.communication` register, see link:monitoring-metrics/new-metrics#communication-io[Communication IO].
+
+==== Discovery Messages Queue
+
+The queue of discovery messages.
+
+* `MessageWorkerQueueSize` - The size of the queue of discovery messages that are waiting to be sent to other nodes.
+* `AvgMessageProcessingTime` - Average message processing time. Attribute of the `TcpDiscoverySpiMBean` MBean, not available in the metric registers.
+
+The metrics belong to the `io.discovery` register, see link:monitoring-metrics/new-metrics#discovery-io[Discovery IO].

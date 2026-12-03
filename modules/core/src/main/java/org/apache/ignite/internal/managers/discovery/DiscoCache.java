@@ -63,9 +63,6 @@ public class DiscoCache {
     /** All server nodes. */
     private final List<ClusterNode> srvNodes;
 
-    /** Daemon nodes. */
-    private final List<ClusterNode> daemonNodes;
-
     /** Baseline nodes. */
     private final List<? extends BaselineNode> baselineNodes;
 
@@ -100,9 +97,6 @@ public class DiscoCache {
     final Map<UUID, Short> nodeIdToConsIdx;
 
     /** */
-    final Map<Short, UUID> consIdxToNodeId;
-
-    /** */
     private final P1<BaselineNode> aliveBaselineNodePred;
 
     /** */
@@ -115,7 +109,6 @@ public class DiscoCache {
      * @param rmtNodes Remote nodes.
      * @param allNodes All nodes.
      * @param srvNodes Server nodes.
-     * @param daemonNodes Daemon nodes.
      * @param rmtNodesWithCaches Remote nodes with at least one cache configured.
      * @param baselineNodes Baseline nodes or {@code null} if baseline was not set.
      * @param allCacheNodes Cache nodes by cache name.
@@ -123,7 +116,6 @@ public class DiscoCache {
      * @param nodeMap Node map.
      * @param alives0 Alive nodes.
      * @param nodeIdToConsIdx Node ID to consistent ID mapping.
-     * @param consIdxToNodeId Consistent ID to node ID mapping.
      * @param minNodeVer Minimum node version.
      */
     DiscoCache(
@@ -133,7 +125,6 @@ public class DiscoCache {
         List<ClusterNode> rmtNodes,
         List<ClusterNode> allNodes,
         List<ClusterNode> srvNodes,
-        List<ClusterNode> daemonNodes,
         List<ClusterNode> rmtNodesWithCaches,
         @Nullable List<? extends BaselineNode> baselineNodes,
         Map<Integer, List<ClusterNode>> allCacheNodes,
@@ -141,7 +132,6 @@ public class DiscoCache {
         Map<UUID, ClusterNode> nodeMap,
         Set<UUID> alives0,
         @Nullable Map<UUID, Short> nodeIdToConsIdx,
-        @Nullable Map<Short, UUID> consIdxToNodeId,
         IgniteProductVersion minNodeVer,
         IgniteProductVersion minSrvNodeVer
     ) {
@@ -151,7 +141,6 @@ public class DiscoCache {
         this.rmtNodes = rmtNodes;
         this.allNodes = allNodes;
         this.srvNodes = srvNodes;
-        this.daemonNodes = daemonNodes;
         this.rmtNodesWithCaches = rmtNodesWithCaches;
         this.baselineNodes = baselineNodes;
         this.allCacheNodes = allCacheNodes;
@@ -161,7 +150,6 @@ public class DiscoCache {
         this.minNodeVer = minNodeVer;
         this.minSrvNodeVer = minSrvNodeVer;
         this.nodeIdToConsIdx = nodeIdToConsIdx;
-        this.consIdxToNodeId = consIdxToNodeId;
 
         aliveBaselineNodePred = new P1<BaselineNode>() {
             @Override public boolean apply(BaselineNode node) {
@@ -241,19 +229,9 @@ public class DiscoCache {
         return srvNodes;
     }
 
-    /** @return Daemon nodes. */
-    public List<ClusterNode> daemonNodes() {
-        return daemonNodes;
-    }
-
     /** @return Consistent id map UUID -> Short (compacted consistent id). */
     public Map<UUID, Short> consistentIdMap() {
         return nodeIdToConsIdx;
-    }
-
-    /** @return Consistent id map Short (compacted consistent id) -> UUID. */
-    public Map<Short, UUID> nodeIdMap() {
-        return consIdxToNodeId;
     }
 
     /**
@@ -464,7 +442,6 @@ public class DiscoCache {
             rmtNodes,
             allNodes,
             srvNodes,
-            daemonNodes,
             rmtNodesWithCaches,
             baselineNodes,
             allCacheNodes,
@@ -472,7 +449,6 @@ public class DiscoCache {
             nodeMap,
             alives,
             nodeIdToConsIdx,
-            consIdxToNodeId,
             minNodeVer,
             minSrvNodeVer);
     }

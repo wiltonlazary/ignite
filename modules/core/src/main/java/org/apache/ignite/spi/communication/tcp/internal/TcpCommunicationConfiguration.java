@@ -38,7 +38,6 @@ import static org.apache.ignite.spi.communication.tcp.TcpCommunicationSpi.DFLT_P
 import static org.apache.ignite.spi.communication.tcp.TcpCommunicationSpi.DFLT_PORT_RANGE;
 import static org.apache.ignite.spi.communication.tcp.TcpCommunicationSpi.DFLT_RECONNECT_CNT;
 import static org.apache.ignite.spi.communication.tcp.TcpCommunicationSpi.DFLT_SELECTORS_CNT;
-import static org.apache.ignite.spi.communication.tcp.TcpCommunicationSpi.DFLT_SHMEM_PORT;
 import static org.apache.ignite.spi.communication.tcp.TcpCommunicationSpi.DFLT_SOCK_BUF_SIZE;
 import static org.apache.ignite.spi.communication.tcp.TcpCommunicationSpi.DFLT_SOCK_WRITE_TIMEOUT;
 import static org.apache.ignite.spi.communication.tcp.TcpCommunicationSpi.DFLT_TCP_NODELAY;
@@ -70,9 +69,6 @@ public class TcpCommunicationConfiguration implements Serializable {
 
     /** Local port range. */
     private int locPortRange = DFLT_PORT_RANGE;
-
-    /** Local port which node uses to accept shared memory connections. */
-    private int shmemPort = DFLT_SHMEM_PORT;
 
     /** Allocate direct buffer or heap buffer. */
     private boolean directBuf = true;
@@ -124,9 +120,6 @@ public class TcpCommunicationConfiguration implements Serializable {
 
     /** Bound port. */
     private int boundTcpPort = -1;
-
-    /** Bound port for shared memory server. */
-    private int boundTcpShmemPort = -1;
 
     /** Count of selectors to use in TCP server. */
     private int selectorsCnt = DFLT_SELECTORS_CNT;
@@ -212,20 +205,6 @@ public class TcpCommunicationConfiguration implements Serializable {
      */
     public void localPortRange(int locPortRange) {
         this.locPortRange = locPortRange;
-    }
-
-    /**
-     * @return Local port which node uses to accept shared memory connections.
-     */
-    public int shmemPort() {
-        return shmemPort;
-    }
-
-    /**
-     * @param shmemPort New local port which node uses to accept shared memory connections.
-     */
-    public void shmemPort(int shmemPort) {
-        this.shmemPort = shmemPort;
     }
 
     /**
@@ -464,20 +443,6 @@ public class TcpCommunicationConfiguration implements Serializable {
      */
     public void boundTcpPort(int boundTcpPort) {
         this.boundTcpPort = boundTcpPort;
-    }
-
-    /**
-     * @return Bound port for shared memory server.
-     */
-    public int boundTcpShmemPort() {
-        return boundTcpShmemPort;
-    }
-
-    /**
-     * @param boundTcpShmemPort New bound port for shared memory server.
-     */
-    public void boundTcpShmemPort(int boundTcpShmemPort) {
-        this.boundTcpShmemPort = boundTcpShmemPort;
     }
 
     /**

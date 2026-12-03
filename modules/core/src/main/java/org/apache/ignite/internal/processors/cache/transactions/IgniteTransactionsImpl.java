@@ -18,14 +18,13 @@
 package org.apache.ignite.internal.processors.cache.transactions;
 
 import java.util.Collection;
+import java.util.Map;
 import org.apache.ignite.IgniteTransactions;
 import org.apache.ignite.configuration.TransactionConfiguration;
 import org.apache.ignite.internal.IgniteTransactionsEx;
 import org.apache.ignite.internal.processors.cache.GridCacheContext;
 import org.apache.ignite.internal.processors.cache.GridCacheSharedContext;
 import org.apache.ignite.internal.processors.cache.distributed.near.GridNearTxLocal;
-import org.apache.ignite.internal.processors.tracing.MTC;
-import org.apache.ignite.internal.processors.tracing.Span;
 import org.apache.ignite.internal.util.typedef.F;
 import org.apache.ignite.internal.util.typedef.internal.A;
 import org.apache.ignite.internal.util.typedef.internal.CU;
@@ -38,8 +37,6 @@ import org.apache.ignite.transactions.TransactionIsolation;
 import org.apache.ignite.transactions.TransactionMetrics;
 import org.jetbrains.annotations.Nullable;
 
-import static org.apache.ignite.internal.processors.tracing.SpanType.TX;
-
 /**
  * Grid transactions implementation.
  */
@@ -50,17 +47,22 @@ public class IgniteTransactionsImpl<K, V> implements IgniteTransactionsEx {
     /** Label. */
     private String lb;
 
-    /** Tracing enabled flag. */
-    private boolean tracingEnabled;
+    /** Application attributes. */
+    private Map<String, String> appAttrs;
 
     /**
      * @param cctx Cache shared context.
      * @param lb Label.
+     * @param appAttrs Application attributes.
      */
-    public IgniteTransactionsImpl(GridCacheSharedContext<K, V> cctx, @Nullable String lb, boolean tracingEnabled) {
+    public IgniteTransactionsImpl(
+        GridCacheSharedContext<K, V> cctx,
+        @Nullable String lb,
+        @Nullable Map<String, String> appAttrs
+    ) {
         this.cctx = cctx;
         this.lb = lb;
-        this.tracingEnabled = tracingEnabled;
+        this.appAttrs = appAttrs;
     }
 
     /** {@inheritDoc} */
@@ -115,8 +117,7 @@ public class IgniteTransactionsImpl<K, V> implements IgniteTransactionsEx {
         TransactionConcurrency concurrency,
         TransactionIsolation isolation,
         long timeout,
-        int txSize)
-    {
+        int txSize) {
         A.notNull(concurrency, "concurrency");
         A.notNull(isolation, "isolation");
         A.ensure(timeout >= 0, "timeout cannot be negative");
@@ -135,8 +136,7 @@ public class IgniteTransactionsImpl<K, V> implements IgniteTransactionsEx {
     @Override public GridNearTxLocal txStartEx(
         GridCacheContext ctx,
         TransactionConcurrency concurrency,
-        TransactionIsolation isolation)
-    {
+        TransactionIsolation isolation) {
         A.notNull(concurrency, "concurrency");
         A.notNull(isolation, "isolation");
 
@@ -168,17 +168,6 @@ public class IgniteTransactionsImpl<K, V> implements IgniteTransactionsEx {
     ) {
         cctx.kernalContext().gateway().readLock();
 
-        Span span = cctx.kernalContext().tracing().create(TX, null, lb);
-
-        MTC.supportInitial(span);
-
-        span.addTag("isolation", isolation::name);
-        span.addTag("concurrency", concurrency::name);
-        span.addTag("timeout", () -> String.valueOf(timeout));
-
-        if (lb != null)
-            span.addTag("label", () -> lb);
-
         try {
             GridNearTxLocal tx = cctx.tm().userTx(sysCacheCtx);
 
@@ -194,10 +183,9 @@ public class IgniteTransactionsImpl<K, V> implements IgniteTransactionsEx {
                 isolation,
                 timeout,
                 true,
-                null,
                 txSize,
                 lb,
-                tracingEnabled
+                appAttrs
             );
 
             assert tx != null;
@@ -210,9 +198,9 @@ public class IgniteTransactionsImpl<K, V> implements IgniteTransactionsEx {
 
     /** {@inheritDoc} */
     @Nullable @Override public Transaction tx() {
-        GridNearTxLocal tx = cctx.tm().userTx();
+        GridNearTxLocal tx = cctx.tm().threadLocalTx(null);
 
-        return tx != null ? tx.proxy() : null;
+        return tx != null && !tx.internal() ? tx.proxy() : null;
     }
 
     /** {@inheritDoc} */
@@ -242,12 +230,24 @@ public class IgniteTransactionsImpl<K, V> implements IgniteTransactionsEx {
     @Override public IgniteTransactions withLabel(String lb) {
         A.notNull(lb, "label should not be empty.");
 
-        return new IgniteTransactionsImpl<>(cctx, lb, tracingEnabled);
+        return new IgniteTransactionsImpl<>(cctx, lb, appAttrs);
     }
 
     /** {@inheritDoc} */
+    @Deprecated(forRemoval = true)
     @Override public IgniteTransactions withTracing() {
-        return new IgniteTransactionsImpl<>(cctx, lb, true);
+        return this;
+    }
+
+    /**
+     * Returns an instance of {@code IgniteTransactions} with application attributes.
+     *
+     * @return Application attributes aware instance.
+     */
+    public IgniteTransactions withApplicationAttributes(Map<String, String> appAttrs) {
+        A.notEmpty(appAttrs, "application attributes");
+
+        return new IgniteTransactionsImpl<>(cctx, lb, appAttrs);
     }
 
     /**

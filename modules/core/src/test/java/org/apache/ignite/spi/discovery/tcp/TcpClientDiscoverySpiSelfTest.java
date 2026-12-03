@@ -18,7 +18,6 @@
 package org.apache.ignite.spi.discovery.tcp;
 
 import java.io.IOException;
-import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.util.ArrayList;
@@ -59,11 +58,11 @@ import org.apache.ignite.internal.util.typedef.internal.U;
 import org.apache.ignite.lang.IgniteBiPredicate;
 import org.apache.ignite.lang.IgniteInClosure;
 import org.apache.ignite.lang.IgnitePredicate;
+import org.apache.ignite.plugin.extensions.communication.Message;
+import org.apache.ignite.plugin.segmentation.SegmentationPolicy;
 import org.apache.ignite.resources.IgniteInstanceResource;
 import org.apache.ignite.spi.IgniteSpiException;
-import org.apache.ignite.spi.IgniteSpiOperationTimeoutException;
 import org.apache.ignite.spi.IgniteSpiOperationTimeoutHelper;
-import org.apache.ignite.spi.IgniteSpiThread;
 import org.apache.ignite.spi.communication.tcp.TcpCommunicationSpi;
 import org.apache.ignite.spi.discovery.tcp.internal.TcpDiscoveryNode;
 import org.apache.ignite.spi.discovery.tcp.ipfinder.vm.TcpDiscoveryVmIpFinder;
@@ -85,6 +84,8 @@ import static org.apache.ignite.events.EventType.EVT_NODE_FAILED;
 import static org.apache.ignite.events.EventType.EVT_NODE_JOINED;
 import static org.apache.ignite.events.EventType.EVT_NODE_LEFT;
 import static org.apache.ignite.events.EventType.EVT_NODE_SEGMENTED;
+import static org.apache.ignite.spi.discovery.tcp.TestTcpDiscoverySpi.decodeMessage;
+import static org.apache.ignite.testframework.GridTestUtils.noop;
 
 /**
  * Client-based discovery tests.
@@ -235,6 +236,9 @@ public class TcpClientDiscoverySpiSelfTest extends GridCommonAbstractTest {
 
         if (nodeId != null)
             cfg.setNodeId(nodeId);
+
+        // Will be used to handle segmentation instead of NoOpFailureHandler.
+        cfg.setSegmentationPolicy(SegmentationPolicy.STOP);
 
         return cfg;
     }
@@ -561,12 +565,13 @@ public class TcpClientDiscoverySpiSelfTest extends GridCommonAbstractTest {
         GridTestUtils.waitForCondition(new GridAbsPredicate() {
             @Override public boolean apply() {
                 try {
-                    boolean ping1 = ((IgniteEx) srv1).context().discovery().pingNode(client.cluster().localNode().id());
+                    boolean ping1 = ((IgniteEx)srv1).context().discovery().pingNode(client.cluster().localNode().id());
 
-                    boolean ping2 = ((IgniteEx) srv0).context().discovery().pingNode(client.cluster().localNode().id());
+                    boolean ping2 = ((IgniteEx)srv0).context().discovery().pingNode(client.cluster().localNode().id());
 
                     return ping1 && ping2;
-                } catch (IgniteClientDisconnectedException | IgniteClientDisconnectedCheckedException e) {
+                }
+                catch (IgniteClientDisconnectedException | IgniteClientDisconnectedCheckedException e) {
                     return false;
                 }
             }
@@ -732,6 +737,8 @@ public class TcpClientDiscoverySpiSelfTest extends GridCommonAbstractTest {
         TcpDiscoveryNode srv2Node = (TcpDiscoveryNode)srv2.cluster().localNode();
         clientIpFinder.setAddresses(
             Collections.singleton("localhost:" + srv2Node.discoveryPort()));
+
+        assertNull(client.cluster().node(srv2Node.id()));
 
         clientSpi.resumeAll();
 
@@ -1163,7 +1170,7 @@ public class TcpClientDiscoverySpiSelfTest extends GridCommonAbstractTest {
 
         assertTrue(checkMetrics(3, 3, 0));
 
-        G.ignite("client-0").compute().broadcast(F.noop());
+        G.ignite("client-0").compute().broadcast(noop());
 
         assertTrue(GridTestUtils.waitForCondition(new PA() {
             @Override public boolean apply() {
@@ -1173,7 +1180,7 @@ public class TcpClientDiscoverySpiSelfTest extends GridCommonAbstractTest {
 
         checkMetrics(3, 3, 1);
 
-        G.ignite("server-0").compute().broadcast(F.noop());
+        G.ignite("server-0").compute().broadcast(noop());
 
         assertTrue(GridTestUtils.waitForCondition(new PA() {
             @Override public boolean apply() {
@@ -1278,7 +1285,7 @@ public class TcpClientDiscoverySpiSelfTest extends GridCommonAbstractTest {
             startClientNodes(1);
 
             assertEquals(G.ignite("server-0").cluster().localNode().id(),
-                ((TcpDiscoveryNode) G.ignite("client-0").cluster().localNode()).clientRouterNodeId());
+                ((TcpDiscoveryNode)G.ignite("client-0").cluster().localNode()).clientRouterNodeId());
 
             checkNodes(2, 1);
 
@@ -2481,6 +2488,9 @@ public class TcpClientDiscoverySpiSelfTest extends GridCommonAbstractTest {
         private final AtomicBoolean openSockLock = new AtomicBoolean();
 
         /** */
+        private final AtomicBoolean readLock = new AtomicBoolean();
+
+        /** */
         private AtomicInteger failNodeAdded = new AtomicInteger();
 
         /** */
@@ -2500,6 +2510,9 @@ public class TcpClientDiscoverySpiSelfTest extends GridCommonAbstractTest {
 
         /** */
         private volatile boolean skipNodeAdded;
+
+        /** */
+        private final ReceivedMessagesTracker msgTracker = new ReceivedMessagesTracker();
 
         /**
          * @param lock Lock.
@@ -2567,32 +2580,38 @@ public class TcpClientDiscoverySpiSelfTest extends GridCommonAbstractTest {
         }
 
         /** {@inheritDoc} */
-        @Override protected void writeToSocket(Socket sock,
-            OutputStream out,
+        @Override protected void writeMessage(TcpDiscoveryIoSession ses,
             TcpDiscoveryAbstractMessage msg,
             long timeout) throws IOException, IgniteCheckedException {
             waitFor(writeLock);
 
-            if (!onMessage(sock, msg))
+            if (!onMessage(ses.socket(), msg))
                 return;
 
-            super.writeToSocket(sock, out, msg, timeout);
+            super.writeMessage(ses, msg, timeout);
 
             if (afterWrite != null)
-                afterWrite.apply(msg, sock);
+                afterWrite.apply(msg, ses.socket());
         }
 
         /** {@inheritDoc} */
-        @Override protected void writeToSocket(Socket sock, TcpDiscoveryAbstractMessage msg, byte[] msgBytes,
-            long timeout) throws IOException {
+        @Override protected void write(
+            TcpDiscoveryIoSession ses,
+            byte[] data,
+            long timeout
+        ) throws IOException, IgniteCheckedException {
+            Socket sock = ses.socket();
+
             waitFor(writeLock);
 
-            if (!onMessage(sock, msg))
+            TcpDiscoveryAbstractMessage msg = decodeMessage(ignite.context(), data);
+
+            if (msg != null && !onMessage(sock, msg))
                 return;
 
-            super.writeToSocket(sock, msg, msgBytes, timeout);
+            super.write(ses, data, timeout);
 
-            if (afterWrite != null)
+            if (msg != null && afterWrite != null)
                 afterWrite.apply(msg, sock);
         }
 
@@ -2629,11 +2648,14 @@ public class TcpClientDiscoverySpiSelfTest extends GridCommonAbstractTest {
         }
 
         /** {@inheritDoc} */
-        @Override protected Socket openSocket(InetSocketAddress sockAddr,
-            IgniteSpiOperationTimeoutHelper timeoutHelper) throws IOException, IgniteSpiOperationTimeoutException {
+        @Override protected TcpDiscoveryIoSession openSession(
+            Socket sock,
+            InetSocketAddress sockAddr,
+            IgniteSpiOperationTimeoutHelper timeoutHelper
+        ) throws IOException, IgniteCheckedException {
             waitFor(openSockLock);
 
-            return super.openSocket(sockAddr, timeoutHelper);
+            return super.openSession(sock, sockAddr, timeoutHelper);
         }
 
         /**
@@ -2644,30 +2666,53 @@ public class TcpClientDiscoverySpiSelfTest extends GridCommonAbstractTest {
         }
 
         /**
-         * @param suspend If {@code true} suspends worker threads.
+         * @param pauseRead If {@code true} also pauses socket reads, which emulates hanging worker threads.
          */
-        public void pauseAll(boolean suspend) {
-            pauseResumeOperation(true, openSockLock, writeLock);
-
-            if (suspend) {
-                for (Thread t : impl.threads())
-                    t.suspend();
-            }
+        public void pauseAll(boolean pauseRead) {
+            if (pauseRead)
+                pauseResumeOperation(true, openSockLock, writeLock, readLock);
+            else
+                pauseResumeOperation(true, openSockLock, writeLock);
         }
 
         /**
          *
          */
         public void resumeAll() {
-            pauseResumeOperation(false, openSockLock, writeLock);
-
-            for (IgniteSpiThread t : impl.threads())
-                t.resume();
+            pauseResumeOperation(false, openSockLock, writeLock, readLock);
         }
 
         /** {@inheritDoc} */
-        @Override protected void writeToSocket(TcpDiscoveryAbstractMessage msg, Socket sock, int res, long timeout)
-            throws IOException {
+        @Override protected <T extends Message> T readMessage(
+            TcpDiscoveryIoSession ses,
+            long timeout
+        ) throws IOException, IgniteCheckedException {
+            waitFor(readLock);
+
+            T msg;
+
+            try {
+                msg = super.readMessage(ses, timeout);
+            }
+            finally {
+                // A reader may have been blocked on the socket before the pause, so hold the result (a message or
+                // a failure) until resume.
+                waitFor(readLock);
+            }
+
+            return msgTracker.track(ses, msg);
+        }
+
+        /** {@inheritDoc} */
+        @Override protected void writeReceipt(
+            TcpDiscoveryIoSession ses,
+            int res,
+            long timeout
+        ) throws IOException, IgniteCheckedException {
+            Socket sock = ses.socket();
+
+            TcpDiscoveryAbstractMessage msg = msgTracker.lastFor(ses);
+
             if (delayJoinAckFor != null && msg instanceof TcpDiscoveryJoinRequestMessage) {
                 TcpDiscoveryJoinRequestMessage msg0 = (TcpDiscoveryJoinRequestMessage)msg;
 
@@ -2685,12 +2730,21 @@ public class TcpClientDiscoverySpiSelfTest extends GridCommonAbstractTest {
                 }
             }
 
-            super.writeToSocket(msg, sock, res, timeout);
+            super.writeReceipt(ses, res, timeout);
         }
 
         /** {@inheritDoc} */
-        @Override protected int readReceipt(Socket sock, long timeout) throws IOException {
-            int res = super.readReceipt(sock, timeout);
+        @Override protected int readReceipt(TcpDiscoveryIoSession ses, long timeout) throws IOException {
+            waitFor(readLock);
+
+            int res;
+
+            try {
+                res = super.readReceipt(ses, timeout);
+            }
+            finally {
+                waitFor(readLock);
+            }
 
             if (res != TcpDiscoveryImpl.RES_OK) {
                 invalidRes = true;

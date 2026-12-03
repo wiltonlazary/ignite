@@ -23,26 +23,34 @@ import org.apache.ignite.internal.GridKernalContext;
 import org.apache.ignite.internal.IgniteEx;
 import org.apache.ignite.internal.IgniteInternalFuture;
 import org.apache.ignite.internal.processors.rest.request.GridRestRequest;
-import org.apache.ignite.lang.IgniteBiTuple;
+import org.apache.ignite.internal.processors.rest.request.GridRestTaskRequest;
+import org.apache.ignite.internal.processors.security.AbstractSecurityTest;
+import org.apache.ignite.internal.processors.security.impl.TestSecurityData;
+import org.apache.ignite.internal.processors.security.impl.TestSecurityPluginProvider;
+import org.apache.ignite.internal.util.typedef.F;
+import org.apache.ignite.internal.util.typedef.T2;
 import org.apache.ignite.plugin.AbstractTestPluginProvider;
 import org.apache.ignite.plugin.PluginContext;
 import org.apache.ignite.plugin.PluginProvider;
-import org.apache.ignite.testframework.junits.common.GridCommonAbstractTest;
+import org.apache.ignite.plugin.security.SecurityCredentials;
 import org.jetbrains.annotations.Nullable;
 import org.junit.Test;
+
+import static org.apache.ignite.internal.processors.rest.GridRestResponse.STATUS_SUCCESS;
+import static org.apache.ignite.plugin.security.SecurityPermission.JOIN_AS_SERVER;
+import static org.apache.ignite.plugin.security.SecurityPermissionSetBuilder.ALL_PERMISSIONS;
+import static org.apache.ignite.plugin.security.SecurityPermissionSetBuilder.systemPermissions;
 
 /**
  * Tests REST processor configuration via Ignite plugins functionality.
  */
-public class RestProcessorInitializationTest extends GridCommonAbstractTest {
+public class RestProcessorInitializationTest extends AbstractSecurityTest {
     /** {@inheritDoc} */
     @Override protected void afterTest() throws Exception {
         stopAllGrids(true);
     }
 
-    /**
-     * @throws Exception if failed.
-     */
+    /** */
     @Test
     public void testDefaultRestProcessorInitialization() throws Exception {
         IgniteEx ignite = startGrid(0);
@@ -50,32 +58,29 @@ public class RestProcessorInitializationTest extends GridCommonAbstractTest {
         assertEquals(ignite.context().rest().getClass(), GridRestProcessor.class);
     }
 
-    /**
-     * @throws Exception if failed.
-     */
+    /** */
     @Test
     public void testCustomRestProcessorInitialization() throws Exception {
-        IgniteConfiguration cfg = getConfiguration(getTestIgniteInstanceName(0))
-            .setConnectorConfiguration(new ConnectorConfiguration());
-
-        cfg.setPluginProviders(new TestRestProcessorProvider());
-
-        IgniteEx ignite = startGrid(cfg);
+        IgniteEx ignite = startGrid(configuration(0));
 
         assertEquals(ignite.context().rest().getClass(), TestGridRestProcessorImpl.class);
 
         TestGridRestProcessorImpl rest = (TestGridRestProcessorImpl)ignite.context().rest();
 
-        GridRestRequest req = new GridRestRequest();
+        GridRestTaskRequest req = new GridRestTaskRequest();
 
-        req.command(GridRestCommand.VERSION);
+        req.credentials(new SecurityCredentials("client", ""));
+        req.command(GridRestCommand.NOOP);
 
         GridRestResponse res = rest.handleAsync0(req).get();
 
-        IgniteBiTuple<GridRestRequest, IgniteInternalFuture<GridRestResponse>> entry = rest.getTuple();
+        assertEquals(STATUS_SUCCESS, res.getSuccessStatus());
+        assertEquals(req.clientId(), res.getSecuritySubjectId());
 
-        assertEquals(req, entry.get1());
-        assertEquals(res, entry.get2().get());
+        T2<GridRestRequest, IgniteInternalFuture<GridRestResponse>> lastHandledReq = rest.lastHandledRequest();
+
+        assertEquals(req, lastHandledReq.get1());
+        assertEquals(res, lastHandledReq.get2().get());
     }
 
     /**
@@ -88,9 +93,9 @@ public class RestProcessorInitializationTest extends GridCommonAbstractTest {
         }
 
         /** {@inheritDoc} */
-        @Nullable @Override public Object createComponent(PluginContext ctx, Class cls) {
+        @Nullable @Override public <T> T createComponent(PluginContext ctx, Class<T> cls) {
             if (cls.equals(IgniteRestProcessor.class))
-                return new TestGridRestProcessorImpl(((IgniteEx)ctx.grid()).context());
+                return (T)new TestGridRestProcessorImpl(((IgniteEx)ctx.grid()).context());
 
             return null;
         }
@@ -101,11 +106,9 @@ public class RestProcessorInitializationTest extends GridCommonAbstractTest {
      */
     private static class TestGridRestProcessorImpl extends GridRestProcessor {
         /** */
-        private final IgniteBiTuple<GridRestRequest, IgniteInternalFuture<GridRestResponse>> tuple = new IgniteBiTuple<>();
+        private volatile T2<GridRestRequest, IgniteInternalFuture<GridRestResponse>> lastHandledReq;
 
-        /**
-         * @param ctx Kernal context.
-         */
+        /** @param ctx Kernal context. */
         protected TestGridRestProcessorImpl(GridKernalContext ctx) {
             super(ctx);
         }
@@ -114,14 +117,33 @@ public class RestProcessorInitializationTest extends GridCommonAbstractTest {
         @Override protected IgniteInternalFuture<GridRestResponse> handleAsync0(GridRestRequest req) {
             IgniteInternalFuture<GridRestResponse> fut = super.handleAsync0(req);
 
-            fut.listen(f -> tuple.set(req, f));
+            lastHandledReq = new T2<>(req, fut);
 
             return fut;
         }
 
         /** */
-        public IgniteBiTuple<GridRestRequest, IgniteInternalFuture<GridRestResponse>> getTuple() {
-            return tuple;
+        public T2<GridRestRequest, IgniteInternalFuture<GridRestResponse>> lastHandledRequest() {
+            return lastHandledReq;
         }
+    }
+
+    /** */
+    private IgniteConfiguration configuration(int idx) throws Exception {
+        String login = getTestIgniteInstanceName(idx);
+
+        IgniteConfiguration cfg = getConfiguration(
+            login,
+            new TestSecurityPluginProvider(
+                login,
+                "",
+                systemPermissions(JOIN_AS_SERVER),
+                null,
+                false,
+                new TestSecurityData("client", ALL_PERMISSIONS)));
+
+        return cfg
+            .setConnectorConfiguration(new ConnectorConfiguration())
+            .setPluginProviders(F.concat(cfg.getPluginProviders(), new TestRestProcessorProvider()));
     }
 }

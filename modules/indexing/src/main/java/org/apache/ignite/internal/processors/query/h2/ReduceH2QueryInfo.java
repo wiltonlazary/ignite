@@ -18,6 +18,8 @@
 package org.apache.ignite.internal.processors.query.h2;
 
 import java.sql.PreparedStatement;
+import java.util.UUID;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Reduce query info.
@@ -29,10 +31,22 @@ public class ReduceH2QueryInfo extends H2QueryInfo {
     /**
      * @param stmt Query statement.
      * @param sql Query statement.
+     * @param nodeId Originator node id.
+     * @param qryId Query id.
+     * @param initiatorId Query initiator id.
+     * @param params Query parameters.
      * @param reqId Request ID.
      */
-    public ReduceH2QueryInfo(PreparedStatement stmt, String sql, long reqId) {
-        super(QueryType.REDUCE, stmt, sql);
+    public ReduceH2QueryInfo(
+        PreparedStatement stmt,
+        String sql,
+        UUID nodeId,
+        long qryId,
+        String initiatorId,
+        @Nullable Object[] params,
+        long reqId
+    ) {
+        super(QueryType.REDUCE, stmt, sql, nodeId, qryId, initiatorId, params);
 
         this.reqId = reqId;
     }

@@ -30,17 +30,14 @@ import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
-import javax.management.InstanceNotFoundException;
 import org.apache.ignite.DataRegionMetrics;
 import org.apache.ignite.DataRegionMetricsProvider;
-import org.apache.ignite.DataStorageMetrics;
 import org.apache.ignite.IgniteCheckedException;
 import org.apache.ignite.IgniteLogger;
 import org.apache.ignite.IgniteSystemProperties;
 import org.apache.ignite.configuration.DataPageEvictionMode;
 import org.apache.ignite.configuration.DataRegionConfiguration;
 import org.apache.ignite.configuration.DataStorageConfiguration;
-import org.apache.ignite.configuration.IgniteConfiguration;
 import org.apache.ignite.configuration.WarmUpConfiguration;
 import org.apache.ignite.failure.FailureContext;
 import org.apache.ignite.failure.FailureType;
@@ -48,7 +45,6 @@ import org.apache.ignite.internal.GridKernalContext;
 import org.apache.ignite.internal.IgniteInternalFuture;
 import org.apache.ignite.internal.IgniteKernal;
 import org.apache.ignite.internal.managers.discovery.GridDiscoveryManager;
-import org.apache.ignite.internal.managers.systemview.walker.PagesListViewWalker;
 import org.apache.ignite.internal.mem.DirectMemoryProvider;
 import org.apache.ignite.internal.mem.DirectMemoryRegion;
 import org.apache.ignite.internal.mem.IgniteOutOfMemoryException;
@@ -57,18 +53,20 @@ import org.apache.ignite.internal.mem.unsafe.UnsafeMemoryProvider;
 import org.apache.ignite.internal.pagemem.PageIdAllocator;
 import org.apache.ignite.internal.pagemem.PageMemory;
 import org.apache.ignite.internal.pagemem.impl.PageMemoryNoStoreImpl;
+import org.apache.ignite.internal.pagemem.wal.WALIterator;
 import org.apache.ignite.internal.processors.affinity.AffinityTopologyVersion;
 import org.apache.ignite.internal.processors.cache.CacheGroupContext;
 import org.apache.ignite.internal.processors.cache.GridCacheContext;
 import org.apache.ignite.internal.processors.cache.GridCacheSharedManagerAdapter;
 import org.apache.ignite.internal.processors.cache.distributed.dht.preloader.GridDhtPartitionsExchangeFuture;
-import org.apache.ignite.internal.processors.cache.persistence.checkpoint.CheckpointMarkersStorage;
+import org.apache.ignite.internal.processors.cache.distributed.dht.preloader.GroupPartitionIdPair;
+import org.apache.ignite.internal.processors.cache.eviction.paged.FairFifoPageEvictionTracker;
+import org.apache.ignite.internal.processors.cache.eviction.paged.NoOpPageEvictionTracker;
+import org.apache.ignite.internal.processors.cache.eviction.paged.PageEvictionTracker;
+import org.apache.ignite.internal.processors.cache.eviction.paged.Random2LruPageEvictionTracker;
+import org.apache.ignite.internal.processors.cache.eviction.paged.RandomLruPageEvictionTracker;
 import org.apache.ignite.internal.processors.cache.persistence.checkpoint.CheckpointProgress;
-import org.apache.ignite.internal.processors.cache.persistence.evict.FairFifoPageEvictionTracker;
-import org.apache.ignite.internal.processors.cache.persistence.evict.NoOpPageEvictionTracker;
-import org.apache.ignite.internal.processors.cache.persistence.evict.PageEvictionTracker;
-import org.apache.ignite.internal.processors.cache.persistence.evict.Random2LruPageEvictionTracker;
-import org.apache.ignite.internal.processors.cache.persistence.evict.RandomLruPageEvictionTracker;
+import org.apache.ignite.internal.processors.cache.persistence.filename.NodeFileTree;
 import org.apache.ignite.internal.processors.cache.persistence.filename.PdsFolderSettings;
 import org.apache.ignite.internal.processors.cache.persistence.freelist.AbstractFreeList;
 import org.apache.ignite.internal.processors.cache.persistence.freelist.CacheFreeList;
@@ -80,8 +78,10 @@ import org.apache.ignite.internal.processors.cache.persistence.tree.reuse.ReuseL
 import org.apache.ignite.internal.processors.cache.persistence.wal.WALPointer;
 import org.apache.ignite.internal.processors.cache.warmup.WarmUpStrategy;
 import org.apache.ignite.internal.processors.cluster.IgniteChangeGlobalStateSupport;
+import org.apache.ignite.internal.systemview.PagesListViewWalker;
+import org.apache.ignite.internal.systemview.PagesTimestampHistogramViewWalker;
 import org.apache.ignite.internal.util.TimeBag;
-import org.apache.ignite.internal.util.typedef.T2;
+import org.apache.ignite.internal.util.typedef.F;
 import org.apache.ignite.internal.util.typedef.internal.CU;
 import org.apache.ignite.internal.util.typedef.internal.LT;
 import org.apache.ignite.internal.util.typedef.internal.U;
@@ -89,7 +89,6 @@ import org.apache.ignite.lang.IgniteBiTuple;
 import org.apache.ignite.lang.IgniteClosure;
 import org.apache.ignite.lang.IgniteInClosure;
 import org.apache.ignite.lang.IgniteOutClosure;
-import org.apache.ignite.mxbean.DataRegionMetricsMXBean;
 import org.apache.ignite.spi.systemview.view.PagesListView;
 import org.jetbrains.annotations.Nullable;
 
@@ -99,10 +98,12 @@ import static org.apache.ignite.IgniteSystemProperties.IGNITE_REUSE_MEMORY_ON_DE
 import static org.apache.ignite.IgniteSystemProperties.IGNITE_THRESHOLD_WAL_ARCHIVE_SIZE_PERCENTAGE;
 import static org.apache.ignite.IgniteSystemProperties.getDouble;
 import static org.apache.ignite.configuration.DataStorageConfiguration.DFLT_DATA_REG_DEFAULT_NAME;
+import static org.apache.ignite.configuration.DataStorageConfiguration.DFLT_METRICS_ENABLED;
 import static org.apache.ignite.configuration.DataStorageConfiguration.DFLT_PAGE_SIZE;
+import static org.apache.ignite.configuration.DataStorageConfiguration.DFLT_RATE_TIME_INTERVAL_MILLIS;
+import static org.apache.ignite.configuration.DataStorageConfiguration.DFLT_SUB_INTERVALS;
 import static org.apache.ignite.configuration.DataStorageConfiguration.HALF_MAX_WAL_ARCHIVE_SIZE;
 import static org.apache.ignite.configuration.DataStorageConfiguration.UNLIMITED_WAL_ARCHIVE;
-import static org.apache.ignite.internal.processors.cache.mvcc.txlog.TxLog.TX_LOG_CACHE_NAME;
 import static org.apache.ignite.internal.processors.cache.persistence.GridCacheDatabaseSharedManager.METASTORE_DATA_REGION_NAME;
 import static org.apache.ignite.internal.processors.datastructures.DataStructuresProcessor.VOLATILE_DATA_REGION_NAME;
 
@@ -116,13 +117,19 @@ public class IgniteCacheDatabaseSharedManager extends GridCacheSharedManagerAdap
 
     /** DataRegionConfiguration names reserved for various internal needs. */
     public static Set<String> INTERNAL_DATA_REGION_NAMES = Collections.unmodifiableSet(
-        new HashSet<>(Arrays.asList(SYSTEM_DATA_REGION_NAME, TX_LOG_CACHE_NAME, METASTORE_DATA_REGION_NAME)));
+        new HashSet<>(Arrays.asList(SYSTEM_DATA_REGION_NAME, METASTORE_DATA_REGION_NAME)));
 
     /** System view name for page lists. */
     public static final String DATA_REGION_PAGE_LIST_VIEW = "dataRegionPageLists";
 
     /** System view description for page lists. */
     public static final String DATA_REGION_PAGE_LIST_VIEW_DESC = "Data region page lists";
+
+    /** System view name for pages timestamp histogram. */
+    public static final String PAGE_TS_HISTOGRAM_VIEW = "pagesTimestampHistogram";
+
+    /** System view description for pages timestamp histogram. */
+    public static final String PAGE_TS_HISTOGRAM_VIEW_DESC = "Data region pages timestamp histogram";
 
     /** Minimum size of memory chunk */
     private static final long MIN_PAGE_MEMORY_SIZE = 10L * 1024 * 1024;
@@ -138,9 +145,6 @@ public class IgniteCacheDatabaseSharedManager extends GridCacheSharedManagerAdap
 
     /** Stores memory providers eligible for reuse. */
     private final Map<String, DirectMemoryProvider> memProviderMap = new ConcurrentHashMap<>();
-
-    /** */
-    private static final String MBEAN_GROUP_NAME = "DataRegionMetrics";
 
     /** */
     protected volatile boolean dataRegionsInitialized;
@@ -160,9 +164,38 @@ public class IgniteCacheDatabaseSharedManager extends GridCacheSharedManagerAdap
     /** Page size from memory configuration, may be set only for fake(standalone) IgniteCacheDataBaseSharedManager */
     private int pageSize;
 
-    /** First eviction was warned flag. */
-    private volatile boolean firstEvictWarn;
+    /** Data storege metrics. */
+    protected final DataStorageMetricsImpl dsMetrics;
 
+    /**
+     * @param ctx Kernal context.
+     */
+    public IgniteCacheDatabaseSharedManager(GridKernalContext ctx) {
+        if (!CU.isCdcEnabled(ctx.config()) && !CU.isPersistenceEnabled(ctx.config())) {
+            dsMetrics = null;
+
+            return;
+        }
+
+        DataStorageConfiguration dsCfg = ctx.config().getDataStorageConfiguration();
+
+        if (dsCfg != null) {
+            dsMetrics = new DataStorageMetricsImpl(
+                ctx.metric(),
+                dsCfg.isMetricsEnabled(),
+                dsCfg.getMetricsRateTimeInterval(),
+                dsCfg.getMetricsSubIntervalCount()
+            );
+        }
+        else {
+            dsMetrics = new DataStorageMetricsImpl(
+                ctx.metric(),
+                DFLT_METRICS_ENABLED,
+                DFLT_RATE_TIME_INTERVAL_MILLIS,
+                DFLT_SUB_INTERVALS
+            );
+        }
+    }
 
     /** {@inheritDoc} */
     @Override protected void start0() throws IgniteCheckedException {
@@ -194,90 +227,15 @@ public class IgniteCacheDatabaseSharedManager extends GridCacheSharedManagerAdap
             },
             Function.identity()
         );
-    }
 
-    /**
-     * @param cfg Ignite configuration.
-     * @param groupName Name of group.
-     * @param dataRegionName Metrics MBean name.
-     * @param impl Metrics implementation.
-     * @param clazz Metrics class type.
-     */
-    protected <T> void registerMetricsMBean(
-        IgniteConfiguration cfg,
-        String groupName,
-        String dataRegionName,
-        T impl,
-        Class<T> clazz
-    ) {
-        if (U.IGNITE_MBEANS_DISABLED)
-            return;
-
-        try {
-            U.registerMBean(
-                cfg.getMBeanServer(),
-                cfg.getIgniteInstanceName(),
-                groupName,
-                dataRegionName,
-                impl,
-                clazz);
-        }
-        catch (Throwable e) {
-            U.error(log, "Failed to register MBean with name: " + dataRegionName, e);
-        }
-    }
-
-    /**
-     * @param cfg Ignite configuration.
-     * @param groupName Name of group.
-     * @param name Name of MBean.
-     */
-    protected void unregisterMetricsMBean(
-        IgniteConfiguration cfg,
-        String groupName,
-        String name
-    ) {
-        if (U.IGNITE_MBEANS_DISABLED)
-            return;
-
-        assert cfg != null;
-
-        try {
-            cfg.getMBeanServer().unregisterMBean(
-                U.makeMBeanName(
-                    cfg.getIgniteInstanceName(),
-                    groupName,
-                    name
-                ));
-        }
-        catch (InstanceNotFoundException ignored) {
-            // We tried to unregister a non-existing MBean, not a big deal.
-        }
-        catch (Throwable e) {
-            U.error(log, "Failed to unregister MBean for memory metrics: " + name, e);
-        }
-    }
-
-    /**
-     * Registers MBeans for all DataRegionMetrics configured in this instance.
-     *
-     * @param cfg Ignite configuration.
-     */
-    protected void registerMetricsMBeans(IgniteConfiguration cfg) {
-        if (U.IGNITE_MBEANS_DISABLED)
-            return;
-
-        assert cfg != null;
-
-        for (DataRegion dataRegion : dataRegionMap.values()) {
-            registerMetricsMBean(
-                cfg,
-                MBEAN_GROUP_NAME,
-                dataRegion.config().getName(),
-                new DataRegionMetricsMXBeanImpl(dataRegion),
-                DataRegionMetricsMXBean.class
-            );
-        }
+        cctx.kernalContext().systemView().registerInnerCollectionView(
+            PAGE_TS_HISTOGRAM_VIEW,
+            PAGE_TS_HISTOGRAM_VIEW_DESC,
+            new PagesTimestampHistogramViewWalker(),
+            F.viewReadOnly(dataRegions(), DataRegion::metrics),
+            DataRegionMetricsImpl::pagesTimestampHistogramView,
+            (pageMemory, view) -> view
+        );
     }
 
     /**
@@ -372,8 +330,8 @@ public class IgniteCacheDatabaseSharedManager extends GridCacheSharedManagerAdap
         addDataRegion(
             memCfg,
             createSystemDataRegion(
-                memCfg.getSystemRegionInitialSize(),
-                memCfg.getSystemRegionMaxSize(),
+                memCfg.getSystemDataRegionConfiguration().getInitialSize(),
+                memCfg.getSystemDataRegionConfiguration().getMaxSize(),
                 persistenceEnabled
             ),
             persistenceEnabled
@@ -382,8 +340,8 @@ public class IgniteCacheDatabaseSharedManager extends GridCacheSharedManagerAdap
         addDataRegion(
             memCfg,
             createVolatileDataRegion(
-                memCfg.getSystemRegionInitialSize(),
-                memCfg.getSystemRegionMaxSize()
+                memCfg.getSystemDataRegionConfiguration().getInitialSize(),
+                memCfg.getSystemDataRegionConfiguration().getMaxSize()
             ),
             false
         );
@@ -517,18 +475,6 @@ public class IgniteCacheDatabaseSharedManager extends GridCacheSharedManagerAdap
     }
 
     /**
-     * @param memPlcsCfgs User-defined data region configurations.
-     */
-    private boolean hasCustomDefaultDataRegion(DataRegionConfiguration[] memPlcsCfgs) {
-        for (DataRegionConfiguration memPlcsCfg : memPlcsCfgs) {
-            if (DFLT_DATA_REG_DEFAULT_NAME.equals(memPlcsCfg.getName()))
-                return true;
-        }
-
-        return false;
-    }
-
-    /**
      * @param sysCacheInitSize Initial size of PageMemory to be created for system cache.
      * @param sysCacheMaxSize Maximum size of PageMemory to be created for system cache.
      * @param persistenceEnabled Persistence enabled flag.
@@ -581,8 +527,8 @@ public class IgniteCacheDatabaseSharedManager extends GridCacheSharedManagerAdap
         Set<String> regNames = new HashSet<>();
 
         checkSystemDataRegionSizeConfiguration(
-            memCfg.getSystemRegionInitialSize(),
-            memCfg.getSystemRegionMaxSize()
+            memCfg.getSystemDataRegionConfiguration().getInitialSize(),
+            memCfg.getSystemDataRegionConfiguration().getMaxSize()
         );
 
         Map<Class<? extends WarmUpConfiguration>, WarmUpStrategy> warmUpStrategies =
@@ -711,8 +657,10 @@ public class IgniteCacheDatabaseSharedManager extends GridCacheSharedManagerAdap
      * @param memCfg Memory config.
      */
     protected void checkPageSize(DataStorageConfiguration memCfg) {
-        if (memCfg.getPageSize() == 0)
+        if (memCfg.getPageSize() == 0) {
             memCfg.setPageSize(DFLT_PAGE_SIZE);
+            log.info("The DataStorageConfiguration.pageSize property has been set to: " + memCfg.getPageSize() + " bytes");
+        }
     }
 
     /**
@@ -897,10 +845,10 @@ public class IgniteCacheDatabaseSharedManager extends GridCacheSharedManagerAdap
     }
 
     /**
-     * @return DataStorageMetrics if persistence is enabled or {@code null} otherwise.
+     * @return Data storage metrics implementation.
      */
-    public DataStorageMetrics persistentStoreMetrics() {
-        return null;
+    public DataStorageMetricsImpl dataStorageMetricsImpl() {
+        return dsMetrics;
     }
 
     /**
@@ -1004,9 +952,10 @@ public class IgniteCacheDatabaseSharedManager extends GridCacheSharedManagerAdap
     }
 
     /**
-     * Clean checkpoint directory
-     * {@link CheckpointMarkersStorage#cpDir}. The operation
+     * Clean checkpoint directory. The operation
      * is necessary when local node joined to baseline topology with different consistentId.
+     *
+     * @see NodeFileTree#checkpoint()
      */
     public void cleanupCheckpointDirectory() throws IgniteCheckedException {
         // No-op.
@@ -1093,7 +1042,25 @@ public class IgniteCacheDatabaseSharedManager extends GridCacheSharedManagerAdap
      * @throws IgniteCheckedException If fails.
      */
     public void startMemoryRestore(GridKernalContext kctx, TimeBag startTimer) throws IgniteCheckedException {
-        // No-op.
+        if (!CU.isCdcEnabled(kctx.config()) || kctx.clientNode())
+            return;
+
+        try (WALIterator iter = cctx.wal(true).replay(null, (type, ptr) -> true)) {
+            while (iter.hasNext())
+                iter.next();
+
+            WALPointer ptr = iter.lastRead().orElse(null);
+
+            if (ptr != null)
+                ptr = ptr.next();
+
+            cctx.wal(true).startAutoReleaseSegments();
+            cctx.wal(true).resumeLogging(ptr);
+
+            // This callback is required for CdcManager initialization.
+            if (cctx.cdc() != null && cctx.cdc().enabled())
+                cctx.cdc().afterBinaryMemoryRestore(this, null);
+        }
     }
 
     /**
@@ -1134,7 +1101,20 @@ public class IgniteCacheDatabaseSharedManager extends GridCacheSharedManagerAdap
      * @param stoppedGrps A collection of tuples (cache group, destroy flag).
      */
     public void onCacheGroupsStopped(Collection<IgniteBiTuple<CacheGroupContext, Boolean>> stoppedGrps) {
-        // No-op.
+        for (IgniteBiTuple<CacheGroupContext, Boolean> tup : stoppedGrps) {
+            CacheGroupContext grp = tup.get1();
+
+            try {
+                boolean destroy = tup.get2();
+
+                if (destroy && CU.storeCacheConfig(cctx, grp.config()))
+                    cctx.cache().configManager().removeCacheGroupConfigurationData(grp);
+            }
+            catch (IgniteCheckedException e) {
+                U.error(log, "Failed to gracefully clean page store resources for destroyed cache " +
+                    "[cache=" + grp.cacheOrGroupName() + "]", e);
+            }
+        }
     }
 
     /**
@@ -1159,7 +1139,7 @@ public class IgniteCacheDatabaseSharedManager extends GridCacheSharedManagerAdap
      * @param reservationMap Map contains of counters for partitions of groups.
      * @return True if successfully reserved.
      */
-    public boolean reserveHistoryForPreloading(Map<T2<Integer, Integer>, Long> reservationMap) {
+    public boolean reserveHistoryForPreloading(Map<GroupPartitionIdPair, Long> reservationMap) {
         return false;
     }
 
@@ -1243,21 +1223,49 @@ public class IgniteCacheDatabaseSharedManager extends GridCacheSharedManagerAdap
     }
 
     /**
-     * See {@code GridCacheMapEntry#ensureFreeSpace()}
+     * Checks whether the size-aware page reservation is engaged for the given data region: only in-memory regions with
+     * enabled page eviction. Callers use it to skip computing the row size when no reservation will be made.
      *
-     * @param memPlc data region.
+     * @param memPlc Data region.
+     * @return {@code True} if {@link #reserveInRegion(DataRegion, long, boolean)} may reserve pages in the region.
      */
-    public void ensureFreeSpace(DataRegion memPlc) throws IgniteCheckedException {
-        if (memPlc == null)
-            return;
+    public static boolean isReserveEnabled(@Nullable DataRegion memPlc) {
+        return memPlc != null && memPlc.evictionTracker().reserveEnabled();
+    }
 
-        while (memPlc.evictionTracker().evictionRequired()) {
-            warnFirstEvict(memPlc.config());
-
-            memPlc.evictionTracker().evictDataPage();
-
-            memPlc.metrics().updateEvictionRate();
+    /**
+     * Reserves free-list pages in the given data region for a row (or a batch of rows totaling {@code rowSize} bytes)
+     * about to be inserted.
+     *
+     * @param memPlc Data region.
+     * @param rowSize Size of the row, or the total size of all rows of a batch.
+     * @param bestEffort {@code True} if the insert can not be safely refused (see {@link PageEvictionTracker#reserve(long, boolean)}).
+     * @return Number of reserved pages to be released via {@link #releaseInRegion(DataRegion, long)}, or {@code 0} if
+     *      nothing is reserved: the reservation is not engaged for this region (see {@link #isReserveEnabled(DataRegion)})
+     *      or a best-effort insert is admitted without a reservation.
+     * @throws IgniteCheckedException If failed, or if the insert is refused: then the cause is the (unchecked)
+     *      {@link IgniteOutOfMemoryException}. The refusal is wrapped into a checked exception so that the callers
+     *      handling {@code IgniteCheckedException} (e.g. the futures that call {@code initialValue}) complete with the
+     *      error instead of leaking it; nothing has been changed and the failure handler is not involved.
+     */
+    public long reserveInRegion(DataRegion memPlc, long rowSize, boolean bestEffort) throws IgniteCheckedException {
+        try {
+            return memPlc.evictionTracker().reserve(rowSize, bestEffort);
         }
+        catch (IgniteOutOfMemoryException e) {
+            throw new IgniteCheckedException("Failed to reserve pages for a row insert: " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * Releases a reservation made by {@link #reserveInRegion(DataRegion, long, boolean)}.
+     *
+     * @param memPlc Data region the reservation was made in.
+     * @param pages Number of pages to release.
+     */
+    public void releaseInRegion(@Nullable DataRegion memPlc, long pages) {
+        if (memPlc != null && pages != 0)
+            memPlc.evictionTracker().releaseReserved(pages);
     }
 
     /**
@@ -1276,9 +1284,13 @@ public class IgniteCacheDatabaseSharedManager extends GridCacheSharedManagerAdap
         boolean trackable,
         PageReadWriteManager pmPageMgr
     ) throws IgniteCheckedException {
-        PageMemory pageMem = createPageMemory(createOrReuseMemoryProvider(plcCfg), memCfg, plcCfg, memMetrics, trackable, pmPageMgr);
+        if (plcCfg.getMemoryAllocator() == null)
+            plcCfg.setMemoryAllocator(memCfg.getMemoryAllocator());
 
-        return new DataRegion(pageMem, plcCfg, memMetrics, createPageEvictionTracker(plcCfg, pageMem));
+        PageMemory pageMem = createPageMemory(createOrReuseMemoryProvider(plcCfg), memCfg, plcCfg, memMetrics,
+            trackable, pmPageMgr);
+
+        return new DataRegion(pageMem, plcCfg, memMetrics, createPageEvictionTracker(plcCfg, pageMem, memMetrics));
     }
 
     /**
@@ -1315,7 +1327,7 @@ public class IgniteCacheDatabaseSharedManager extends GridCacheSharedManagerAdap
         File allocPath = buildAllocPath(plcCfg);
 
         return allocPath == null ?
-            new UnsafeMemoryProvider(log) :
+            new UnsafeMemoryProvider(log, plcCfg.getMemoryAllocator()) :
             new MappedFileMemoryProvider(
                 log,
                 allocPath);
@@ -1324,8 +1336,13 @@ public class IgniteCacheDatabaseSharedManager extends GridCacheSharedManagerAdap
     /**
      * @param plc data region Configuration.
      * @param pageMem Page memory.
+     * @param memMetrics Data region metrics.
      */
-    protected PageEvictionTracker createPageEvictionTracker(DataRegionConfiguration plc, PageMemory pageMem) {
+    protected PageEvictionTracker createPageEvictionTracker(
+        DataRegionConfiguration plc,
+        PageMemory pageMem,
+        DataRegionMetricsImpl memMetrics
+    ) {
         if (plc.getPageEvictionMode() == DataPageEvictionMode.DISABLED || plc.isPersistenceEnabled())
             return new NoOpPageEvictionTracker();
 
@@ -1334,13 +1351,13 @@ public class IgniteCacheDatabaseSharedManager extends GridCacheSharedManagerAdap
         PageMemoryNoStoreImpl pageMem0 = (PageMemoryNoStoreImpl)pageMem;
 
         if (Boolean.getBoolean("override.fair.fifo.page.eviction.tracker"))
-            return new FairFifoPageEvictionTracker(pageMem0, plc, cctx);
+            return new FairFifoPageEvictionTracker(pageMem0, plc, memMetrics, cctx);
 
         switch (plc.getPageEvictionMode()) {
             case RANDOM_LRU:
-                return new RandomLruPageEvictionTracker(pageMem0, plc, cctx);
+                return new RandomLruPageEvictionTracker(pageMem0, plc, memMetrics, cctx);
             case RANDOM_2_LRU:
-                return new Random2LruPageEvictionTracker(pageMem0, plc, cctx);
+                return new Random2LruPageEvictionTracker(pageMem0, plc, memMetrics, cctx);
             default:
                 return new NoOpPageEvictionTracker();
         }
@@ -1371,32 +1388,32 @@ public class IgniteCacheDatabaseSharedManager extends GridCacheSharedManagerAdap
     /**
      * Creates PageMemory with given size and memory provider.
      *
-     * @param memProvider Memory provider.
-     * @param memCfg Memory configuartion.
-     * @param memPlcCfg data region configuration.
-     * @param memMetrics DataRegionMetrics to collect memory usage metrics.
-     * @param pmPageMgr Page manager.
+     * @param memProvider Direct memory provider.
+     * @param dsCfg Data storage configuration.
+     * @param regCfg Data region configuration.
+     * @param regMetrics Data region metrics to collect memory usage metrics.
+     * @param pageMgr Page read/write manager.
      * @return PageMemory instance.
      */
     protected PageMemory createPageMemory(
         DirectMemoryProvider memProvider,
-        DataStorageConfiguration memCfg,
-        DataRegionConfiguration memPlcCfg,
-        DataRegionMetricsImpl memMetrics,
+        DataStorageConfiguration dsCfg,
+        DataRegionConfiguration regCfg,
+        DataRegionMetricsImpl regMetrics,
         boolean trackable,
-        PageReadWriteManager pmPageMgr
+        PageReadWriteManager pageMgr
     ) {
-        memMetrics.persistenceEnabled(false);
+        regMetrics.persistenceEnabled(false);
 
         PageMemory pageMem = new PageMemoryNoStoreImpl(
             cctx,
-            wrapMetricsMemoryProvider(memProvider, memMetrics),
-            memCfg.getPageSize(),
-            memPlcCfg,
-            memMetrics
+            wrapMetricsMemoryProvider(memProvider, regMetrics),
+            dsCfg.getPageSize(),
+            regCfg,
+            regMetrics
         );
 
-        memMetrics.pageMemory(pageMem);
+        regMetrics.pageMemory(pageMem);
 
         return pageMem;
     }
@@ -1483,24 +1500,15 @@ public class IgniteCacheDatabaseSharedManager extends GridCacheSharedManagerAdap
 
         assert cfg != null;
 
-        registerMetricsMBeans(cctx.gridConfig());
+        initPageMemoryDataStructures(cfg);
 
         startDataRegions();
 
-        initPageMemoryDataStructures(cfg);
-
         dataRegionsStarted = true;
 
-        if (log.isQuiet()) {
-            U.quiet(false, "Data Regions Started: " + dataRegionMap.size());
+        U.quietAndInfo(log, "Data Regions Started: " + dataRegionMap.size());
 
-            U.quietMultipleLines(false, IgniteKernal.dataStorageReport(this, false));
-        }
-        else if (log.isInfoEnabled()) {
-            log.info("Data Regions Started: " + dataRegionMap.size());
-
-            log.info(IgniteKernal.dataStorageReport(this, false));
-        }
+        ((IgniteKernal)cctx.kernalContext().grid()).dataStorageReport();
     }
 
     /** {@inheritDoc} */
@@ -1522,12 +1530,6 @@ public class IgniteCacheDatabaseSharedManager extends GridCacheSharedManagerAdap
             region.pageMemory().stop(shutdown);
 
             region.evictionTracker().stop();
-
-            unregisterMetricsMBean(
-                cctx.gridConfig(),
-                MBEAN_GROUP_NAME,
-                region.metrics().getName()
-            );
 
             region.metrics().remove();
         }
@@ -1602,26 +1604,6 @@ public class IgniteCacheDatabaseSharedManager extends GridCacheSharedManagerAdap
     }
 
     /**
-     * Warns on first eviction.
-     * @param regCfg data region configuration.
-     */
-    private void warnFirstEvict(DataRegionConfiguration regCfg) {
-        if (firstEvictWarn)
-            return;
-
-        // Do not move warning output to synchronized block (it causes warning in IDE).
-        synchronized (this) {
-            if (firstEvictWarn)
-                return;
-
-            firstEvictWarn = true;
-        }
-
-        U.warn(log, "Page-based evictions started." +
-                " Consider increasing 'maxSize' on Data Region configuration: " + regCfg.getName());
-    }
-
-    /**
      * Checking existence of a warm-up configuration.
      *
      * @param warmUpCfg Warm-up configuration.
@@ -1666,5 +1648,15 @@ public class IgniteCacheDatabaseSharedManager extends GridCacheSharedManagerAdap
             warmUpStrategies,
             (warmUpConfig) -> "Unknown data region warm-up configuration: " + errPostfix.get()
         );
+    }
+
+    /**
+     * Wal truncate callback.
+     *
+     * @param highBound Upper bound.
+     * @throws IgniteCheckedException If failed.
+     */
+    public void onWalTruncated(WALPointer highBound) throws IgniteCheckedException {
+        // No-op.
     }
 }

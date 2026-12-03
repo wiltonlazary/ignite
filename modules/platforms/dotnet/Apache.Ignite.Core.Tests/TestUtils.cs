@@ -27,6 +27,7 @@ namespace Apache.Ignite.Core.Tests
     using System.IO;
     using System.Linq;
     using System.Reflection;
+    using System.Text;
     using System.Threading;
     using Apache.Ignite.Core.Binary;
     using Apache.Ignite.Core.Cache.Affinity;
@@ -41,7 +42,9 @@ namespace Apache.Ignite.Core.Tests
     using Apache.Ignite.Core.Impl.Client;
     using Apache.Ignite.Core.Impl.Common;
     using Apache.Ignite.Core.Impl.Unmanaged.Jni;
+    using Apache.Ignite.Core.Lifecycle;
     using Apache.Ignite.Core.Log;
+    using Apache.Ignite.Core.Resource;
     using Apache.Ignite.Core.Tests.Process;
     using NUnit.Framework;
     using NUnit.Framework.Interfaces;
@@ -65,32 +68,28 @@ namespace Apache.Ignite.Core.Tests
         /** System cache name. */
         public const string UtilityCacheName = "ignite-sys-cache";
 
+        /** */
+        public const string JavaServiceName = "TestJavaService";
+        
         /** Work dir. */
         private static readonly string WorkDir =
             // ReSharper disable once AssignNullToNotNullAttribute
             Path.Combine(Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location), "ignite_work");
 
+        private static readonly IList<string> TestJvmOptsCommon = new List<string>
+        {
+            "-XX:+HeapDumpOnOutOfMemoryError",
+            "-ea",
+            "-DIGNITE_QUIET=true",
+            "-Duser.timezone=UTC",
+            "-DIGNITE_UPDATE_NOTIFIER=false"
+        };
+
         /** */
-        private static readonly IList<string> TestJvmOpts = Environment.Is64BitProcess
-            ? new List<string>
-            {
-                "-XX:+HeapDumpOnOutOfMemoryError",
-                "-Xms2g",
-                "-Xmx6g",
-                "-ea",
-                "-DIGNITE_QUIET=true",
-                "-Duser.timezone=UTC"
-            }
-            : new List<string>
-            {
-                "-XX:+HeapDumpOnOutOfMemoryError",
-                "-Xms64m",
-                "-Xmx99m",
-                "-ea",
-                "-DIGNITE_ATOMIC_CACHE_DELETE_HISTORY_SIZE=1000",
-                "-DIGNITE_QUIET=true",
-                "-Duser.timezone=UTC"
-            };
+        private static readonly IList<string> TestJvmOpts = (Environment.Is64BitProcess
+                ? new[] { "-Xms2g", "-Xmx2g" }
+                : new[] { "-Xms64m", "-Xmx99m", "-DIGNITE_ATOMIC_CACHE_DELETE_HISTORY_SIZE=1000" })
+            .Concat(TestJvmOptsCommon).ToList();
 
         /** */
         private static readonly IList<string> JvmDebugOpts =
@@ -135,6 +134,8 @@ namespace Apache.Ignite.Core.Tests
                 foreach (string opt in JvmDebugOpts)
                     ops.Add(opt);
             }
+            
+            ops.Add("-Dlog4j.configurationFile=" + IgniteHome.Resolve() + "/modules/core/src/test/config/log4j2-test.xml");
 
             return ops;
         }
@@ -370,7 +371,14 @@ namespace Apache.Ignite.Core.Tests
                 {
                     Endpoints = new[] { "127.0.0.1:47500" + (maxPort == null ? null : (".." + maxPort)) }
                 },
-                SocketTimeout = TimeSpan.FromSeconds(0.3)
+                SocketTimeout = TimeSpan.FromSeconds(0.3),
+                // If the finder port is squatted at bind time (e.g. lingering teardown of the previous
+                // fixture), the node binds the next port and the default infinite join retries the finder
+                // address forever, eating the whole suite execution timeout: fail the test fast instead.
+                // MaxAckTimeout caps the exponential handshake backoff, otherwise a single retry sweep
+                // takes up to 20 minutes and JoinTimeout, checked between sweeps, never gets a chance.
+                JoinTimeout = TimeSpan.FromMinutes(2),
+                MaxAckTimeout = TimeSpan.FromSeconds(10)
             };
         }
 
@@ -442,19 +450,18 @@ namespace Apache.Ignite.Core.Tests
         /// <param name="timeout">Timeout, in milliseconds.</param>
         public static void AssertHandleRegistryHasItems(IIgnite grid, int expectedCount, int timeout)
         {
-            var handleRegistry = ((Ignite)grid).HandleRegistry;
+            Func<IEnumerable<KeyValuePair<long, object>>> getItems = () =>
+                ((Ignite)grid).HandleRegistry.GetItems().Where(x => !(x.Value is LifecycleHandlerHolder));
 
-            expectedCount++;  // Skip default lifecycle bean
-
-            if (WaitForCondition(() => handleRegistry.Count == expectedCount, timeout))
+            if (WaitForCondition(() => getItems().Count() == expectedCount, timeout))
                 return;
 
-            var items = handleRegistry.GetItems().Where(x => !(x.Value is LifecycleHandlerHolder)).ToList();
+            var items = getItems().ToList();
 
             if (items.Any())
             {
                 Assert.Fail("HandleRegistry is not empty in grid '{0}' (expected {1}, actual {2}):\n '{3}'",
-                    grid.Name, expectedCount, handleRegistry.Count,
+                    grid.Name, expectedCount, items.Count,
                     items.Select(x => x.ToString()).Aggregate((x, y) => x + "\n" + y));
             }
         }
@@ -673,20 +680,16 @@ namespace Apache.Ignite.Core.Tests
         }
 
         /// <summary>
-        /// Deploys the Java service.
+        /// Deploys the Java service on all or specified nodes.
         /// </summary>
-        public static string DeployJavaService(IIgnite ignite)
+        public static void DeployJavaService(IIgnite ignite, IEnumerable<object> nodes = null)
         {
-            const string serviceName = "javaService";
-
             ignite.GetCompute()
-                .ExecuteJavaTask<object>("org.apache.ignite.platform.PlatformDeployServiceTask", serviceName);
+                .ExecuteJavaTask<object>("org.apache.ignite.platform.PlatformDeployServiceTask", nodes?.ToArray());
 
             var services = ignite.GetServices();
 
-            WaitForCondition(() => services.GetServiceDescriptors().Any(x => x.Name == serviceName), 1000);
-
-            return serviceName;
+            WaitForCondition(() => services.GetServiceDescriptors().Any(x => x.Name == TestUtils.JavaServiceName), 1000);
         }
 
         /// <summary>
@@ -716,11 +719,36 @@ namespace Apache.Ignite.Core.Tests
                     return;
                 }
 
-                var text = args != null
-                    ? string.Format(formatProvider ?? CultureInfo.InvariantCulture, message, args)
-                    : message;
+                var sb = new StringBuilder();
 
-                _listener.TestOutput(new TestOutput(text + Environment.NewLine, "Progress", _ctx.CurrentTest?.Id, _ctx.CurrentTest?.FullName));
+                if (args != null)
+                {
+                    sb.AppendFormat(formatProvider ?? CultureInfo.InvariantCulture, message, args);
+                }
+                else
+                {
+                    sb.Append(message);
+                }
+
+                if (nativeErrorInfo != null)
+                {
+                    sb.Append(Environment.NewLine).Append(nativeErrorInfo);
+                }
+
+                if (ex != null)
+                {
+                    sb.Append(Environment.NewLine).Append(ex);
+                }
+
+                sb.Append(Environment.NewLine);
+
+                var output = new TestOutput(
+                    text: sb.ToString(),
+                    stream: "Progress",
+                    testId: _ctx.CurrentTest?.Id,
+                    testName: _ctx.CurrentTest?.FullName);
+
+                _listener.TestOutput(output);
             }
 
             /** <inheritdoc /> */
@@ -728,6 +756,27 @@ namespace Apache.Ignite.Core.Tests
             {
                 return level >= LogLevel.Info;
             }
+        }
+    }
+
+    /** */
+    public  class SetUseBinaryArray : ILifecycleHandler
+    {
+        /** Task name. */
+        private const string SetUseTypedArrayTask = "org.apache.ignite.platform.PlatformSetUseBinaryArrayTask";
+
+        /** */
+        [InstanceResource]
+        private readonly IIgnite _ignite = null;
+
+        /** <inheritdoc /> */
+        public void OnLifecycleEvent(LifecycleEventType evt)
+        {
+            if (evt != LifecycleEventType.AfterNodeStart && evt != LifecycleEventType.BeforeNodeStop)
+                return;
+
+            _ignite.GetCompute()
+                .ExecuteJavaTask<object>(SetUseTypedArrayTask, evt == LifecycleEventType.AfterNodeStart);
         }
     }
 }

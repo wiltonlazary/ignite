@@ -20,6 +20,7 @@ package org.apache.ignite.internal.jdbc.thin;
 import java.sql.SQLException;
 import org.apache.ignite.internal.processors.odbc.jdbc.JdbcThinFeature;
 import org.apache.ignite.internal.util.HostAndPortRange;
+import org.apache.ignite.transactions.TransactionConcurrency;
 import org.jetbrains.annotations.Nullable;
 
 /**
@@ -146,16 +147,6 @@ public interface ConnectionProperties {
     public void setTcpNoDelay(boolean tcpNoDelay);
 
     /**
-     * @return Lazy query execution flag.
-     */
-    public boolean isLazy();
-
-    /**
-     * @param lazy Lazy query execution flag.
-     */
-    public void setLazy(boolean lazy);
-
-    /**
      * @return Skip reducer on update flag.
      */
     public boolean isSkipReducerOnUpdate();
@@ -164,16 +155,6 @@ public interface ConnectionProperties {
      * @param skipReducerOnUpdate Skip reducer on update flag.
      */
     public void setSkipReducerOnUpdate(boolean skipReducerOnUpdate);
-
-    /**
-     * @return Nested transactions handling strategy.
-     */
-    public String nestedTxMode();
-
-    /**
-     * @param nestedTxMode Nested transactions handling strategy.
-     */
-    public void nestedTxMode(String nestedTxMode);
 
     /**
      * Gets SSL connection mode.
@@ -227,7 +208,7 @@ public interface ConnectionProperties {
      *
      * @param sslCipherSuites SSL cipher suites.
      */
-     public void setSslCipherSuites(String sslCipherSuites);
+    public void setSslCipherSuites(String sslCipherSuites);
 
     /**
      * Gets algorithm that will be used to create a key manager.
@@ -412,18 +393,6 @@ public interface ConnectionProperties {
     public String getPassword();
 
     /**
-     * @return {@code true} if data page scan support is enabled for this connection, {@code false} if it's disabled
-     *     and {@code null} for server default.
-     */
-    @Nullable public Boolean isDataPageScanEnabled();
-
-    /**
-     * @param dataPageScanEnabled {@code true} if data page scan support is enabled for this connection,
-     *     if {@code false} then it's disabled, if {@code null} then server should use its default settings.
-     */
-    public void setDataPageScanEnabled(@Nullable Boolean dataPageScanEnabled);
-
-    /**
      * @return {@code true} if jdbc thin partition awareness is enabled for this connection,
      * {@code false} if it's disabled.
      */
@@ -558,4 +527,62 @@ public interface ConnectionProperties {
      * @param keepBinary Whether to keep binary objects in binary form.
      */
     public void setKeepBinary(boolean keepBinary);
+
+    /**
+     * @return SQL query engine name to use by a connection.
+     */
+    public String getQueryEngine();
+
+    /**
+     * Sets SQL query engine for a connection.
+     *
+     * @param qryEngine SQL Query engine name.
+     */
+    public void setQueryEngine(String qryEngine);
+
+    /**
+     * @return Transaction concurrency value.
+     */
+    public TransactionConcurrency getTransactionConcurrency();
+
+    /**
+     * Sets transaction concurrency.
+     *
+     * @param transactionConcurrency Transaction concurrecny.
+     */
+    public void setTransactionConcurrency(String transactionConcurrency);
+
+    /**
+     * @return Transaction timeout in milliseconds.
+     */
+    public int getTransactionTimeout();
+
+    /**
+     * Sets transaction timeout in milliseconds.
+     *
+     * @param transactionTimeout Transaction timeout in millicesonds.
+     */
+    public void setTransactionTimeout(int transactionTimeout) throws SQLException;
+
+    /**
+     * @return Transaction label.
+     */
+    public String getTransactionLabel();
+
+    /**
+     * Sets transaction label.
+     *
+     * @param transactionLabel Transaction label.
+     */
+    public void setTransactionLabel(String transactionLabel);
+
+    /**
+     * @return Local flag.
+     */
+    public boolean isLocal();
+
+    /**
+     * @param loc Local flag.
+     */
+    public void setLocal(boolean loc);
 }

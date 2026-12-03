@@ -292,17 +292,12 @@ public class GridDeploymentPerLoaderStore extends GridDeploymentStoreAdapter {
                 // Create peer class loader.
                 ClassLoader clsLdr = new GridDeploymentClassLoader(
                     meta.classLoaderId(),
-                    meta.userVersion(),
-                    meta.deploymentMode(),
+                    meta,
                     true,
                     ctx,
                     parent,
-                    meta.classLoaderId(),
-                    meta.senderNodeId(),
                     comm,
-                    ctx.config().getNetworkTimeout(),
                     log,
-                    ctx.config().getPeerClassLoadingLocalClassPathExclude(),
                     ctx.config().getPeerClassLoadingMissedResourcesCacheSize(),
                     false,
                     false);
@@ -514,11 +509,9 @@ public class GridDeploymentPerLoaderStore extends GridDeploymentStoreAdapter {
 
                 ClassLoader ldr = classLoader();
 
-                ctx.cache().onUndeployed(ldr);
-
                 // Clear optimized marshaller's cache.
-                if (ctx.config().getMarshaller() instanceof AbstractMarshaller)
-                    ((AbstractMarshaller)ctx.config().getMarshaller()).onUndeploy(ldr);
+                if (ctx.marshaller() instanceof AbstractMarshaller)
+                    ((AbstractMarshaller)ctx.marshaller()).onUndeploy(ldr);
 
                 clearSerializationCaches();
 

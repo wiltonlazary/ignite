@@ -119,12 +119,6 @@ BOOST_AUTO_TEST_CASE(IgniteGetAttribute)
     BOOST_REQUIRE(nodes[0].IsAttributeSet(ATTR_GRID_NAME));
     std::string gridName = nodes[0].GetAttribute<std::string>(ATTR_GRID_NAME);
     BOOST_REQUIRE(!gridName.empty());
-
-
-    const std::string ATTR_PHY_RAM = "org.apache.ignite.phy.ram";
-    BOOST_REQUIRE(nodes[0].IsAttributeSet(ATTR_PHY_RAM));
-    int64_t phyRam = nodes[0].GetAttribute<int64_t>(ATTR_PHY_RAM);
-    BOOST_REQUIRE(phyRam > 0);
 }
 
 BOOST_AUTO_TEST_CASE(IgniteGetAttributes)
@@ -198,7 +192,7 @@ BOOST_AUTO_TEST_CASE(IgniteGetId)
     BOOST_REQUIRE(id1 != Guid() && id2 != Guid() && id1 != id2);
 }
 
-BOOST_AUTO_TEST_CASE(IgniteIsClientDaemonLocal)
+BOOST_AUTO_TEST_CASE(IgniteIsClientLocal)
 {
     IgniteCluster cluster = server.GetCluster();
 
@@ -211,16 +205,14 @@ BOOST_AUTO_TEST_CASE(IgniteIsClientDaemonLocal)
     BOOST_REQUIRE(nodes.size() == 2);
 
     bool isClient = nodes[0].IsClient();
-    bool isDaemon = nodes[0].IsDaemon();
     bool isLocal = nodes[0].IsLocal();
 
-    BOOST_REQUIRE(!isClient && !isDaemon && isLocal);
+    BOOST_REQUIRE(!isClient && isLocal);
 
     isClient = nodes[1].IsClient();
-    isDaemon = nodes[1].IsDaemon();
     isLocal = nodes[1].IsLocal();
 
-    BOOST_REQUIRE(isClient && !isDaemon && !isLocal);
+    BOOST_REQUIRE(isClient && !isLocal);
 }
 
 BOOST_AUTO_TEST_CASE(IgniteGetOrder)

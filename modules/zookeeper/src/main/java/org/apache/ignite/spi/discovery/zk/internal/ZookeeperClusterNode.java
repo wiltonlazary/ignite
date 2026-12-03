@@ -27,21 +27,26 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
+import org.apache.ignite.IgniteCheckedException;
 import org.apache.ignite.cache.CacheMetrics;
 import org.apache.ignite.cluster.ClusterMetrics;
 import org.apache.ignite.internal.ClusterMetricsSnapshot;
 import org.apache.ignite.internal.IgniteNodeAttributes;
 import org.apache.ignite.internal.SecurityCredentialsAttrFilterPredicate;
 import org.apache.ignite.internal.managers.discovery.IgniteClusterNode;
+import org.apache.ignite.internal.processors.rollingupgrade.feature.IgniteNodeFeatureSet;
 import org.apache.ignite.internal.util.tostring.GridToStringExclude;
 import org.apache.ignite.internal.util.typedef.F;
 import org.apache.ignite.internal.util.typedef.internal.U;
 import org.apache.ignite.lang.IgniteProductVersion;
+import org.apache.ignite.marshaller.Marshallers;
+import org.apache.ignite.spi.IgniteSpiException;
 import org.apache.ignite.spi.discovery.DiscoveryMetricsProvider;
 import org.jetbrains.annotations.Nullable;
 
-import static org.apache.ignite.internal.IgniteNodeAttributes.ATTR_DAEMON;
+import static org.apache.ignite.internal.IgniteNodeAttributes.ATTR_IGNITE_FEATURES;
 import static org.apache.ignite.internal.IgniteNodeAttributes.ATTR_NODE_CONSISTENT_ID;
+import static org.apache.ignite.internal.util.lang.ClusterNodeFunc.eqNodes;
 
 /**
  * Zookeeper Cluster Node.
@@ -96,14 +101,6 @@ public class ZookeeperClusterNode implements IgniteClusterNode, Externalizable, 
     /** */
     private byte flags;
 
-    /** Daemon node flag. */
-    @GridToStringExclude
-    private transient boolean daemon;
-
-    /** Daemon node initialization flag. */
-    @GridToStringExclude
-    private transient volatile boolean daemonInit;
-
     /** */
     public ZookeeperClusterNode() {
         //No-op
@@ -150,6 +147,18 @@ public class ZookeeperClusterNode implements IgniteClusterNode, Externalizable, 
     /** {@inheritDoc} */
     @Override public UUID id() {
         return id;
+    }
+
+    /** {@inheritDoc} */
+    @Override public IgniteNodeFeatureSet features() {
+        byte[] nodeFeaturesAttr = attribute(ATTR_IGNITE_FEATURES);
+
+        try {
+            return Marshallers.jdk().unmarshal(nodeFeaturesAttr, U.gridClassLoader());
+        }
+        catch (IgniteCheckedException e) {
+            throw new IgniteSpiException("Failed to resolve Ignite Node Features", e);
+        }
     }
 
     /** {@inheritDoc} */
@@ -311,17 +320,6 @@ public class ZookeeperClusterNode implements IgniteClusterNode, Externalizable, 
     }
 
     /** {@inheritDoc} */
-    @Override public boolean isDaemon() {
-        if (!daemonInit) {
-            daemon = "true".equalsIgnoreCase((String)attribute(ATTR_DAEMON));
-
-            daemonInit = true;
-        }
-
-        return daemon;
-    }
-
-    /** {@inheritDoc} */
     @Override public boolean isClient() {
         return (CLIENT_NODE_MASK & flags) != 0;
     }
@@ -353,10 +351,10 @@ public class ZookeeperClusterNode implements IgniteClusterNode, Externalizable, 
     /** {@inheritDoc} */
     @Override public void readExternal(ObjectInput in) throws IOException, ClassNotFoundException {
         id = U.readUuid(in);
-        consistentId = (Serializable) in.readObject();
+        consistentId = (Serializable)in.readObject();
         internalId = in.readLong();
         order = in.readLong();
-        ver = (IgniteProductVersion) in.readObject();
+        ver = (IgniteProductVersion)in.readObject();
         attrs = U.sealMap(U.readMap(in));
         addrs = U.readCollection(in);
         hostNames = U.readCollection(in);
@@ -393,12 +391,13 @@ public class ZookeeperClusterNode implements IgniteClusterNode, Externalizable, 
 
     /** {@inheritDoc} */
     @Override public boolean equals(Object obj) {
-        return F.eqNodes(this, obj);
+        return eqNodes(this, obj);
     }
 
     /** {@inheritDoc} */
     @Override public String toString() {
         return "ZookeeperClusterNode [id=" + id +
+            ", dataCenterId=" + dataCenterId() +
             ", addrs=" + addrs +
             ", order=" + order +
             ", loc=" + loc +

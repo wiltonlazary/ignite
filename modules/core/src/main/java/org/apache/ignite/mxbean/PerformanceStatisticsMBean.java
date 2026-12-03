@@ -18,12 +18,14 @@
 package org.apache.ignite.mxbean;
 
 import org.apache.ignite.IgniteCheckedException;
-import org.apache.ignite.lang.IgniteExperimental;
 
 /**
  * MBean that provides access to performance statistics management.
+ *
+ * @see org.apache.ignite.internal.management.api.CommandMBean
+ * @deprecated Use managements API beans, instead.
  */
-@IgniteExperimental
+@Deprecated
 @MXBeanDescription("MBean provide access to performance statistics management.")
 public interface PerformanceStatisticsMBean {
     /** Start collecting performance statistics in the cluster. */

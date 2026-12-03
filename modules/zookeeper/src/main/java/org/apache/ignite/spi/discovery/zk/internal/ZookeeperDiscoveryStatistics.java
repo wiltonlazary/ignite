@@ -16,7 +16,7 @@
  */
 package org.apache.ignite.spi.discovery.zk.internal;
 
-import org.apache.ignite.internal.processors.metric.MetricRegistry;
+import org.apache.ignite.internal.processors.metric.MetricRegistryImpl;
 import org.apache.ignite.internal.processors.metric.impl.AtomicLongMetric;
 import org.apache.ignite.internal.processors.metric.impl.LongAdderMetric;
 import org.apache.ignite.internal.util.typedef.internal.S;
@@ -40,6 +40,10 @@ public class ZookeeperDiscoveryStatistics {
     private final LongAdderMetric leftNodesCnt = new LongAdderMetric(metricName(DISCO_METRICS, "LeftNodes"),
         "Left nodes count");
 
+    /** */
+    private final LongAdderMetric joinedClientNodesCnt = new LongAdderMetric(metricName(DISCO_METRICS, "JoinedClientNodes"),
+        "Joined client nodes count.");
+
     /** Communication error count. */
     private final LongAdderMetric commErrCnt = new LongAdderMetric(metricName(DISCO_METRICS, "CommunicationErrors"),
         "Communication errors count");
@@ -51,9 +55,10 @@ public class ZookeeperDiscoveryStatistics {
     /**
      * @param discoReg Discovery metric registry.
      */
-    public void registerMetrics(MetricRegistry discoReg) {
+    public void registerMetrics(MetricRegistryImpl discoReg) {
         discoReg.register(joinedNodesCnt);
         discoReg.register(failedNodesCnt);
+        discoReg.register(joinedClientNodesCnt);
         discoReg.register(leftNodesCnt);
         discoReg.register(commErrCnt);
         discoReg.register(topVer);
@@ -82,6 +87,11 @@ public class ZookeeperDiscoveryStatistics {
     /** */
     public void onNodeJoined() {
         joinedNodesCnt.increment();
+    }
+
+    /** */
+    public void onClientNodeJoined() {
+        joinedClientNodesCnt.increment();
     }
 
     /** */

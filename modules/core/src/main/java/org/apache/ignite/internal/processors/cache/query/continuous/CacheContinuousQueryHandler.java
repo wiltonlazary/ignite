@@ -17,13 +17,10 @@
 
 package org.apache.ignite.internal.processors.cache.query.continuous;
 
-import java.io.Externalizable;
-import java.io.IOException;
-import java.io.ObjectInput;
-import java.io.ObjectOutput;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -31,6 +28,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import javax.cache.configuration.Factory;
 import javax.cache.event.CacheEntryEvent;
 import javax.cache.event.CacheEntryEventFilter;
 import javax.cache.event.CacheEntryListener;
@@ -49,10 +47,18 @@ import org.apache.ignite.events.CacheQueryExecutedEvent;
 import org.apache.ignite.events.CacheQueryReadEvent;
 import org.apache.ignite.internal.GridKernalContext;
 import org.apache.ignite.internal.IgniteInternalFuture;
+import org.apache.ignite.internal.MarshallableMessage;
+import org.apache.ignite.internal.Marshalled;
+import org.apache.ignite.internal.Order;
+import org.apache.ignite.internal.UnregisteredBinaryTypeException;
+import org.apache.ignite.internal.UnregisteredClassException;
 import org.apache.ignite.internal.cluster.ClusterTopologyCheckedException;
+import org.apache.ignite.internal.managers.communication.CommunicationMarshalling;
 import org.apache.ignite.internal.managers.communication.GridIoPolicy;
 import org.apache.ignite.internal.managers.deployment.GridDeploymentInfo;
+import org.apache.ignite.internal.managers.deployment.P2PClassLoadingIssues;
 import org.apache.ignite.internal.processors.affinity.AffinityTopologyVersion;
+import org.apache.ignite.internal.processors.cache.CacheObject;
 import org.apache.ignite.internal.processors.cache.GridCacheAdapter;
 import org.apache.ignite.internal.processors.cache.GridCacheAffinityManager;
 import org.apache.ignite.internal.processors.cache.GridCacheContext;
@@ -66,22 +72,25 @@ import org.apache.ignite.internal.processors.continuous.GridContinuousBatch;
 import org.apache.ignite.internal.processors.continuous.GridContinuousHandler;
 import org.apache.ignite.internal.processors.continuous.GridContinuousQueryBatch;
 import org.apache.ignite.internal.processors.platform.cache.query.PlatformContinuousQueryFilter;
+import org.apache.ignite.internal.thread.pool.IgniteStripedThreadPoolExecutor;
 import org.apache.ignite.internal.util.future.GridFinishedFuture;
 import org.apache.ignite.internal.util.future.GridFutureAdapter;
 import org.apache.ignite.internal.util.lang.GridPlainRunnable;
 import org.apache.ignite.internal.util.typedef.CI1;
 import org.apache.ignite.internal.util.typedef.F;
-import org.apache.ignite.internal.util.typedef.T2;
 import org.apache.ignite.internal.util.typedef.internal.CU;
 import org.apache.ignite.internal.util.typedef.internal.S;
 import org.apache.ignite.internal.util.typedef.internal.U;
 import org.apache.ignite.lang.IgniteAsyncCallback;
 import org.apache.ignite.lang.IgniteBiTuple;
 import org.apache.ignite.lang.IgniteClosure;
-import org.apache.ignite.thread.IgniteStripedThreadPoolExecutor;
+import org.apache.ignite.marshaller.Marshaller;
+import org.apache.ignite.plugin.extensions.communication.AbstractMessage;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
+import static javax.cache.event.EventType.EXPIRED;
+import static javax.cache.event.EventType.REMOVED;
 import static org.apache.ignite.events.EventType.EVT_CACHE_QUERY_EXECUTED;
 import static org.apache.ignite.events.EventType.EVT_CACHE_QUERY_OBJECT_READ;
 import static org.apache.ignite.internal.processors.cache.distributed.dht.preloader.CachePartitionPartialCountersMap.toCountersMap;
@@ -90,10 +99,7 @@ import static org.apache.ignite.internal.processors.cache.query.continuous.Cache
 /**
  * Continuous query handler.
  */
-public class CacheContinuousQueryHandler<K, V> implements GridContinuousHandler {
-    /** */
-    private static final long serialVersionUID = 0L;
-
+public final class CacheContinuousQueryHandler<K, V> extends AbstractMessage implements GridContinuousHandler, MarshallableMessage {
     /** @see #IGNITE_CONTINUOUS_QUERY_BACKUP_ACK_THRESHOLD */
     public static final int DFLT_CONTINUOUS_QUERY_BACKUP_ACK_THRESHOLD = 100;
 
@@ -125,8 +131,8 @@ public class CacheContinuousQueryHandler<K, V> implements GridContinuousHandler 
      * Transformer implementation for processing received remote events.
      * They are already transformed so we simply return transformed value for event.
      */
-    private transient IgniteClosure<CacheEntryEvent<? extends K, ? extends V>, ?> returnValTrans =
-        new IgniteClosure<CacheEntryEvent<? extends K, ? extends V>, Object>() {
+    private IgniteClosure<CacheEntryEvent<? extends K, ? extends V>, ?> returnValTrans =
+        new IgniteClosure<>() {
             @Override public Object apply(CacheEntryEvent<? extends K, ? extends V> evt) {
                 assert evt.getKey() == null;
 
@@ -135,100 +141,153 @@ public class CacheContinuousQueryHandler<K, V> implements GridContinuousHandler 
         };
 
     /** Cache name. */
-    private String cacheName;
+    @Order(0)
+    String cacheName;
 
     /** Topic for ordered messages. */
-    private Object topic;
+    @Marshalled("topicBytes")
+    Object topic;
+
+    /** Marshalled {@link #topic}. */
+    @Order(1)
+    byte[] topicBytes;
 
     /** P2P unmarshalling future. */
-    protected transient IgniteInternalFuture<Void> p2pUnmarshalFut = new GridFinishedFuture<>();
+    protected volatile IgniteInternalFuture<Void> p2pUnmarshalFut = new GridFinishedFuture<>();
 
     /** Initialization future. */
-    protected transient IgniteInternalFuture<Void> initFut;
+    protected IgniteInternalFuture<Void> initFut;
 
     /** Local listener. */
-    private transient CacheEntryUpdatedListener<K, V> locLsnr;
+    private CacheEntryUpdatedListener<K, V> locLsnr;
 
     /** Remote filter. */
-    private CacheEntryEventSerializableFilter<K, V> rmtFilter;
+    volatile CacheEntryEventSerializableFilter<K, V> rmtFilter;
 
-    /** Deployable object for filter. */
-    private CacheContinuousQueryDeployableObject rmtFilterDep;
+    /** Deployable object for {@link #rmtFilter}. Is {@code null} if no external marsshalling used. */
+    @Order(2)
+    @Nullable volatile CacheContinuousQueryDeployableObject rmtFilterDep;
+
+    /** Marshalled {@link #rmtFilter} if {@link #rmtFilterDep} is {@code null}. */
+    @Order(3)
+    @Nullable volatile byte[] rmtFilterBytes;
+
+    /** Remote filter factory. */
+    @Nullable volatile Factory<? extends CacheEntryEventFilter> rmtFilterFactory;
+
+    /** Deployable object for {@link #rmtFilterFactory}. Is {@code null} if no external marsshalling used. */
+    @Order(4)
+    volatile CacheContinuousQueryDeployableObject rmtFilterFactoryDep;
+
+    /** Marshalled {@link #rmtFilterFactory} if {@link #rmtFilterFactoryDep} is {@code null}. */
+    @Order(5)
+    @Nullable volatile byte[] rmtFilterFactoryBytes;
+
+    /** Remote filter created by {@link #rmtFilterFactory}. */
+    private CacheEntryEventFilter rmtFilterFromFactory;
+
+    /** Event types for JCache API. */
+    @Order(6)
+    byte types;
+
+    /** Remote transformer factory. */
+    volatile Factory<? extends IgniteClosure<CacheEntryEvent<? extends K, ? extends V>, ?>> rmtTransFactory;
+
+    /** Deployable object for {@link #rmtTransFactory}. Is {@code null} if no external marsshalling used. */
+    @Order(7)
+    volatile CacheContinuousQueryDeployableObject rmtTransFactoryDep;
+
+    /** Marshalled {@link #rmtTransFactory} if {@link #rmtTransFactoryDep} is {@code null}. */
+    @Order(8)
+    @Nullable volatile byte[] rmtTransFactoryBytes;
+
+    /** Remote transformer created by {@link #rmtTransFactory}. */
+    private IgniteClosure<CacheEntryEvent<? extends K, ? extends V>, ?> rmtTrans;
+
+    /** Local listener for transformed events. */
+    private EventListener<?> locTransLsnr;
 
     /** Internal flag. */
-    private boolean internal;
+    @Order(9)
+    boolean internal;
 
     /** Notify existing flag. */
-    private boolean notifyExisting;
+    @Order(10)
+    boolean notifyExisting;
 
     /** Old value required flag. */
-    private boolean oldValRequired;
+    @Order(11)
+    boolean oldValRequired;
 
     /** Synchronous flag. */
-    private boolean sync;
+    @Order(12)
+    boolean sync;
 
     /** Ignore expired events flag. */
-    private boolean ignoreExpired;
+    @Order(13)
+    boolean ignoreExpired;
 
     /** Task name hash code. */
-    private int taskHash;
+    @Order(14)
+    int taskHash;
 
     /** Whether to skip primary check for REPLICATED cache. */
-    private transient boolean skipPrimaryCheck;
+    boolean skipPrimaryCheck;
 
     /** */
-    private transient boolean locOnly;
+    private boolean locOnly;
 
     /** */
-    private boolean keepBinary;
+    @Order(15)
+    boolean keepBinary;
 
     /** */
-    private transient ConcurrentMap<Integer, CacheContinuousQueryPartitionRecovery> rcvs;
+    private ConcurrentMap<Integer, CacheContinuousQueryPartitionRecovery> rcvs;
 
     /** */
-    private transient ConcurrentMap<Integer, CacheContinuousQueryEventBuffer> entryBufs;
+    private ConcurrentMap<Integer, CacheContinuousQueryEventBuffer> entryBufs;
 
     /** */
-    private transient CacheContinuousQueryAcknowledgeBuffer ackBuf;
+    private CacheContinuousQueryAcknowledgeBuffer ackBuf;
 
     /** */
-    private transient int cacheId;
+    private int cacheId;
 
     /** */
-    private transient volatile Map<Integer, T2<Long, Long>> initUpdCntrs;
+    private volatile Map<Integer, Long> initUpdCntrs;
 
     /** */
-    private transient volatile Map<UUID, Map<Integer, T2<Long, Long>>> initUpdCntrsPerNode;
+    private volatile Map<UUID, Map<Integer, Long>> initUpdCntrsPerNode;
 
     /** */
-    private transient volatile AffinityTopologyVersion initTopVer;
+    private volatile AffinityTopologyVersion initTopVer;
 
     /** */
-    private transient volatile boolean nodeLeft;
+    private volatile boolean nodeLeft;
 
     /** */
-    private transient boolean ignoreClsNotFound;
+    private boolean ignoreClsNotFound;
 
     /** */
-    transient boolean asyncCb;
+    boolean asyncCb;
 
     /** */
-    private transient UUID nodeId;
+    private UUID nodeId;
 
     /** */
-    private transient UUID routineId;
+    private UUID routineId;
 
     /** Local update counters values on listener start. Used for skipping events fired before the listener start. */
-    private transient volatile Map<Integer, T2<Long, Long>> locInitUpdCntrs;
+    private volatile Map<Integer, Long> locInitUpdCntrs;
 
     /** */
-    private transient GridKernalContext ctx;
+    private GridKernalContext ctx;
 
     /** */
-    private transient IgniteLogger log;
+    private IgniteLogger log;
 
     /**
-     * Required by {@link Externalizable}.
+     * Empty constructor for serialization purposes.
      */
     public CacheContinuousQueryHandler() {
         // No-op.
@@ -244,6 +303,7 @@ public class CacheContinuousQueryHandler<K, V> implements GridContinuousHandler 
      * @param oldValRequired Old value required flag.
      * @param sync Synchronous flag.
      * @param ignoreExpired Ignore expired events flag.
+     * @param ignoreClsNotFound Ignore class not found flag.
      */
     public CacheContinuousQueryHandler(
         String cacheName,
@@ -269,10 +329,93 @@ public class CacheContinuousQueryHandler<K, V> implements GridContinuousHandler 
     }
 
     /**
+     * @param cacheName Cache name.
+     * @param topic Topic for ordered messages.
+     * @param locLsnr Local listener.
+     * @param rmtFilterFactory Remote filter factory.
+     * @param oldValRequired Old value required flag.
+     * @param sync Synchronous flag.
+     * @param ignoreExpired Ignore expired events flag.
+     * @param ignoreClsNotFound Ignore class not found flag.
+     * @param types Event types for JCache API, {@code null} for non-JCache queries.
+     */
+    public CacheContinuousQueryHandler(
+        String cacheName,
+        Object topic,
+        @Nullable CacheEntryUpdatedListener<K, V> locLsnr,
+        @Nullable Factory<? extends CacheEntryEventFilter<K, V>> rmtFilterFactory,
+        boolean oldValRequired,
+        boolean sync,
+        boolean ignoreExpired,
+        boolean ignoreClsNotFound,
+        @Nullable Byte types) {
+        this(cacheName,
+            topic,
+            locLsnr,
+            null,
+            oldValRequired,
+            sync,
+            ignoreExpired,
+            ignoreClsNotFound);
+
+        this.rmtFilterFactory = rmtFilterFactory;
+
+        if (types != null) {
+            assert types != 0;
+
+            this.types = types;
+        }
+    }
+
+    /**
+     * @param cacheName Cache name.
+     * @param topic Topic.
+     * @param locTransLsnr Local listener of transformed events
+     * @param rmtFilterFactory Remote filter factory.
+     * @param rmtTransFactory Remote transformer factory.
+     * @param oldValRequired OldValRequired flag.
+     * @param sync Sync flag.
+     * @param ignoreExpired IgnoreExpired flag.
+     * @param ignoreClsNotFound IgnoreClassNotFoundException flag.
+     */
+    public CacheContinuousQueryHandler(
+        String cacheName,
+        Object topic,
+        EventListener<?> locTransLsnr,
+        @Nullable Factory<? extends CacheEntryEventFilter<K, V>> rmtFilterFactory,
+        Factory<? extends IgniteClosure<CacheEntryEvent<? extends K, ? extends V>, ?>> rmtTransFactory,
+        boolean oldValRequired,
+        boolean sync,
+        boolean ignoreExpired,
+        boolean ignoreClsNotFound) {
+        this(cacheName,
+            topic,
+            null,
+            rmtFilterFactory,
+            oldValRequired,
+            sync,
+            ignoreExpired,
+            ignoreClsNotFound,
+            null);
+
+        assert rmtTransFactory != null;
+
+        this.locTransLsnr = locTransLsnr;
+        this.rmtTransFactory = rmtTransFactory;
+    }
+
+    /**
      * @param internal Internal query.
      */
     public void internal(boolean internal) {
         this.internal = internal;
+    }
+
+    /**
+     * @return {@code True} if query is internal.
+     */
+    public boolean internal() {
+        return internal;
     }
 
     /**
@@ -302,11 +445,6 @@ public class CacheContinuousQueryHandler<K, V> implements GridContinuousHandler 
      */
     public void localOnly(boolean locOnly) {
         this.locOnly = locOnly;
-    }
-
-    /** @return {@code True} if handler are local only, {@code false} otherwise. */
-    public boolean localOnly() {
-        return locOnly;
     }
 
     /**
@@ -356,15 +494,15 @@ public class CacheContinuousQueryHandler<K, V> implements GridContinuousHandler 
     }
 
     /** {@inheritDoc} */
-    @Override public void updateCounters(AffinityTopologyVersion topVer, Map<UUID, Map<Integer, T2<Long, Long>>> cntrsPerNode,
-        Map<Integer, T2<Long, Long>> cntrs) {
-        this.initUpdCntrsPerNode = cntrsPerNode;
-        this.initUpdCntrs = cntrs;
-        this.initTopVer = topVer;
+    @Override public void updateCounters(AffinityTopologyVersion topVer, Map<UUID, Map<Integer, Long>> cntrsPerNode,
+        Map<Integer, Long> cntrs) {
+        initUpdCntrsPerNode = cntrsPerNode;
+        initUpdCntrs = cntrs;
+        initTopVer = topVer;
     }
 
     /** {@inheritDoc} */
-    @Override public Map<Integer, T2<Long, Long>> updateCounters() {
+    @Override public Map<Integer, Long> updateCounters() {
         return locInitUpdCntrs;
     }
 
@@ -375,12 +513,18 @@ public class CacheContinuousQueryHandler<K, V> implements GridContinuousHandler 
         assert routineId != null;
         assert ctx != null;
 
+        if (locTransLsnr != null) {
+            ctx.resource().injectGeneric(locTransLsnr);
+
+            asyncCb = U.hasAnnotation(locTransLsnr, IgniteAsyncCallback.class);
+        }
+
         initLocalListener(locLsnr, ctx);
 
         if (initFut == null) {
-            initFut = p2pUnmarshalFut.chain((fut) -> {
+            initFut = p2pUnmarshalFut.chain(() -> {
                 try {
-                    fut.get();
+                    p2pUnmarshalFut.get();
 
                     initRemoteFilter(getEventFilter0(), ctx);
 
@@ -422,21 +566,21 @@ public class CacheContinuousQueryHandler<K, V> implements GridContinuousHandler 
             @Override public void onBeforeRegister() {
                 GridCacheContext<K, V> cctx = cacheContext(ctx);
 
-                if (cctx != null && !cctx.isLocal())
+                if (cctx != null)
                     cctx.topology().readLock();
             }
 
             @Override public void onAfterRegister() {
                 GridCacheContext<K, V> cctx = cacheContext(ctx);
 
-                if (cctx != null && !cctx.isLocal())
+                if (cctx != null)
                     cctx.topology().readUnlock();
             }
 
             @Override public void onRegister() {
                 GridCacheContext<K, V> cctx = cacheContext(ctx);
 
-                if (cctx != null && !cctx.isLocal())
+                if (cctx != null)
                     locInitUpdCntrs = toCountersMap(cctx.topology().localUpdateCounters(false));
             }
 
@@ -448,7 +592,7 @@ public class CacheContinuousQueryHandler<K, V> implements GridContinuousHandler 
                 boolean primary,
                 final boolean recordIgniteEvt,
                 GridDhtAtomicAbstractUpdateFuture fut) {
-                if (ignoreExpired && evt.getEventType() == EventType.EXPIRED)
+                if (ignoreExpired && evt.getEventType() == EXPIRED)
                     return;
 
                 if (log.isDebugEnabled())
@@ -458,9 +602,6 @@ public class CacheContinuousQueryHandler<K, V> implements GridContinuousHandler 
 
                 // Check that cache stopped.
                 if (cctx == null)
-                    return;
-
-                if (!needNotify(false, cctx, -1, -1, evt))
                     return;
 
                 // skipPrimaryCheck is set only when listen locally for replicated cache events.
@@ -572,9 +713,6 @@ public class CacheContinuousQueryHandler<K, V> implements GridContinuousHandler 
                 if (skipCtx == null)
                     skipCtx = new CounterSkipContext(part, cntr, topVer);
 
-                if (!needNotify(true, cctx, part, cntr, null))
-                    return skipCtx;
-
                 if (loc) {
                     assert !locOnly;
 
@@ -586,7 +724,8 @@ public class CacheContinuousQueryHandler<K, V> implements GridContinuousHandler 
                                 @Override public void run() {
                                     try {
                                         notifyLocalListener(evts, getTransformer());
-                                    } catch (IgniteCheckedException ex) {
+                                    }
+                                    catch (IgniteCheckedException ex) {
                                         U.error(ctx.log(CU.CONTINUOUS_QRY_LOG_CATEGORY),
                                             "Failed to notify local listener.", ex);
                                     }
@@ -598,7 +737,8 @@ public class CacheContinuousQueryHandler<K, V> implements GridContinuousHandler 
                                 @Override public void run() {
                                     try {
                                         notifyLocalListener(evts, getTransformer());
-                                    } catch (IgniteCheckedException ex) {
+                                    }
+                                    catch (IgniteCheckedException ex) {
                                         U.error(ctx.log(CU.CONTINUOUS_QRY_LOG_CATEGORY),
                                             "Failed to notify local listener.", ex);
                                     }
@@ -660,36 +800,8 @@ public class CacheContinuousQueryHandler<K, V> implements GridContinuousHandler 
                 return locOnly && !skipPrimaryCheck;
             }
 
-            /**
-             * Checks whether it is need to notify listeners.
-             *
-             * @param skipEvt {@code True} if this is a skip counter event.
-             * @param cctx Cache context.
-             * @param part Partition id.
-             * @param cntr Update counter.
-             * @param evt CQ event.
-             * @return {@code True} if notification should happen immediately, or {@code false} if it should be delayed.
-             */
-            private boolean needNotify(boolean skipEvt,
-                GridCacheContext cctx,
-                int part,
-                long cntr,
-                CacheContinuousQueryEvent evt) {
-                assert !skipEvt || evt == null;
-                assert skipEvt || part == -1 && cntr == -1; // part == -1 && cntr == -1 means skip counter.
-
-                if (!cctx.mvccEnabled() || cctx.isLocal())
-                    return true;
-
-                assert locInitUpdCntrs != null;
-
-                cntr = skipEvt ? cntr : evt.getPartitionUpdateCounter();
-                part = skipEvt ? part : evt.partitionId();
-
-                T2<Long, Long> initCntr = locInitUpdCntrs.get(part);
-
-                // Do not notify listener if entry was updated before the query is started.
-                return initCntr == null || cntr >= initCntr.get2();
+            @Override public boolean isLocalOnly() {
+                return locOnly;
             }
         };
 
@@ -701,7 +813,7 @@ public class CacheContinuousQueryHandler<K, V> implements GridContinuousHandler 
         RegisterStatus regStatus = mgr.registerListener(routineId, lsnr, internal);
 
         if (regStatus == RegisterStatus.REGISTERED)
-            initFut.listen(res -> sendQueryExecutedEvent());
+            initFut.listen(this::sendQueryExecutedEvent);
 
         return regStatus;
     }
@@ -804,6 +916,17 @@ public class CacheContinuousQueryHandler<K, V> implements GridContinuousHandler 
      * @return Cache entry event filter.
      */
     protected CacheEntryEventFilter getEventFilter0() {
+        if (rmtFilterFactory != null) {
+            if (rmtFilterFromFactory == null) {
+                rmtFilterFromFactory = rmtFilterFactory.create();
+
+                if (types != 0)
+                    rmtFilterFromFactory = new JCacheQueryRemoteFilter(rmtFilterFromFactory, types);
+            }
+
+            return rmtFilterFromFactory;
+        }
+
         return rmtFilter;
     }
 
@@ -820,14 +943,17 @@ public class CacheContinuousQueryHandler<K, V> implements GridContinuousHandler 
      * @return Cache entry event transformer.
      */
     public IgniteClosure<CacheEntryEvent<? extends K, ? extends V>, ?> getTransformer0() {
-        return null;
+        if (rmtTrans == null && rmtTransFactory != null)
+            rmtTrans = rmtTransFactory.create();
+
+        return rmtTrans;
     }
 
     /**
      * @return Local listener of transformed events.
      */
     @Nullable public EventListener<?> localTransformedEventListener() {
-        return null;
+        return locTransLsnr;
     }
 
     /**
@@ -838,13 +964,8 @@ public class CacheContinuousQueryHandler<K, V> implements GridContinuousHandler 
      */
     private void prepareEntry(GridCacheContext cctx, UUID nodeId, CacheContinuousQueryEntry entry)
         throws IgniteCheckedException {
-        if (cctx.kernalContext().config().isPeerClassLoadingEnabled() && cctx.discovery().node(nodeId) != null) {
-            entry.prepareMarshal(cctx);
-
+        if (cctx.kernalContext().config().isPeerClassLoadingEnabled() && cctx.discovery().node(nodeId) != null)
             cctx.deploy().prepare(entry);
-        }
-        else
-            entry.prepareMarshal(cctx);
     }
 
     /**
@@ -852,16 +973,12 @@ public class CacheContinuousQueryHandler<K, V> implements GridContinuousHandler 
      * @throws IgniteCheckedException In case of error.
      */
     void waitTopologyFuture(GridKernalContext ctx) throws IgniteCheckedException {
-        GridCacheContext<K, V> cctx = cacheContext(ctx);
+        AffinityTopologyVersion topVer = initTopVer;
 
-        if (!cctx.isLocal()) {
-            AffinityTopologyVersion topVer = initTopVer;
+        cacheContext(ctx).shared().exchange().affinityReadyFuture(topVer).get();
 
-            cacheContext(ctx).shared().exchange().affinityReadyFuture(topVer).get();
-
-            for (int partId = 0; partId < cacheContext(ctx).affinity().partitions(); partId++)
-                getOrCreatePartitionRecovery(ctx, partId, topVer);
-        }
+        for (int partId = 0; partId < cacheContext(ctx).affinity().partitions(); partId++)
+            getOrCreatePartitionRecovery(ctx, partId, topVer);
     }
 
     /** {@inheritDoc} */
@@ -984,7 +1101,7 @@ public class CacheContinuousQueryHandler<K, V> implements GridContinuousHandler 
                     }
                 }
 
-                e.unmarshal(cctx, ldr);
+                CommunicationMarshalling.unmarshal(e, ctx, cctx.cacheObjectContext(), ldr);
 
                 Collection<CacheEntryEvent<? extends K, ? extends V>> evts = handleEvent(ctx, e);
 
@@ -1037,7 +1154,10 @@ public class CacheContinuousQueryHandler<K, V> implements GridContinuousHandler 
             if (notify && getEventFilter() != null)
                 notify = getEventFilter().evaluate(evt);
         }
-        catch (Exception e) {
+        catch (NoClassDefFoundError e) {
+            P2PClassLoadingIssues.rethrowDisarmedP2PClassLoadingFailure(e);
+        }
+        catch (Throwable e) {
             U.error(log, "CacheEntryEventFilter failed: " + e);
         }
 
@@ -1078,21 +1198,9 @@ public class CacheContinuousQueryHandler<K, V> implements GridContinuousHandler 
                     notifyLocalListener(F.asList(evt), trans);
             }
             else {
-                if (!entry.isFiltered()) {
-                    if (trans != null)
-                        entry = transformToEntry(trans, evt);
+                Object transVal = trans != null && !entry.isFiltered() ? transform(trans, evt) : null;
 
-                    prepareEntry(cctx, nodeId, entry);
-                }
-
-                Object entryOrList = handleEntry(cctx, entry);
-
-                if (entryOrList != null) {
-                    if (log.isDebugEnabled())
-                        log.debug("Send the following event to listener: " + entryOrList);
-
-                    ctx.continuous().addNotification(nodeId, routineId, entryOrList, topic, sync, true);
-                }
+                notifyRemoteListener(cctx, evt, trans != null, transVal);
             }
         }
         catch (ClusterTopologyCheckedException ex) {
@@ -1142,6 +1250,56 @@ public class CacheContinuousQueryHandler<K, V> implements GridContinuousHandler 
     }
 
     /**
+     * Converts the event for the listener on another node and sends it.
+     *
+     * @param cctx Cache context.
+     * @param evt Event.
+     * @param transformed Whether the query has a transformer.
+     * @param transVal Transformer result.
+     */
+    private void notifyRemoteListener(GridCacheContext<K, V> cctx, CacheContinuousQueryEvent<K, V> evt,
+        boolean transformed, @Nullable Object transVal) {
+        try {
+            CacheContinuousQueryEntry entry = evt.entry();
+
+            if (!entry.isFiltered()) {
+                if (transformed) {
+                    try {
+                        entry = transformToEntry(transVal, evt);
+                    }
+                    catch (UnregisteredClassException | UnregisteredBinaryTypeException ex) {
+                        // Registration is not allowed under the topology lock, so retry in the async callback pool.
+                        ctx.pools().asyncCallbackPool().execute(
+                            () -> notifyRemoteListener(cctx, evt, true, transVal),
+                            evt.partitionId());
+
+                        return;
+                    }
+                }
+
+                prepareEntry(cctx, nodeId, entry);
+            }
+
+            Object entryOrList = handleEntry(cctx, entry);
+
+            if (entryOrList != null) {
+                if (log.isDebugEnabled())
+                    log.debug("Send the following event to listener: " + entryOrList);
+
+                ctx.continuous().addNotification(nodeId, routineId, entryOrList, topic, sync, true);
+            }
+        }
+        catch (ClusterTopologyCheckedException ex) {
+            if (log.isDebugEnabled())
+                log.debug("Failed to send event notification to node, node left cluster " +
+                    "[node=" + nodeId + ", err=" + ex + ']');
+        }
+        catch (Exception ex) {
+            U.error(ctx.log(CU.CONTINUOUS_QRY_LOG_CATEGORY), "Failed to send event notification to node: " + nodeId, ex);
+        }
+    }
+
+    /**
      * Notifies local listener.
      *
      * @param evts Events.
@@ -1156,11 +1314,16 @@ public class CacheContinuousQueryHandler<K, V> implements GridContinuousHandler 
         if (F.isEmpty(evts))
             return;
 
-        if (locLsnr != null)
-            locLsnr.onUpdated(evts);
+        try {
+            if (locLsnr != null)
+                locLsnr.onUpdated(evts);
 
-        if (locTransLsnr != null)
-            locTransLsnr.onUpdated(transform(trans, evts));
+            if (locTransLsnr != null)
+                locTransLsnr.onUpdated(transform(trans, evts));
+        }
+        catch (Throwable e) {
+            log.warning("Failed to invoke continues query listener", e);
+        }
     }
 
     /**
@@ -1193,9 +1356,9 @@ public class CacheContinuousQueryHandler<K, V> implements GridContinuousHandler 
         CacheContinuousQueryPartitionRecovery rec = rcvs.get(partId);
 
         if (rec == null) {
-            T2<Long, Long> partCntrs = null;
+            Long partCntr = null;
 
-            Map<UUID, Map<Integer, T2<Long, Long>>> initUpdCntrsPerNode = this.initUpdCntrsPerNode;
+            Map<UUID, Map<Integer, Long>> initUpdCntrsPerNode = this.initUpdCntrsPerNode;
 
             if (initUpdCntrsPerNode != null) {
                 GridCacheContext<K, V> cctx = cacheContext(ctx);
@@ -1203,22 +1366,21 @@ public class CacheContinuousQueryHandler<K, V> implements GridContinuousHandler 
                 GridCacheAffinityManager aff = cctx.affinity();
 
                 for (ClusterNode node : aff.nodesByPartition(partId, topVer)) {
-                    Map<Integer, T2<Long, Long>> map = initUpdCntrsPerNode.get(node.id());
+                    Map<Integer, Long> map = initUpdCntrsPerNode.get(node.id());
 
                     if (map != null) {
-                        partCntrs = map.get(partId);
+                        partCntr = map.get(partId);
 
                         break;
                     }
                 }
             }
             else if (initUpdCntrs != null)
-                partCntrs = initUpdCntrs.get(partId);
+                partCntr = initUpdCntrs.get(partId);
 
-            rec = new CacheContinuousQueryPartitionRecovery(ctx.log(CU.CONTINUOUS_QRY_LOG_CATEGORY), topVer,
-                partCntrs != null ? partCntrs.get2() : null);
-
-            CacheContinuousQueryPartitionRecovery oldRec = rcvs.putIfAbsent(partId, rec);
+            Long partCntr0 = partCntr;
+            CacheContinuousQueryPartitionRecovery oldRec = rcvs.computeIfAbsent(partId, k ->
+                    new CacheContinuousQueryPartitionRecovery(ctx.log(CU.CONTINUOUS_QRY_LOG_CATEGORY), topVer, partCntr0));
 
             if (oldRec != null)
                 rec = oldRec;
@@ -1237,7 +1399,7 @@ public class CacheContinuousQueryHandler<K, V> implements GridContinuousHandler 
 
         CacheContinuousQueryEventBuffer buf = partitionBuffer(cctx, e.partition());
 
-        buf.processEntry(e.copyWithDataReset(), true);
+        buf.processEntry(e, true);
     }
 
     /**
@@ -1256,10 +1418,10 @@ public class CacheContinuousQueryHandler<K, V> implements GridContinuousHandler 
                 return e;
         }
 
-        // Initial query entry.
-        // This events should be fired immediately.
+        // Initial query entry. This events should be fired immediately.
+        // A filtered one carries nothing but a counter the receiver discards, so it is not sent at all.
         if (e.updateCounter() == -1L)
-            return e;
+            return e.isFiltered() ? null : e;
 
         CacheContinuousQueryEventBuffer buf = partitionBuffer(cctx, e.partition());
 
@@ -1297,8 +1459,52 @@ public class CacheContinuousQueryHandler<K, V> implements GridContinuousHandler 
         assert ctx != null;
         assert ctx.config().isPeerClassLoadingEnabled();
 
-        if (rmtFilter != null && !U.isGrid(rmtFilter.getClass()))
+        // TODO : Remove this check after https://issues.apache.org/jira/browse/IGNITE-28945
+        if (rmtFilterDep != null || rmtFilterFactoryDep != null || rmtTransFactoryDep != null)
+            return;
+
+        /**
+         * Some filters, factories might be an Ignite-internals and do not require external marshaling. But there is no
+         * quarantine that a user-defuned class is not included in a wrap like {@link SecurityAwareFilter}. Hence, we always
+         * externally-marshall here.
+         */
+        if (rmtFilter != null)
             rmtFilterDep = new CacheContinuousQueryDeployableObject(rmtFilter, ctx);
+
+        if (rmtFilterFactory != null)
+            rmtFilterFactoryDep = new CacheContinuousQueryDeployableObject(rmtFilterFactory, ctx);
+
+        if (rmtTransFactory != null)
+            rmtTransFactoryDep = new CacheContinuousQueryDeployableObject(rmtTransFactory, ctx);
+    }
+
+    /** {@inheritDoc} */
+    @Override public void marshal(Marshaller marsh) throws IgniteCheckedException {
+        if (rmtFilter != null && rmtFilterDep == null)
+            rmtFilterBytes = marsh.marshal(rmtFilter);
+
+        if (rmtFilterFactory != null && rmtFilterFactoryDep == null)
+            rmtFilterFactoryBytes = marsh.marshal(rmtFilterFactory);
+
+        if (rmtTransFactory != null && rmtTransFactoryDep == null)
+            rmtTransFactoryBytes = marsh.marshal(rmtTransFactory);
+    }
+
+    /** {@inheritDoc} */
+    @Override public void unmarshal(Marshaller marsh, ClassLoader clsLdr) throws IgniteCheckedException {
+        if (rmtFilterBytes != null && rmtFilterDep == null)
+            rmtFilter = marsh.unmarshal(rmtFilterBytes, clsLdr);
+
+        if (rmtFilterFactoryBytes != null && rmtFilterFactoryDep == null)
+            rmtFilterFactory = marsh.unmarshal(rmtFilterFactoryBytes, clsLdr);
+
+        if (rmtTransFactoryBytes != null && rmtTransFactoryDep == null)
+            rmtTransFactory = marsh.unmarshal(rmtTransFactoryBytes, clsLdr);
+
+        if (rmtFilterDep != null || rmtFilterFactoryDep != null || rmtTransFactoryDep != null)
+            p2pUnmarshalFut = new GridFutureAdapter<>();
+
+        cacheId = CU.cacheId(cacheName);
     }
 
     /** {@inheritDoc} */
@@ -1307,49 +1513,35 @@ public class CacheContinuousQueryHandler<K, V> implements GridContinuousHandler 
         assert ctx != null;
         assert ctx.config().isPeerClassLoadingEnabled();
 
-        if (rmtFilterDep != null)
-            rmtFilter = p2pUnmarshal(rmtFilterDep, nodeId, ctx);
+        // TODO : Remove this check after https://issues.apache.org/jira/browse/IGNITE-28945
+        if (rmtFilter != null || rmtFilterFactory != null || rmtTransFactory != null)
+            return;
 
-        if (!p2pUnmarshalFut.isDone())
-            ((GridFutureAdapter)p2pUnmarshalFut).onDone();
-    }
+        try {
+            if (rmtFilterDep != null)
+                rmtFilter = rmtFilterDep.unmarshal(nodeId, ctx);
 
-    /**
-     * @return Whether the handler is marshalled for peer class loading.
-     */
-    public boolean isMarshalled() {
-        return rmtFilter == null || U.isGrid(rmtFilter.getClass()) || rmtFilterDep != null;
-    }
+            if (rmtFilterFactoryDep != null)
+                rmtFilterFactory = rmtFilterFactoryDep.unmarshal(nodeId, ctx);
 
-    /**
-     * @param depObj Deployable object to unmarshal.
-     * @param nodeId Sender node Id.
-     * @param ctx Kernal context.
-     * @param <T> Result type.
-     * @return Unmarshalled object.
-     * @throws IgniteCheckedException In case of unmarshalling failures.
-     */
-    protected <T> T p2pUnmarshal(CacheContinuousQueryDeployableObject depObj,
-        UUID nodeId, GridKernalContext ctx) throws IgniteCheckedException {
-        if (depObj != null) {
-            try {
-                return depObj.unmarshal(nodeId, ctx);
-            }
-            catch (IgniteCheckedException e) {
-                ((GridFutureAdapter)p2pUnmarshalFut).onDone(e);
+            if (rmtTransFactoryDep != null)
+                rmtTransFactory = rmtTransFactoryDep.unmarshal(nodeId, ctx);
 
-                throw e;
-            }
-            catch (ExceptionInInitializerError e) {
-                IgniteCheckedException err = new IgniteCheckedException("Failed to unmarshal deployable object.", e);
-
-                ((GridFutureAdapter)p2pUnmarshalFut).onDone(err);
-
-                throw err;
-            }
+            if (!p2pUnmarshalFut.isDone())
+                ((GridFutureAdapter)p2pUnmarshalFut).onDone();
         }
-        else
-            return null;
+        catch (IgniteCheckedException e) {
+            ((GridFutureAdapter<?>)p2pUnmarshalFut).onDone(e);
+
+            throw e;
+        }
+        catch (ExceptionInInitializerError e) {
+            IgniteCheckedException err = new IgniteCheckedException("Failed to unmarshal deployable object.", e);
+
+            ((GridFutureAdapter<?>)p2pUnmarshalFut).onDone(err);
+
+            throw err;
+        }
     }
 
     /** {@inheritDoc} */
@@ -1381,26 +1573,43 @@ public class CacheContinuousQueryHandler<K, V> implements GridContinuousHandler 
                         routineId,
                         t.get1());
 
+                    Set<UUID> sentToNodes = t.get2().size() > 1 ? new HashSet<>() : null;
+
                     for (AffinityTopologyVersion topVer : t.get2()) {
-                        for (ClusterNode node : ctx.discovery().cacheGroupAffinityNodes(cctx.groupId(), topVer)) {
-                            if (!node.isLocal()) {
-                                try {
-                                    cctx.io().send(node, msg, GridIoPolicy.SYSTEM_POOL);
-                                }
-                                catch (ClusterTopologyCheckedException ignored) {
-                                    IgniteLogger log = ctx.log(CU.CONTINUOUS_QRY_LOG_CATEGORY);
+                        if (topVer == null)
+                            topVer = AffinityTopologyVersion.NONE;
 
-                                    if (log.isDebugEnabled())
-                                        log.debug("Failed to send acknowledge message, node left " +
-                                            "[msg=" + msg + ", node=" + node + ']');
-                                }
-                                catch (IgniteCheckedException e) {
-                                    IgniteLogger log = ctx.log(CU.CONTINUOUS_QRY_LOG_CATEGORY);
+                        try {
+                            for (ClusterNode node : ctx.discovery().cacheGroupAffinityNodes(cctx.groupId(), topVer)) {
+                                if (!node.isLocal()) {
+                                    // Try to send the same message only once per node.
+                                    if (sentToNodes != null && !sentToNodes.add(node.id()))
+                                        continue;
 
-                                    U.error(log, "Failed to send acknowledge message " +
-                                        "[msg=" + msg + ", node=" + node + ']', e);
+                                    try {
+                                        cctx.io().send(node, msg, GridIoPolicy.SYSTEM_POOL);
+                                    }
+                                    catch (ClusterTopologyCheckedException ignored) {
+                                        IgniteLogger log = ctx.log(CU.CONTINUOUS_QRY_LOG_CATEGORY);
+
+                                        if (log.isDebugEnabled())
+                                            log.debug("Failed to send acknowledge message, node left " +
+                                                "[msg=" + msg + ", node=" + node + ']');
+                                    }
+                                    catch (IgniteCheckedException e) {
+                                        IgniteLogger log = ctx.log(CU.CONTINUOUS_QRY_LOG_CATEGORY);
+
+                                        U.error(log, "Failed to send acknowledge message " +
+                                            "[msg=" + msg + ", node=" + node + ']', e);
+                                    }
                                 }
                             }
+                        }
+                        catch (Throwable t) {
+                            U.warn(log, "Failed to send acknowledge message [msg=" + msg +
+                                ", topVer=" + topVer + ']', t);
+
+                            throw t;
                         }
                     }
                 }
@@ -1426,55 +1635,6 @@ public class CacheContinuousQueryHandler<K, V> implements GridContinuousHandler 
     /** {@inheritDoc} */
     @Override public String toString() {
         return S.toString(CacheContinuousQueryHandler.class, this);
-    }
-
-    /** {@inheritDoc} */
-    @Override public void writeExternal(ObjectOutput out) throws IOException {
-        U.writeString(out, cacheName);
-        out.writeObject(topic);
-
-        boolean b = rmtFilterDep != null;
-
-        out.writeBoolean(b);
-
-        if (b)
-            out.writeObject(rmtFilterDep);
-        else
-            out.writeObject(rmtFilter);
-
-        out.writeBoolean(internal);
-        out.writeBoolean(notifyExisting);
-        out.writeBoolean(oldValRequired);
-        out.writeBoolean(sync);
-        out.writeBoolean(ignoreExpired);
-        out.writeInt(taskHash);
-        out.writeBoolean(keepBinary);
-    }
-
-    /** {@inheritDoc} */
-    @Override public void readExternal(ObjectInput in) throws IOException, ClassNotFoundException {
-        cacheName = U.readString(in);
-        topic = in.readObject();
-
-        boolean b = in.readBoolean();
-
-        if (b) {
-            rmtFilterDep = (CacheContinuousQueryDeployableObject)in.readObject();
-
-            p2pUnmarshalFut = new GridFutureAdapter<>();
-        }
-        else
-            rmtFilter = (CacheEntryEventSerializableFilter<K, V>)in.readObject();
-
-        internal = in.readBoolean();
-        notifyExisting = in.readBoolean();
-        oldValRequired = in.readBoolean();
-        sync = in.readBoolean();
-        ignoreExpired = in.readBoolean();
-        taskHash = in.readInt();
-        keepBinary = in.readBoolean();
-
-        cacheId = CU.cacheId(cacheName);
     }
 
     /**
@@ -1587,22 +1747,36 @@ public class CacheContinuousQueryHandler<K, V> implements GridContinuousHandler 
     }
 
     /**
-     * Transform event data with {@link #getTransformer()} if exists.
+     * Creates an entry that holds the transformer result instead of the event data.
      *
-     * @param trans Transformer.
+     * @param transVal Transformer result.
      * @param evt Event to transform.
-     * @return Entry contains only transformed data if transformer exists. Unchanged event if transformer is not set.
+     * @return Entry contains only transformed data if transformer exists.
      * @see #getTransformer()
      */
-    private CacheContinuousQueryEntry transformToEntry(IgniteClosure<CacheEntryEvent<? extends K, ? extends V>, ?> trans,
+    private CacheContinuousQueryEntry transformToEntry(@Nullable Object transVal,
         CacheContinuousQueryEvent<? extends K, ? extends V> evt) {
-        Object transVal = transform(trans, evt);
+        CacheObject cacheObj = transVal == null ? null : cacheContext(ctx).toCacheObject(transVal);
+
+        EventType type = evt.entry().eventType();
+
+        CacheObject oldVal;
+        CacheObject newVal;
+
+        if (type == EXPIRED || type == REMOVED) {
+            newVal = null;
+            oldVal = cacheObj;
+        }
+        else {
+            newVal = cacheObj;
+            oldVal = null;
+        }
 
         return new CacheContinuousQueryEntry(evt.entry().cacheId(),
             evt.entry().eventType(),
             null,
-            transVal == null ? null : cacheContext(ctx).toCacheObject(transVal),
-            null,
+            newVal,
+            oldVal,
             evt.entry().isKeepBinary(),
             evt.entry().partition(),
             evt.entry().updateCounter(),
@@ -1624,10 +1798,18 @@ public class CacheContinuousQueryHandler<K, V> implements GridContinuousHandler 
         try {
             transVal = trans.apply(evt);
         }
-        catch (Exception e) {
-            U.error(log, e);
+        catch (NoClassDefFoundError e) {
+            P2PClassLoadingIssues.rethrowDisarmedP2PClassLoadingFailure(e);
+        }
+        catch (Throwable e) {
+            U.error(log, "Failed to transform entry", e);
         }
 
         return transVal;
+    }
+
+    /** */
+    Map<Integer, CacheContinuousQueryEventBuffer> partitionContinuesQueryEntryBuffers() {
+        return Collections.unmodifiableMap(entryBufs);
     }
 }

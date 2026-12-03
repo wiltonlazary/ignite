@@ -17,27 +17,18 @@
 
 package org.apache.ignite.internal.processors.service;
 
-import java.io.Serializable;
+import org.apache.ignite.internal.Order;
 import org.apache.ignite.internal.util.typedef.internal.S;
 import org.apache.ignite.lang.IgniteUuid;
-import org.jetbrains.annotations.NotNull;
+import org.apache.ignite.plugin.extensions.communication.AbstractMessage;
 
 /**
  * Abstract class for service change requests.
  */
-abstract class ServiceChangeAbstractRequest implements Serializable {
-    /** */
-    private static final long serialVersionUID = 0L;
-
+abstract class ServiceChangeAbstractRequest extends AbstractMessage {
     /** Service id. */
-    protected final IgniteUuid srvcId;
-
-    /**
-     * @param srvcId Service id.
-     */
-    protected ServiceChangeAbstractRequest(@NotNull IgniteUuid srvcId) {
-        this.srvcId = srvcId;
-    }
+    @Order(0)
+    IgniteUuid srvcId;
 
     /**
      * @return Service id.

@@ -24,7 +24,6 @@ import org.apache.ignite.internal.processors.cluster.BaselineTopology;
 import org.apache.ignite.internal.processors.cluster.BaselineTopologyHistoryItem;
 import org.apache.ignite.internal.processors.cluster.ChangeGlobalStateMessage;
 import org.apache.ignite.internal.util.typedef.internal.S;
-import org.apache.ignite.lang.IgniteUuid;
 import org.jetbrains.annotations.Nullable;
 
 /**
@@ -43,22 +42,28 @@ public class StateChangeRequest {
     /** */
     private final AffinityTopologyVersion topVer;
 
+    /** */
+    private final boolean isBaselineChangeRequest;
+
     /**
      * @param msg Message.
      * @param bltHistItem Baseline history item.
      * @param prevState Previous cluster state.
-     * @param topVer State change topology versoin.
+     * @param topVer State change topology version.
+     * @param isBaselineChangeRequest Whether this request changes baseline.
      */
     public StateChangeRequest(
         ChangeGlobalStateMessage msg,
         BaselineTopologyHistoryItem bltHistItem,
         ClusterState prevState,
-        AffinityTopologyVersion topVer
+        AffinityTopologyVersion topVer,
+        boolean isBaselineChangeRequest
     ) {
         this.msg = msg;
         prevBltHistItem = bltHistItem;
         this.prevState = prevState;
         this.topVer = topVer;
+        this.isBaselineChangeRequest = isBaselineChangeRequest;
     }
 
     /**
@@ -66,13 +71,6 @@ public class StateChangeRequest {
      */
     public AffinityTopologyVersion topologyVersion() {
         return topVer;
-    }
-
-    /**
-     * @return State change message ID.
-     */
-    public IgniteUuid id() {
-        return msg.id();
     }
 
     /**
@@ -96,6 +94,11 @@ public class StateChangeRequest {
      */
     public ClusterState state() {
         return msg.state();
+    }
+
+    /** */
+    public boolean isBaselineChangeRequest() {
+        return isBaselineChangeRequest;
     }
 
     /**

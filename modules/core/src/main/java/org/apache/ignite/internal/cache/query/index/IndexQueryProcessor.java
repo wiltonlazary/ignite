@@ -17,48 +17,45 @@
 
 package org.apache.ignite.internal.cache.query.index;
 
-import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
-import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
-import java.util.PriorityQueue;
-import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import org.apache.ignite.IgniteCheckedException;
-import org.apache.ignite.IgniteException;
 import org.apache.ignite.cache.query.IndexQuery;
 import org.apache.ignite.cache.query.IndexQueryCriterion;
+import org.apache.ignite.events.CacheQueryReadEvent;
 import org.apache.ignite.internal.cache.query.RangeIndexQueryCriterion;
 import org.apache.ignite.internal.cache.query.index.sorted.IndexKeyDefinition;
-import org.apache.ignite.internal.cache.query.index.sorted.IndexKeyTypeSettings;
 import org.apache.ignite.internal.cache.query.index.sorted.IndexRow;
 import org.apache.ignite.internal.cache.query.index.sorted.IndexRowComparator;
-import org.apache.ignite.internal.cache.query.index.sorted.IndexSearchRowImpl;
-import org.apache.ignite.internal.cache.query.index.sorted.InlineIndexRowHandler;
 import org.apache.ignite.internal.cache.query.index.sorted.SortedIndexDefinition;
+import org.apache.ignite.internal.cache.query.index.sorted.SortedSegmentedIndex;
 import org.apache.ignite.internal.cache.query.index.sorted.inline.IndexQueryContext;
-import org.apache.ignite.internal.cache.query.index.sorted.inline.InlineIndex;
-import org.apache.ignite.internal.cache.query.index.sorted.keys.IndexKey;
-import org.apache.ignite.internal.cache.query.index.sorted.keys.IndexKeyFactory;
+import org.apache.ignite.internal.cache.query.index.sorted.inline.InlineIndexImpl;
+import org.apache.ignite.internal.processors.cache.CacheObject;
 import org.apache.ignite.internal.processors.cache.CacheObjectContext;
 import org.apache.ignite.internal.processors.cache.CacheObjectUtils;
 import org.apache.ignite.internal.processors.cache.GridCacheContext;
+import org.apache.ignite.internal.processors.cache.persistence.tree.BPlusTree;
+import org.apache.ignite.internal.processors.cache.query.CacheQueryType;
 import org.apache.ignite.internal.processors.cache.query.IndexQueryDesc;
 import org.apache.ignite.internal.processors.query.QueryUtils;
 import org.apache.ignite.internal.util.GridCloseableIteratorAdapter;
-import org.apache.ignite.internal.util.lang.GridCloseableIterator;
 import org.apache.ignite.internal.util.lang.GridCursor;
 import org.apache.ignite.internal.util.typedef.F;
+import org.apache.ignite.internal.util.typedef.T2;
 import org.apache.ignite.lang.IgniteBiPredicate;
 import org.apache.ignite.lang.IgniteBiTuple;
+import org.apache.ignite.spi.indexing.IndexingQueryFilter;
 import org.jetbrains.annotations.Nullable;
 
-import static org.apache.ignite.internal.cache.query.index.SortOrder.DESC;
+import static org.apache.ignite.events.EventType.EVT_CACHE_QUERY_OBJECT_READ;
+import static org.apache.ignite.internal.processors.security.SecurityUtils.securitySubjectId;
 
 /**
  * Processor of {@link IndexQuery}.
@@ -72,23 +69,38 @@ public class IndexQueryProcessor {
         this.idxProc = idxProc;
     }
 
-    /** Run query on local node. */
-    public <K, V> GridCloseableIterator<IgniteBiTuple<K, V>> queryLocal(
+    /**
+     * Run query on local node.
+     *
+     * @return Query result that contains data iterator and related metadata.
+     */
+    public <K, V> IndexQueryResult<K, V> queryLocal(
         GridCacheContext<K, V> cctx,
         IndexQueryDesc idxQryDesc,
         @Nullable IgniteBiPredicate<K, V> filter,
-        IndexQueryContext qryCtx,
-        boolean keepBinary
+        IndexingQueryFilter cacheFilter,
+        boolean keepBinary,
+        int taskHash
     ) throws IgniteCheckedException {
-        Index idx = index(cctx, idxQryDesc);
+        InlineIndexImpl idx = (InlineIndexImpl)findSortedIndex(cctx, idxQryDesc);
 
-        List<IndexQueryCriterion> criteria = F.isEmpty(idxQryDesc.criteria()) ?
-            Collections.emptyList() : alignCriteriaWithIndex(idxProc.indexDefinition(idx.id()), idxQryDesc);
+        if (idx.rebuildInProgress()) {
+            throw new IgniteCheckedException(String.format("Failed to run IndexQuery due to index rebuild is in progress"
+                    + " [index=%s, query=%s]", idx.indexDefinition().idxName(), idxQryDesc));
+        }
 
-        GridCursor<IndexRow> cursor = query(cctx, idx, criteria, qryCtx);
+        IndexMultipleRangeQuery qry = prepareQuery(idx, idxQryDesc);
+
+        GridCursor<IndexRow> cursor = queryMultipleRanges(idx, cacheFilter, qry);
+
+        SortedIndexDefinition def = idx.indexDefinition();
+
+        IndexQueryResultMeta meta = new IndexQueryResultMeta(def, qry.critSize());
+
+        boolean isRecordable = cctx.events().isRecordable(EVT_CACHE_QUERY_OBJECT_READ);
 
         // Map IndexRow to Cache Key-Value pair.
-        return new GridCloseableIteratorAdapter<IgniteBiTuple<K, V>>() {
+        return new IndexQueryResult<>(meta, new GridCloseableIteratorAdapter<IgniteBiTuple<K, V>>() {
             private IgniteBiTuple<K, V> currVal;
 
             private final CacheObjectContext coctx = cctx.cacheObjectContext();
@@ -101,11 +113,36 @@ public class IndexQueryProcessor {
                 while (currVal == null && cursor.next()) {
                     IndexRow r = cursor.get();
 
-                    K k = (K)CacheObjectUtils.unwrapBinaryIfNeeded(coctx, r.cacheDataRow().key(), keepBinary, false);
-                    V v = (V)CacheObjectUtils.unwrapBinaryIfNeeded(coctx, r.cacheDataRow().value(), keepBinary, false);
+                    K k = unwrap(r.cacheDataRow().key(), true);
+                    V v = unwrap(r.cacheDataRow().value(), true);
 
-                    if (filter != null && !filter.apply(k, v))
-                        continue;
+                    if (filter != null) {
+                        K k0 = keepBinary ? k : unwrap(r.cacheDataRow().key(), false);
+                        V v0 = keepBinary ? v : unwrap(r.cacheDataRow().value(), false);
+
+                        if (!filter.apply(k0, v0))
+                            continue;
+                    }
+
+                    if (isRecordable) {
+                        cctx.gridEvents().record(new CacheQueryReadEvent<>(
+                            cctx.localNode(),
+                            "Index query entry read.",
+                            EVT_CACHE_QUERY_OBJECT_READ,
+                            CacheQueryType.INDEX.name(),
+                            cctx.name(),
+                            idxQryDesc.valType(),
+                            null,
+                            filter,
+                            null,
+                            null,
+                            securitySubjectId(cctx),
+                            cctx.kernalContext().task().resolveTaskName(taskHash),
+                            k,
+                            v,
+                            null,
+                            null));
+                    }
 
                     currVal = new IgniteBiTuple<>(k, v);
                 }
@@ -125,205 +162,266 @@ public class IndexQueryProcessor {
 
                 return row;
             }
-        };
+
+            /** */
+            private <T> T unwrap(CacheObject o, boolean keepBinary) {
+                return (T)CacheObjectUtils.unwrapBinaryIfNeeded(coctx, o, keepBinary, false);
+            }
+        });
     }
 
-    /** Get index to run query by specified description. */
-    private Index index(GridCacheContext<?, ?> cctx, IndexQueryDesc idxQryDesc) throws IgniteCheckedException {
-        String tableName = cctx.kernalContext().query().tableName(cctx.name(), idxQryDesc.valType());
+    /**
+     * Finds sorted index to run query by specified description.
+     *
+     * @return Index to run query by specified description.
+     * @throws IgniteCheckedException If index not found.
+     */
+    private SortedSegmentedIndex findSortedIndex(GridCacheContext<?, ?> cctx, IndexQueryDesc idxQryDesc) throws IgniteCheckedException {
+        final String tableName = cctx.kernalContext().query().tableName(cctx.name(), idxQryDesc.valType());
 
         if (tableName == null)
-            throw failIndexQuery("No table found for type: " + idxQryDesc.valType(), null, idxQryDesc);
+            throw new IgniteCheckedException("No table found for type: " + idxQryDesc.valType());
 
-        if (idxQryDesc.idxName() == null && !F.isEmpty(idxQryDesc.criteria())) {
-            Index idx = indexByCriteria(cctx, idxQryDesc, tableName);
+        // Collect both fields (original and normalized).
+        Map<String, String> critFlds;
 
-            if (idx == null)
-                throw failIndexQuery("No index found for criteria", null, idxQryDesc);
+        if (!F.isEmpty(idxQryDesc.criteria())) {
+            critFlds = idxQryDesc.criteria().stream()
+                .map(IndexQueryCriterion::field)
+                .flatMap(f -> {
+                    String norm = QueryUtils.normalizeObjectName(f, false);
 
-            return idx;
+                    if (f.equals(norm))
+                        return Stream.of(new T2<>(f, f));
+                    else
+                        return Stream.of(new T2<>(f, norm), new T2<>(norm, f));
+                })
+                .collect(Collectors.toMap(IgniteBiTuple::get1, IgniteBiTuple::get2, (l, r) -> l));
         }
+        else
+            critFlds = Collections.emptyMap();
+
+        if (idxQryDesc.idxName() == null && !critFlds.isEmpty())
+            return indexByCriteria(cctx, critFlds, tableName);
 
         // If index name isn't specified and criteria aren't set then use the PK index.
-        String idxName = idxQryDesc.idxName() == null ? QueryUtils.PRIMARY_KEY_INDEX : idxQryDesc.idxName();
+        String name = idxQryDesc.idxName() == null ? QueryUtils.PRIMARY_KEY_INDEX : idxQryDesc.idxName();
 
-        Index idx = indexByName(cctx, idxName, tableName);
+        IndexName idxName = new IndexName(cctx.name(), cctx.kernalContext().query().schemaName(cctx), tableName, name);
+
+        return indexByName(idxName, critFlds);
+    }
+
+    /**
+     * @return Sorted index found by name.
+     * @throws IgniteCheckedException If index not found or specified index doesn't match query criteria.
+     */
+    private SortedSegmentedIndex indexByName(IndexName idxName, final Map<String, String> criteriaFlds) throws IgniteCheckedException {
+        SortedSegmentedIndex idx = assertSortedIndex(idxProc.index(idxName, true));
+
+        if (idx == null && !QueryUtils.PRIMARY_KEY_INDEX.equals(idxName.idxName())) {
+            String normIdxName = QueryUtils.normalizeObjectName(idxName.idxName(), false);
+
+            idxName = new IndexName(idxName.cacheName(), idxName.schemaName(), idxName.tableName(), normIdxName);
+
+            idx = assertSortedIndex(idxProc.index(idxName, true));
+        }
 
         if (idx == null)
-            throw failIndexQuery("No index found for name: " + idxName, null, idxQryDesc);
+            throw new IgniteCheckedException("No index found for name: " + idxName.idxName());
+
+        if (!checkIndex(idx, idxName.tableName(), criteriaFlds))
+            throw new IgniteCheckedException("Index doesn't match criteria. Index " + idxName.idxName());
 
         return idx;
     }
 
-    /** Get index by name, or return {@code null}. */
-    private Index indexByName(GridCacheContext<?, ?> cctx, String idxName, String tableName) {
-        String schema = cctx.kernalContext().query().schemaName(cctx);
-
-        IndexName name = new IndexName(cctx.name(), schema, tableName, idxName);
-
-        Index idx = idxProc.index(name);
-
-        if (idx != null)
-            return idx;
-
-        String normIdxName = idxName;
-
-        if (!QueryUtils.PRIMARY_KEY_INDEX.equals(idxName))
-            normIdxName = QueryUtils.normalizeObjectName(idxName, false);
-
-        if (normIdxName.equals(idxName))
-            return null;
-
-        name = new IndexName(cctx.name(), schema, tableName, normIdxName);
-
-        return idxProc.index(name);
-    }
-
     /**
-     * Get index by list of fields to query, or return {@code null}.
+     * @return Index found by list of criteria fields.
+     * @throws IgniteCheckedException if suitable index not found.
      */
-    private Index indexByCriteria(GridCacheContext<?, ?> cctx, IndexQueryDesc idxQryDesc, String tableName) {
-        Collection<Index> idxs = idxProc.indexes(cctx);
-
-        // Check both fields (original and normalized).
-        final Set<String> critFields = idxQryDesc.criteria().stream()
-            .map(IndexQueryCriterion::field)
-            .flatMap(f -> Stream.of(f, QueryUtils.normalizeObjectName(f, false)))
-            .collect(Collectors.toSet());
+    private SortedSegmentedIndex indexByCriteria(
+        GridCacheContext<?, ?> cctx,
+        final Map<String, String> criteriaFlds,
+        String tableName
+    ) throws IgniteCheckedException {
+        Collection<Index> idxs = idxProc.indexes(cctx.name(), true);
 
         for (Index idx: idxs) {
-            IndexDefinition idxDef = idxProc.indexDefinition(idx.id());
+            SortedSegmentedIndex sortedIdx = assertSortedIndex(idx);
 
-            if (!tableName.equals(idxDef.idxName().tableName()))
-                continue;
-
-            if (checkIndex(idxDef, idxQryDesc.criteria().size(), critFields))
-                return idx;
+            if (checkIndex(sortedIdx, tableName, criteriaFlds))
+                return sortedIdx;
         }
 
-        return null;
+        throw new IgniteCheckedException("No index found for criteria.");
+    }
+
+    /** Assert if specified index is not an instance of {@link SortedSegmentedIndex}. */
+    private SortedSegmentedIndex assertSortedIndex(Index idx) throws IgniteCheckedException {
+        if (idx == null)
+            return null;
+
+        if (!(idx instanceof SortedSegmentedIndex))
+            throw new IgniteCheckedException("IndexQuery is not supported for index: " + idx.name());
+
+        return (SortedSegmentedIndex)idx;
     }
 
     /**
-     * Checks that specified index matches index query criteria.
+     * Checks that specified sorted index matches index query criteria.
      *
      * Criteria fields have to match to a prefix of the index. Order of fields in criteria doesn't matter.
      */
-    private boolean checkIndex(IndexDefinition idxDef, int critLen, final Set<String> criteriaFlds) {
-        if (critLen > idxDef.indexKeyDefinitions().size())
+    private boolean checkIndex(SortedSegmentedIndex idx, String tblName, Map<String, String> criteriaFlds) {
+        IndexDefinition idxDef = idx.indexDefinition();
+
+        if (!tblName.equals(idxDef.idxName().tableName()))
             return false;
 
-        int matches = 0;
+        if (F.isEmpty(criteriaFlds))
+            return true;
 
-        for (int i = 0; i < idxDef.indexKeyDefinitions().size(); i++) {
-            String fld = idxDef.indexKeyDefinitions().get(i).name();
+        Map<String, String> flds = new HashMap<>(criteriaFlds);
 
-            if (!criteriaFlds.contains(fld))
+        for (String idxFldName: idxDef.indexKeyDefinitions().keySet()) {
+            String alias = flds.remove(idxFldName);
+
+            // Has not to be null, as criteriaFlds contains both original and normalized field names.
+            if (alias == null)
                 return false;
 
-            if (++matches == critLen)
+            flds.remove(alias);
+
+            if (flds.isEmpty())
                 return true;
         }
 
         return false;
     }
 
-    /** */
-    private IgniteCheckedException failIndexQueryCriteria(IndexDefinition idxDef, IndexQueryDesc idxQryDesc) {
-        return failIndexQuery( "Index doesn't match query", idxDef, idxQryDesc);
-    }
+    /** Merges multiple criteria for the same field into single criterion. */
+    private IndexMultipleRangeQuery mergeIndexQueryCriteria(InlineIndexImpl idx, IndexQueryDesc idxQryDesc) throws IgniteCheckedException {
+        Map<String, IndexKeyQueryCondition> mergedCriteria = new HashMap<>();
 
-    /** */
-    private IgniteCheckedException failIndexQuery(String msg, IndexDefinition idxDef, IndexQueryDesc desc) {
-        String exMsg = "Failed to parse IndexQuery. " + msg + ".";
+        SortedIndexDefinition idxDef = idx.indexDefinition();
 
-        if (idxDef != null)
-            exMsg += " Index=" + idxDef;
+        Map<String, IndexKeyDefinition> idxFlds = idxDef.indexKeyDefinitions();
 
-        return new IgniteCheckedException(exMsg + " Query=" + desc);
-    }
+        // Merge.
+        for (IndexQueryCriterion crit: idxQryDesc.criteria()) {
+            String fldName = idxFlds.containsKey(crit.field()) ? crit.field()
+                : QueryUtils.normalizeObjectName(crit.field(), false);
 
-    /** Checks that specified index matches index query criteria. */
-    private List<IndexQueryCriterion> alignCriteriaWithIndex(IndexDefinition idxDef, IndexQueryDesc idxQryDesc)
-        throws IgniteCheckedException {
-        if (idxQryDesc.criteria().size() > idxDef.indexKeyDefinitions().size())
-            throw failIndexQueryCriteria(idxDef, idxQryDesc);
+            IndexKeyDefinition keyDef = idxFlds.get(fldName);
 
-        Map<String, IndexQueryCriterion> critFlds = new HashMap<>();
-        Map<String, IndexQueryCriterion> normCritFlds = new HashMap<>();
+            if (keyDef == null)
+                throw new IgniteCheckedException("Index doesn't match criteria. Index " + idxDef + ", criterion field=" + fldName);
 
-        // We need check both original and normalized field names.
-        idxQryDesc.criteria().forEach(c -> {
-            critFlds.put(c.field(), c);
-            normCritFlds.put(c.field().toUpperCase(), c);
-        });
+            mergedCriteria.putIfAbsent(fldName, new IndexKeyQueryCondition(fldName, idx));
 
-        List<IndexQueryCriterion> aligned = new ArrayList<>();
+            IndexKeyQueryCondition idxKeyCond = mergedCriteria.get(fldName);
 
-        // Checks that users criteria matches a prefix subset of index fields.
-        for (int i = 0; i < idxQryDesc.criteria().size(); i++) {
-            String idxFld = idxDef.indexKeyDefinitions().get(i).name();
-
-            IndexQueryCriterion c = normCritFlds.remove(idxFld);
-
-            if (c == null) {
-                // Check this field is escaped.
-                c = critFlds.remove(idxFld);
-
-                if (c == null)
-                    throw failIndexQueryCriteria(idxDef, idxQryDesc);
-            }
-            else
-                critFlds.remove(c.field());
-
-            aligned.add(c);
+            idxKeyCond.accumulate(crit);
         }
 
-        if (!critFlds.isEmpty())
-            throw failIndexQueryCriteria(idxDef, idxQryDesc);
+        // Allign with index and check that users criteria matches a prefix subset of index fields.
+        int i = 0;
 
-        return aligned;
+        IndexMultipleRangeQuery multipleQry = new IndexMultipleRangeQuery(idxFlds.size(), mergedCriteria.size());
+
+        for (Map.Entry<String, IndexKeyDefinition> keyDef: idxFlds.entrySet()) {
+            IndexKeyQueryCondition keyCond = mergedCriteria.remove(keyDef.getKey());
+
+            if (keyCond == null)
+                break;
+
+            multipleQry.addIndexKeyCondition(i++, keyCond);
+        }
+
+        return multipleQry;
     }
 
     /**
-     * Runs an index query.
+     * Prepare index query.
      *
-     * @return Result cursor over index segments.
+     * @return Prepared query for index range.
      */
-    private GridCursor<IndexRow> query(GridCacheContext<?, ?> cctx, Index idx, List<IndexQueryCriterion> criteria, IndexQueryContext qryCtx)
-        throws IgniteCheckedException {
+    private IndexMultipleRangeQuery prepareQuery(InlineIndexImpl idx, IndexQueryDesc idxQryDesc) throws IgniteCheckedException {
+        if (F.isEmpty(idxQryDesc.criteria())) {
+            IndexMultipleRangeQuery multQry = new IndexMultipleRangeQuery(
+                idx.indexDefinition().indexKeyDefinitions().size(), 1);
 
-        int segmentsCnt = cctx.isPartitioned() ? cctx.config().getQueryParallelism() : 1;
+            multQry.addIndexKeyCondition(0, new IndexKeyQueryCondition(QueryUtils.KEY_FIELD_NAME, idx));
 
-        if (segmentsCnt == 1)
-            return query(0, idx, criteria, qryCtx);
+            return multQry;
+        }
 
-        final GridCursor<IndexRow>[] segmentCursors = new GridCursor[segmentsCnt];
-
-        // Actually it just traverses BPlusTree to find boundaries. It's too fast to parallelize this.
-        for (int i = 0; i < segmentsCnt; i++)
-            segmentCursors[i] = query(i, idx, criteria, qryCtx);
-
-        return new SegmentedIndexCursor(
-            segmentCursors, ((SortedIndexDefinition) idxProc.indexDefinition(idx.id())).rowComparator());
+        return mergeIndexQueryCriteria(idx, idxQryDesc);
     }
 
     /**
-     * Runs an index query for single {@code segment}.
+     * Queries multiple ranges.
      *
-     * @return Result cursor over segment.
+     * @return Cursor over IndexRows that match user's criteria.
      */
-    private GridCursor<IndexRow> query(int segment, Index idx, List<IndexQueryCriterion> criteria, IndexQueryContext qryCtx)
-        throws IgniteCheckedException {
+    private GridCursor<IndexRow> queryMultipleRanges(
+        InlineIndexImpl idx,
+        IndexingQueryFilter cacheFilter,
+        IndexMultipleRangeQuery qry
+    ) throws IgniteCheckedException {
+        List<IndexSingleRangeQuery> queries = qry.queries();
 
-        if (F.isEmpty(criteria) || criteria.get(0) instanceof RangeIndexQueryCriterion)
-            return treeIndexRange((InlineIndex) idx, criteria, segment, qryCtx);
+        if (queries.size() == 1)
+            return querySortedIndex(idx, cacheFilter, queries.get(0));
 
-        throw new IllegalStateException("Doesn't support index query criteria: " + criteria.getClass().getName());
+        return new GridCursor<IndexRow>() {
+            private GridCursor<IndexRow> currCursor;
+
+            private int qryNum;
+
+            /** {@inheritDoc} */
+            @Override public boolean next() throws IgniteCheckedException {
+                while (currCursor == null || !currCursor.next()) {
+                    if (qryNum == queries.size())
+                        return false;
+
+                    IndexSingleRangeQuery q = queries.get(qryNum++);
+
+                    currCursor = querySortedIndex(idx, cacheFilter, q);
+                }
+
+                return true;
+            }
+
+            /** {@inheritDoc} */
+            @Override public IndexRow get() throws IgniteCheckedException {
+                return currCursor.get();
+            }
+        };
     }
 
     /**
-     * Runs range query over specified segment. There are 2 steps to run query:
+     * Runs single index query.
+     *
+     * @return Result cursor.
+     */
+    private GridCursor<IndexRow> querySortedIndex(
+        SortedSegmentedIndex idx,
+        IndexingQueryFilter cacheFilter,
+        IndexSingleRangeQuery qry
+    ) throws IgniteCheckedException {
+        IndexRowComparator rowCmp = idx.indexDefinition().rowComparator();
+
+        BPlusTree.TreeRowClosure<IndexRow, IndexRow> treeFilter = qry.filter(rowCmp);
+
+        IndexQueryContext qryCtx = new IndexQueryContext(cacheFilter, treeFilter, null);
+
+        return treeIndexRange(idx, qry, qryCtx);
+    }
+
+    /**
+     * Runs range query over all segments. There are 2 steps to run query:
      * 1. Traverse index by specified boundaries;
      * 2. Scan over cursor and filter rows that doesn't match user criteria.
      *
@@ -332,185 +430,29 @@ public class IndexQueryProcessor {
      * 2. To apply criteria on non-first index fields. Tree apply boundaries field by field, if first field match
      * a boundary, then second field isn't checked within traversing.
      */
-    private GridCursor<IndexRow> treeIndexRange(InlineIndex idx, List<IndexQueryCriterion> criteria, int segment,
-        IndexQueryContext qryCtx) throws IgniteCheckedException {
+    private GridCursor<IndexRow> treeIndexRange(SortedSegmentedIndex idx, IndexSingleRangeQuery qry, IndexQueryContext qryCtx)
+        throws IgniteCheckedException {
 
-        InlineIndexRowHandler hnd = idx.segment(0).rowHandler();
-        CacheObjectContext coctx = idx.segment(0).cacheGroupContext().cacheObjectContext();
+        boolean lowIncl = qry.inclBoundary(true);
+        boolean upIncl = qry.inclBoundary(false);
 
-        IndexKey[] lowerBounds = new IndexKey[hnd.indexKeyDefinitions().size()];
-        IndexKey[] upperBounds = new IndexKey[hnd.indexKeyDefinitions().size()];
-
-        boolean lowerAllNulls = true;
-        boolean upperAllNulls = true;
-
-        List<RangeIndexQueryCriterion> treeCriteria = new ArrayList<>();
-
-        for (int i = 0; i < criteria.size(); i++) {
-            RangeIndexQueryCriterion c = (RangeIndexQueryCriterion) criteria.get(i);
-
-            IndexKeyDefinition def = hnd.indexKeyDefinitions().get(i);
-
-            if (!def.name().equalsIgnoreCase(c.field()))
-                throw new IgniteCheckedException("Range query doesn't match index '" + idx.name() + "'");
-
-            // If index is desc, then we need to swap boundaries as user declare criteria in straight manner.
-            // For example, there is an idx (int Val desc). It means that index stores data in reverse order (1 < 0).
-            // But user won't expect for criterion gt(1) to get 0 as result, instead user will use lt(1) for getting
-            // 0. Then we need to swap user criterion.
-            if (def.order().sortOrder() == DESC)
-                c = c.swap();
-
-            treeCriteria.add(c);
-
-            IndexKey l = key(c.lower(), c.lowerNull(), def, hnd.indexKeyTypeSettings(), coctx);
-            IndexKey u = key(c.upper(), c.upperNull(), def, hnd.indexKeyTypeSettings(), coctx);
-
-            if (l != null)
-                lowerAllNulls = false;
-
-            if (u != null)
-                upperAllNulls = false;
-
-            lowerBounds[i] = l;
-            upperBounds[i] = u;
-        }
-
-        IndexRow lower = lowerAllNulls ? null : new IndexSearchRowImpl(lowerBounds, hnd);
-        IndexRow upper = upperAllNulls ? null : new IndexSearchRowImpl(upperBounds, hnd);
-
-        // Step 1. Traverse index.
-        GridCursor<IndexRow> findRes = idx.find(lower, upper, segment, qryCtx);
-
-        // Step 2. Scan and filter.
-        return new GridCursor<IndexRow>() {
-            /** */
-            private final IndexRowComparator rowCmp = ((SortedIndexDefinition) idxProc.indexDefinition(idx.id())).rowComparator();
-
-            /** {@inheritDoc} */
-            @Override public boolean next() throws IgniteCheckedException {
-                if (!findRes.next())
-                    return false;
-
-                while (rowIsOutOfRange(get(), lower, upper)) {
-                    if (!findRes.next())
-                        return false;
-                }
-
-                return true;
-            }
-
-            /** {@inheritDoc} */
-            @Override public IndexRow get() throws IgniteCheckedException {
-                return findRes.get();
-            }
-
-            /**
-             * Checks that {@code row} belongs to the range specified with {@code lower} and {@code upper}.
-             *
-             * @return {@code true} if the row doesn't belong the range, otherwise {@code false}.
-             */
-            private boolean rowIsOutOfRange(IndexRow row, IndexRow low, IndexRow high) throws IgniteCheckedException {
-                if (low == null && high == null)
-                    return false;  // Unbounded search, include all.
-
-                int criteriaKeysCnt = treeCriteria.size();
-
-                for (int i = 0; i < criteriaKeysCnt; i++) {
-                    RangeIndexQueryCriterion c = treeCriteria.get(i);
-
-                    boolean descOrder = hnd.indexKeyDefinitions().get(i).order().sortOrder() == DESC;
-
-                    if (low != null && low.key(i) != null) {
-                        int cmp = rowCmp.compareKey(row, low, i);
-
-                        if (cmp == 0) {
-                            if (!c.lowerIncl())
-                                return true;  // Exclude if field equals boundary field and criteria is excluding.
-                        }
-                        else if ((cmp < 0) ^ descOrder)
-                            return true;  // Out of bound. Either below 'low' margin or column with desc order.
-                    }
-
-                    if (high != null && high.key(i) != null) {
-                        int cmp = rowCmp.compareKey(row, high, i);
-
-                        if (cmp == 0) {
-                            if (!c.upperIncl())
-                                return true;  // Exclude if field equals boundary field and criteria is excluding.
-                        }
-                        else if ((cmp > 0) ^ descOrder)
-                            return true;  // Out of bound. Either above 'high' margin or column with desc order.
-                    }
-                }
-
-                return false;
-            }
-        };
+        return idx.find(qry.lower(), qry.upper(), lowIncl, upIncl, qryCtx);
     }
 
     /**
-     * @param isNull {@code true} if user explicitly set {@code null} with a query argument.
+     * @return Modified description for criterion in case of error.
      */
-    private IndexKey key(Object val, boolean isNull, IndexKeyDefinition def, IndexKeyTypeSettings settings, CacheObjectContext coctx) {
-        IndexKey key = null;
+    public static String rangeDesc(RangeIndexQueryCriterion c, String fldName, Object lower, Object upper) {
+        String fld = fldName == null ? c.field() : fldName;
 
-        if (val != null || isNull)
-            key = IndexKeyFactory.wrap(val, def.idxType(), coctx, settings);
+        Object l = lower == null ? c.lower() : lower;
+        Object u = upper == null ? c.upper() : upper;
 
-        return key;
-    }
+        RangeIndexQueryCriterion r = new RangeIndexQueryCriterion(fld, l, u);
 
-    /** Single cursor over multiple segments. Next value is choose with the index row comparator. */
-    private static class SegmentedIndexCursor implements GridCursor<IndexRow> {
-        /** Cursors over segments. */
-        private final PriorityQueue<GridCursor<IndexRow>> cursors;
+        r.lowerIncl(c.lowerIncl());
+        r.upperIncl(c.upperIncl());
 
-        /** Comparator to compare index rows. */
-        private final Comparator<GridCursor<IndexRow>> cursorComp;
-
-        /** */
-        private IndexRow head;
-
-        /** */
-        SegmentedIndexCursor(GridCursor<IndexRow>[] cursors, IndexRowComparator rowCmp) throws IgniteCheckedException {
-            cursorComp = new Comparator<GridCursor<IndexRow>>() {
-                @Override public int compare(GridCursor<IndexRow> o1, GridCursor<IndexRow> o2) {
-                    try {
-                        return rowCmp.compareKey(o1.get(), o2.get(), 0);
-                    }
-                    catch (IgniteCheckedException e) {
-                        throw new IgniteException(e);
-                    }
-                }
-            };
-
-            this.cursors = new PriorityQueue<>(cursors.length, cursorComp);
-
-            for (GridCursor<IndexRow> c: cursors) {
-                if (c.next())
-                    this.cursors.add(c);
-            }
-        }
-
-        /** {@inheritDoc} */
-        @Override public boolean next() throws IgniteCheckedException {
-            if (cursors.isEmpty())
-                return false;
-
-            GridCursor<IndexRow> c = cursors.poll();
-
-            head = c.get();
-
-            if (c != null && c.next())
-                cursors.add(c);
-
-            return true;
-        }
-
-        /** {@inheritDoc} */
-        @Override public IndexRow get() throws IgniteCheckedException {
-            return head;
-        }
+        return r.toString();
     }
 }

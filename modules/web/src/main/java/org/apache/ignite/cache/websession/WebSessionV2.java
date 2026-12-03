@@ -24,9 +24,8 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
-import javax.servlet.ServletContext;
-import javax.servlet.http.HttpSession;
-import javax.servlet.http.HttpSessionContext;
+import jakarta.servlet.ServletContext;
+import jakarta.servlet.http.HttpSession;
 import org.apache.ignite.IgniteCheckedException;
 import org.apache.ignite.IgniteException;
 import org.apache.ignite.internal.util.tostring.GridToStringExclude;
@@ -41,18 +40,6 @@ import org.jetbrains.annotations.Nullable;
  * for safe caching and processing on remote nodes.
  */
 class WebSessionV2 implements HttpSession {
-    /** Empty session context. */
-    @SuppressWarnings("deprecation")
-    private static final HttpSessionContext EMPTY_SES_CTX = new HttpSessionContext() {
-        @Nullable @Override public HttpSession getSession(String id) {
-            return null;
-        }
-
-        @Override public Enumeration<String> getIds() {
-            return Collections.enumeration(Collections.<String>emptyList());
-        }
-    };
-
     /** Placeholder for removed attribute. */
     private static final Object REMOVED_ATTR = new Object();
 
@@ -182,12 +169,6 @@ class WebSessionV2 implements HttpSession {
     }
 
     /** {@inheritDoc} */
-    @SuppressWarnings("deprecation")
-    @Override public HttpSessionContext getSessionContext() {
-        return EMPTY_SES_CTX;
-    }
-
-    /** {@inheritDoc} */
     @Override public Object getAttribute(final String name) {
         assertValid();
 
@@ -216,11 +197,6 @@ class WebSessionV2 implements HttpSession {
     }
 
     /** {@inheritDoc} */
-    @Override public Object getValue(final String name) {
-        return getAttribute(name);
-    }
-
-    /** {@inheritDoc} */
     @Override public void setAttribute(final String name, final Object val) {
         assertValid();
 
@@ -228,11 +204,6 @@ class WebSessionV2 implements HttpSession {
             removeAttribute(name);
         else
             attributes().put(name, val);
-    }
-
-    /** {@inheritDoc} */
-    @Override public void putValue(final String name, final Object val) {
-        setAttribute(name, val);
     }
 
     /** {@inheritDoc} */
@@ -263,24 +234,10 @@ class WebSessionV2 implements HttpSession {
     }
 
     /** {@inheritDoc} */
-    @Override public String[] getValueNames() {
-        assertValid();
-
-        final Set<String> names = attributeNames();
-
-        return names.toArray(new String[names.size()]);
-    }
-
-    /** {@inheritDoc} */
     @Override public void removeAttribute(final String name) {
         assertValid();
 
         attributes().put(name, REMOVED_ATTR);
-    }
-
-    /** {@inheritDoc} */
-    @Override public void removeValue(final String name) {
-        removeAttribute(name);
     }
 
     /** {@inheritDoc} */

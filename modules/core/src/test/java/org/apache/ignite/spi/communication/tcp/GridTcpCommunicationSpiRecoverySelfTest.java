@@ -30,9 +30,9 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.ignite.IgniteCheckedException;
 import org.apache.ignite.cluster.ClusterNode;
 import org.apache.ignite.configuration.IgniteConfiguration;
+import org.apache.ignite.internal.CoreMessagesProvider;
 import org.apache.ignite.internal.IgniteInternalFuture;
 import org.apache.ignite.internal.IgniteInterruptedCheckedException;
-import org.apache.ignite.internal.managers.communication.GridIoMessageFactory;
 import org.apache.ignite.internal.managers.communication.IgniteMessageFactoryImpl;
 import org.apache.ignite.internal.processors.timeout.GridTimeoutProcessor;
 import org.apache.ignite.internal.util.GridConcurrentHashSet;
@@ -42,7 +42,6 @@ import org.apache.ignite.internal.util.nio.GridNioSession;
 import org.apache.ignite.internal.util.typedef.internal.U;
 import org.apache.ignite.lang.IgniteRunnable;
 import org.apache.ignite.plugin.extensions.communication.Message;
-import org.apache.ignite.plugin.extensions.communication.MessageFactory;
 import org.apache.ignite.plugin.extensions.communication.MessageFactoryProvider;
 import org.apache.ignite.spi.IgniteSpiAdapter;
 import org.apache.ignite.spi.IgniteSpiException;
@@ -59,6 +58,8 @@ import org.apache.ignite.testframework.junits.IgniteTestResources;
 import org.apache.ignite.testframework.junits.spi.GridSpiAbstractTest;
 import org.apache.ignite.testframework.junits.spi.GridSpiTest;
 import org.junit.Test;
+
+import static org.apache.ignite.spi.communication.GridTestMessage.GRID_TEST_MESSAGE_FACTORY;
 
 /**
  *
@@ -213,8 +214,8 @@ public class GridTcpCommunicationSpiRecoverySelfTest<T extends CommunicationSpi<
         TcpCommunicationSpi spi0 = spis.get(0);
         TcpCommunicationSpi spi1 = spis.get(1);
 
-        final TestListener lsnr0 = (TestListener)spi0.getListener();
-        final TestListener lsnr1 = (TestListener)spi1.getListener();
+        final TestListener lsnr0 = U.field(spi0, "lsnr");
+        final TestListener lsnr1 = U.field(spi1, "lsnr");
 
         ClusterNode node0 = nodes.get(0);
         ClusterNode node1 = nodes.get(1);
@@ -286,7 +287,7 @@ public class GridTcpCommunicationSpiRecoverySelfTest<T extends CommunicationSpi<
             final TcpCommunicationSpi spi0 = spis.get(0);
             final TcpCommunicationSpi spi1 = spis.get(1);
 
-            final TestListener lsnr1 = (TestListener)spi1.getListener();
+            final TestListener lsnr1 = U.field(spi1, "lsnr");
 
             final ClusterNode node0 = nodes.get(0);
             final ClusterNode node1 = nodes.get(1);
@@ -403,8 +404,8 @@ public class GridTcpCommunicationSpiRecoverySelfTest<T extends CommunicationSpi<
             final TcpCommunicationSpi spi0 = spis.get(0);
             final TcpCommunicationSpi spi1 = spis.get(1);
 
-            final TestListener lsnr0 = (TestListener)spi0.getListener();
-            final TestListener lsnr1 = (TestListener)spi1.getListener();
+            final TestListener lsnr0 = U.field(spi0, "lsnr");
+            final TestListener lsnr1 = U.field(spi1, "lsnr");
 
             final ClusterNode node0 = nodes.get(0);
             final ClusterNode node1 = nodes.get(1);
@@ -539,7 +540,7 @@ public class GridTcpCommunicationSpiRecoverySelfTest<T extends CommunicationSpi<
             final TcpCommunicationSpi spi0 = spis.get(0);
             final TcpCommunicationSpi spi1 = spis.get(1);
 
-            final TestListener lsnr1 = (TestListener)spi1.getListener();
+            final TestListener lsnr1 = U.field(spi1, "lsnr");
 
             final ClusterNode node0 = nodes.get(0);
             final ClusterNode node1 = nodes.get(1);
@@ -686,7 +687,6 @@ public class GridTcpCommunicationSpiRecoverySelfTest<T extends CommunicationSpi<
     protected TcpCommunicationSpi getSpi(int idx) {
         TcpCommunicationSpi spi = new TcpCommunicationSpi();
 
-        spi.setSharedMemoryPort(-1);
         spi.setLocalPort(port++);
         spi.setIdleConnectionTimeout(10_000);
         spi.setConnectTimeout(10_000);
@@ -727,10 +727,8 @@ public class GridTcpCommunicationSpiRecoverySelfTest<T extends CommunicationSpi<
 
             GridSpiTestContext ctx = initSpiContext();
 
-            MessageFactoryProvider testMsgFactory = factory -> factory.register(GridTestMessage.DIRECT_TYPE, GridTestMessage::new);
-
             ctx.messageFactory(new IgniteMessageFactoryImpl(
-                    new MessageFactory[] {new GridIoMessageFactory(), testMsgFactory})
+                new MessageFactoryProvider[] {new CoreMessagesProvider(), GRID_TEST_MESSAGE_FACTORY})
             );
 
             ctx.setLocalNode(node);

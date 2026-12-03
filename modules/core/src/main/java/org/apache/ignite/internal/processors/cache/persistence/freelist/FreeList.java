@@ -22,7 +22,6 @@ import org.apache.ignite.IgniteCheckedException;
 import org.apache.ignite.IgniteLogger;
 import org.apache.ignite.internal.metric.IoStatisticsHolder;
 import org.apache.ignite.internal.processors.cache.persistence.Storable;
-import org.apache.ignite.internal.processors.cache.persistence.tree.util.PageHandler;
 
 /**
  */
@@ -42,26 +41,16 @@ public interface FreeList<T extends Storable> {
     public void insertDataRows(Collection<T> rows, IoStatisticsHolder statHolder) throws IgniteCheckedException;
 
     /**
-     * @param link Row link.
-     * @param row New row data.
+     * @param oldRow Old row data.
+     * @param newRow New row data.
      * @param statHolder Statistics holder to track IO operations.
-     * @return {@code True} if was able to update row.
      * @throws IgniteCheckedException If failed.
      */
-    public boolean updateDataRow(long link, T row, IoStatisticsHolder statHolder) throws IgniteCheckedException;
-
-    /**
-     * @param link Row link.
-     * @param pageHnd Page handler.
-     * @param arg Handler argument.
-     * @param <S> Argument type.
-     * @param <R> Result type.
-     * @param statHolder Statistics holder to track IO operations.
-     * @return Result.
-     * @throws IgniteCheckedException If failed.
-     */
-    public <S, R> R updateDataRow(long link, PageHandler<S, R> pageHnd, S arg, IoStatisticsHolder statHolder)
-        throws IgniteCheckedException;
+    public void updateDataRow(
+        T oldRow,
+        T newRow,
+        IoStatisticsHolder statHolder
+    ) throws IgniteCheckedException;
 
     /**
      * @param link Row link.

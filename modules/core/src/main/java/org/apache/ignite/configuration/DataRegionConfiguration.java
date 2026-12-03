@@ -18,9 +18,8 @@ package org.apache.ignite.configuration;
 
 import java.io.Serializable;
 import org.apache.ignite.DataRegionMetrics;
-import org.apache.ignite.internal.mem.IgniteOutOfMemoryException;
 import org.apache.ignite.internal.util.typedef.internal.S;
-import org.apache.ignite.mxbean.DataRegionMetricsMXBean;
+import org.apache.ignite.mem.MemoryAllocator;
 import org.apache.ignite.mxbean.MetricsMxBean;
 import org.jetbrains.annotations.Nullable;
 
@@ -104,9 +103,9 @@ public final class DataRegionConfiguration implements Serializable {
 
     /**
      * A threshold for memory pages eviction initiation. For instance, if the threshold is 0.9 it means that the page
-     * memory will start the eviction only after 90% data region is occupied.
+     * memory will start the eviction only after 90% data region is occupied. Default is 0.95.
      */
-    private double evictionThreshold = 0.9;
+    private double evictionThreshold = 0.95;
 
     /** Minimum number of empty pages in reuse lists. */
     private int emptyPagesPoolSize = 100;
@@ -151,6 +150,12 @@ public final class DataRegionConfiguration implements Serializable {
 
     /** Warm-up configuration. */
     @Nullable private WarmUpConfiguration warmUpCfg;
+
+    /** Memory allocator. */
+    @Nullable private MemoryAllocator memoryAllocator = null;
+
+    /** Change Data Capture enabled flag. */
+    private boolean cdcEnabled;
 
     /**
      * Gets data region name.
@@ -245,12 +250,36 @@ public final class DataRegionConfiguration implements Serializable {
     }
 
     /**
+     * @return Memory allocator instance.
+     */
+    @Nullable public MemoryAllocator getMemoryAllocator() {
+        return memoryAllocator;
+    }
+
+    /**
+     * Sets memory allocator. If not specified, default, based on {@code Unsafe} allocator will be used.
+     *
+     * @param allocator Memory allocator instance.
+     * @return {@code this} for chaining.
+     */
+    public DataRegionConfiguration setMemoryAllocator(MemoryAllocator allocator) {
+        memoryAllocator = allocator;
+
+        return this;
+    }
+
+    /**
      * Gets memory pages eviction mode. If {@link DataPageEvictionMode#DISABLED} is used (default) then an out of
      * memory exception will be thrown if the memory region usage, defined by this data region, goes beyond its
      * capacity which is {@link #getMaxSize()}.
      *
      * Note: Page eviction is used only when persistence is disabled for data region. For persistent data regions see
      * page replacement mode ({@link #getPageReplacementMode()}).
+     *
+     * Note: Page eviction can not make room for a row larger than the data region. A primary update of an atomic cache
+     * and a default data streamer update of such a row are refused with an out of memory exception. A transaction
+     * commit, a backup update and rebalancing can not be refused: they fail in the page memory with a critical error
+     * handled by {@link IgniteConfiguration#getFailureHandler()}, which stops the node by default.
      *
      * @return Memory pages eviction algorithm. {@link DataPageEvictionMode#DISABLED} used by default.
      */
@@ -297,7 +326,16 @@ public final class DataRegionConfiguration implements Serializable {
 
     /**
      * Gets a threshold for memory pages eviction initiation. For instance, if the threshold is 0.9 it means that the
-     * page memory will start the eviction only after 90% of the data region is occupied.
+     * page memory will start the eviction only after 90% of the data region is occupied. Default is 0.95.
+     * The threshold applies to every insert into the region (primary and backup updates, transactions, rebalancing,
+     * data streaming): the eviction keeps the empty pages pool plus the space of the rows being inserted beyond a half of it free once
+     * the threshold is reached. A row that does not fit below the threshold may use the space above it.
+     * <p>
+     * The threshold and {@link #getEmptyPagesPoolSize()} play different roles: the threshold defines the fill level at
+     * which the eviction starts, the pool defines how many empty pages the eviction keeps free from then on. The space
+     * above the threshold is a one-time buffer: it is used only when the allocations that are not reserved before the
+     * insert (B+tree pages, values of entry processors) exhaust the pool at that moment, and it is not
+     * reclaimed afterwards, since the pages of an in-memory region are never returned to the page memory.
      *
      * @return Memory pages eviction threshold.
      */
@@ -321,9 +359,14 @@ public final class DataRegionConfiguration implements Serializable {
      * Specifies the minimal number of empty pages to be present in reuse lists for this data region.
      * This parameter ensures that Ignite will be able to successfully evict old data entries when the size of
      * (key, value) pair is slightly larger than page size / 2.
-     * Increase this parameter if cache can contain very big entries (total size of pages in this pool should be enough
-     * to contain largest cache entry).
-     * Increase this parameter if {@link IgniteOutOfMemoryException} occurred with enabled page eviction.
+     * Since size-aware eviction automatically frees additional pages when the row plus this pool exceeds the available
+     * free pages, it is no longer required to increase this parameter up to the size of the largest cache entry.
+     * In addition, size-aware eviction keeps this many empty pages free as a single region-wide margin on top of the
+     * pages reserved by in-flight inserts beyond a half of it (the margin is not multiplied by the number of concurrent writers).
+     * This margin also serves the pages that are not reserved before the insert: B+tree and free-list pages and the
+     * values produced by entry processors on the primary node of an atomic cache (the value is unknown before the
+     * entry processor runs). Consider increasing this parameter for workloads with many concurrent invokes producing
+     * large values.
      *
      * @return Minimum number of empty pages in reuse list.
      */
@@ -335,9 +378,14 @@ public final class DataRegionConfiguration implements Serializable {
      * Specifies the minimal number of empty pages to be present in reuse lists for this data region.
      * This parameter ensures that Ignite will be able to successfully evict old data entries when the size of
      * (key, value) pair is slightly larger than page size / 2.
-     * Increase this parameter if cache can contain very big entries (total size of pages in this pool should be enough
-     * to contain largest cache entry).
-     * Increase this parameter if {@link IgniteOutOfMemoryException} occurred with enabled page eviction.
+     * Since size-aware eviction automatically frees additional pages when the row plus this pool exceeds the available
+     * free pages, it is no longer required to increase this parameter up to the size of the largest cache entry.
+     * In addition, size-aware eviction keeps this many empty pages free as a single region-wide margin on top of the
+     * pages reserved by in-flight inserts beyond a half of it (the margin is not multiplied by the number of concurrent writers).
+     * This margin also serves the pages that are not reserved before the insert: B+tree and free-list pages and the
+     * values produced by entry processors on the primary node of an atomic cache (the value is unknown before the
+     * entry processor runs). Consider increasing this parameter for workloads with many concurrent invokes producing
+     * large values.
      *
      * @param emptyPagesPoolSize Empty pages pool size.
      * @return {@code this} for chaining.
@@ -350,7 +398,7 @@ public final class DataRegionConfiguration implements Serializable {
 
     /**
      * Gets whether memory metrics are enabled by default on node startup. Memory metrics can be enabled and disabled
-     * at runtime via memory metrics {@link DataRegionMetricsMXBean MX bean}.
+     * at runtime via memory metrics "name=io.dataregion.{data_region_name}" mx bean.
      *
      * @return Metrics enabled flag.
      */
@@ -360,7 +408,7 @@ public final class DataRegionConfiguration implements Serializable {
 
     /**
      * Sets memory metrics enabled flag. If this flag is {@code true}, metrics will be enabled on node startup.
-     * Memory metrics can be enabled and disabled at runtime via memory metrics {@link DataRegionMetricsMXBean MX bean}.
+     * Memory metrics can be enabled and disabled at runtime via memory metrics "name=io.dataregion.{data_region_name}" mx bean.
      *
      * @param metricsEnabled Metrics enabled flag.
      * @return {@code this} for chaining.
@@ -531,6 +579,28 @@ public final class DataRegionConfiguration implements Serializable {
      */
     @Nullable public WarmUpConfiguration getWarmUpConfiguration() {
         return warmUpCfg;
+    }
+
+    /**
+     * Sets flag indicating whether CDC enabled.
+     *
+     * @param cdcEnabled CDC enabled flag.
+     * @return {@code this} for chaining.
+     */
+    public DataRegionConfiguration setCdcEnabled(boolean cdcEnabled) {
+        this.cdcEnabled = cdcEnabled;
+
+        return this;
+    }
+
+    /**
+     * Gets flag indicating whether CDC is enabled.
+     * Default value is {@code false}.
+     *
+     * @return CDC enabled flag.
+     */
+    public boolean isCdcEnabled() {
+        return cdcEnabled;
     }
 
     /** {@inheritDoc} */

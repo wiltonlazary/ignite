@@ -17,45 +17,32 @@
 
 package org.apache.ignite.internal.processors.query.h2.twostep.msg;
 
-import java.io.Externalizable;
-import java.nio.ByteBuffer;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import org.apache.ignite.IgniteCheckedException;
 import org.apache.ignite.IgniteException;
-import org.apache.ignite.internal.GridDirectCollection;
-import org.apache.ignite.internal.GridDirectMap;
-import org.apache.ignite.internal.GridDirectTransient;
 import org.apache.ignite.internal.GridKernalContext;
-import org.apache.ignite.internal.IgniteCodeGeneratingFail;
+import org.apache.ignite.internal.Order;
 import org.apache.ignite.internal.binary.BinaryMarshaller;
+import org.apache.ignite.internal.binary.BinaryUtils;
 import org.apache.ignite.internal.processors.affinity.AffinityTopologyVersion;
-import org.apache.ignite.internal.processors.cache.mvcc.MvccSnapshot;
 import org.apache.ignite.internal.processors.cache.query.GridCacheQueryMarshallable;
 import org.apache.ignite.internal.processors.cache.query.GridCacheSqlQuery;
-import org.apache.ignite.internal.processors.cache.query.QueryTable;
+import org.apache.ignite.internal.processors.query.h2.QueryTable;
+import org.apache.ignite.internal.processors.query.running.RunningQueryManager;
 import org.apache.ignite.internal.util.tostring.GridToStringInclude;
 import org.apache.ignite.internal.util.typedef.internal.S;
 import org.apache.ignite.internal.util.typedef.internal.U;
-import org.apache.ignite.marshaller.Marshaller;
-import org.apache.ignite.plugin.extensions.communication.Message;
-import org.apache.ignite.plugin.extensions.communication.MessageCollectionItemType;
-import org.apache.ignite.plugin.extensions.communication.MessageReader;
-import org.apache.ignite.plugin.extensions.communication.MessageWriter;
-import org.jetbrains.annotations.Nullable;
+import org.apache.ignite.plugin.extensions.communication.AbstractMessage;
 
 import static org.apache.ignite.internal.processors.cache.query.GridCacheSqlQuery.EMPTY_PARAMS;
 
 /**
  * Query request.
  */
-@IgniteCodeGeneratingFail
-public class GridH2QueryRequest implements Message, GridCacheQueryMarshallable {
-    /** */
-    private static final long serialVersionUID = 0L;
-
+public class GridH2QueryRequest extends AbstractMessage implements GridCacheQueryMarshallable {
     /**
      * Map query will not destroy context until explicit query cancel request will be received because distributed join
      * requests can be received.
@@ -87,83 +74,83 @@ public class GridH2QueryRequest implements Message, GridCacheQueryMarshallable {
      */
     public static final int FLAG_LAZY = 1 << 5;
 
-    /** */
+    /** Bit offset of the former data page scan flag. */
     private static final int FLAG_DATA_PAGE_SCAN_SHIFT = 6;
 
-    /** */
+    /** Mask of the former data page scan flag. */
     private static final int FLAG_DATA_PAGE_SCAN_MASK = 0b11 << FLAG_DATA_PAGE_SCAN_SHIFT;
 
     /** */
-    @SuppressWarnings("PointlessBitwiseExpression")
-    private static final int FLAG_DATA_PAGE_SCAN_DFLT = 0b00 << FLAG_DATA_PAGE_SCAN_SHIFT;
-
-    /** */
-    private static final int FLAG_DATA_PAGE_SCAN_ENABLED = 0b01 << FLAG_DATA_PAGE_SCAN_SHIFT;
-
-    /** */
-    private static final int FLAG_DATA_PAGE_SCAN_DISABLED = 0b10 << FLAG_DATA_PAGE_SCAN_SHIFT;
-
-    /** */
-    private long reqId;
+    @Order(0)
+    long reqId;
 
     /** */
     @GridToStringInclude
-    @GridDirectCollection(Integer.class)
-    private List<Integer> caches;
+    @Order(1)
+    List<Integer> caches;
 
     /** Topology version. */
-    private AffinityTopologyVersion topVer;
+    @Order(2)
+    AffinityTopologyVersion topVer;
 
     /** Explicit partitions mappings for nodes. */
     @GridToStringInclude
-    @GridDirectMap(keyType = UUID.class, valueType = int[].class)
-    private Map<UUID, int[]> parts;
+    @Order(3)
+    Map<UUID, int[]> parts;
 
     /** Query partitions. */
     @GridToStringInclude
-    private int[] qryParts;
+    @Order(4)
+    int[] qryParts;
 
     /** */
-    private int pageSize;
-
-    /** */
-    @GridToStringInclude
-    @GridDirectCollection(Message.class)
-    private List<GridCacheSqlQuery> qrys;
-
-    /** */
-    private byte flags;
+    @Order(5)
+    int pageSize;
 
     /** */
     @GridToStringInclude
-    @GridDirectCollection(Message.class)
-    private Collection<QueryTable> tbls;
+    @Order(6)
+    List<GridCacheSqlQuery> qrys;
 
     /** */
-    private int timeout;
+    @Order(7)
+    byte flags;
+
+    /** */
+    @GridToStringInclude
+    @Order(8)
+    Collection<QueryTable> tbls;
+
+    /** */
+    @Order(9)
+    int timeout;
 
     /** */
     @GridToStringInclude(sensitive = true)
-    @GridDirectTransient
-    private Object[] params;
+    Object[] params;
 
     /** */
-    private byte[] paramsBytes;
+    @Order(10)
+    byte[] paramsBytes;
 
     /** Schema name. */
-    private String schemaName;
+    @Order(11)
+    String schemaName;
+
+    /** Query initiator id. */
+    @Order(12)
+    String qryInitiatorId;
+
+    /** Id of the query assigned by {@link RunningQueryManager} on originator node. */
+    @Order(13)
+    long qryId;
 
     /** */
-    private MvccSnapshot mvccSnapshot;
-
-    /** TX details holder for {@code SELECT FOR UPDATE}, or {@code null} if not applicable. */
-    private GridH2SelectForUpdateTxDetails txReq;
-
-    /** */
-    private boolean explicitTimeout;
+    @Order(14)
+    boolean explicitTimeout;
 
     /**
-     * Required by {@link Externalizable}
+     * Empty constructor.
      */
     public GridH2QueryRequest() {
         // No-op.
@@ -186,26 +173,9 @@ public class GridH2QueryRequest implements Message, GridCacheQueryMarshallable {
         params = req.params;
         paramsBytes = req.paramsBytes;
         schemaName = req.schemaName;
-        mvccSnapshot = req.mvccSnapshot;
-        txReq = req.txReq;
+        qryInitiatorId = req.qryInitiatorId;
+        qryId = req.qryId;
         explicitTimeout = req.explicitTimeout;
-    }
-
-    /**
-     * @return MVCC snapshot.
-     */
-    @Nullable public MvccSnapshot mvccSnapshot() {
-        return mvccSnapshot;
-    }
-
-    /**
-     * @param mvccSnapshot MVCC snapshot version.
-     * @return {@code this}.
-     */
-    public GridH2QueryRequest mvccSnapshot(MvccSnapshot mvccSnapshot) {
-        this.mvccSnapshot = mvccSnapshot;
-
-        return this;
     }
 
     /**
@@ -236,17 +206,6 @@ public class GridH2QueryRequest implements Message, GridCacheQueryMarshallable {
         this.tbls = tbls;
 
         return this;
-    }
-
-    /**
-     * Get tables.
-     * <p>
-     * N.B.: Was used in AI 1.9 for snapshots. Unused at the moment, but should be kept for compatibility reasons.
-     *
-     * @return Tables.
-     */
-    public Collection<QueryTable> tables() {
-        return tbls;
     }
 
     /**
@@ -375,6 +334,9 @@ public class GridH2QueryRequest implements Message, GridCacheQueryMarshallable {
     public GridH2QueryRequest flags(int flags) {
         assert flags >= 0 && flags <= 255 : flags;
 
+        // Former data page scan flag is not supported.
+        flags &= ~FLAG_DATA_PAGE_SCAN_MASK;
+
         this.flags = (byte)flags;
 
         return this;
@@ -440,32 +402,20 @@ public class GridH2QueryRequest implements Message, GridCacheQueryMarshallable {
     }
 
     /**
-     * @return TX details holder for {@code SELECT FOR UPDATE}, or {@code null} if not applicable.
+     * @return Query initiator id.
      */
-    public GridH2SelectForUpdateTxDetails txDetails() {
-        return txReq;
+    public String queryInitiatorId() {
+        return qryInitiatorId;
     }
 
     /**
-     * @param txReq TX details holder for {@code SELECT FOR UPDATE}, or {@code null} if not applicable.
+     * @param qryInitiatorId Query initiator id.
+     * @return {@code this}.
      */
-    public void txDetails(GridH2SelectForUpdateTxDetails txReq) {
-        this.txReq = txReq;
-    }
+    public GridH2QueryRequest queryInitiatorId(String qryInitiatorId) {
+        this.qryInitiatorId = qryInitiatorId;
 
-    /**
-     * @param flags Flags.
-     * @param dataPageScanEnabled {@code true} If data page scan enabled, {@code false} if not, and {@code null} if not set.
-     * @return Updated flags.
-     */
-    public static int setDataPageScanEnabled(int flags, Boolean dataPageScanEnabled) {
-        int x = dataPageScanEnabled == null ? FLAG_DATA_PAGE_SCAN_DFLT :
-            dataPageScanEnabled ? FLAG_DATA_PAGE_SCAN_ENABLED : FLAG_DATA_PAGE_SCAN_DISABLED;
-
-        flags &= ~FLAG_DATA_PAGE_SCAN_MASK; // Clear old bits.
-        flags |= x; // Set new bits.
-
-        return flags;
+        return this;
     }
 
     /**
@@ -478,7 +428,6 @@ public class GridH2QueryRequest implements Message, GridCacheQueryMarshallable {
         boolean lazy,
         boolean replicatedOnly,
         boolean explain,
-        Boolean dataPageScanEnabled,
         boolean treatReplicatedAsPartitioned) {
         int flags = enforceJoinOrder ? FLAG_ENFORCE_JOIN_ORDER : 0;
 
@@ -495,8 +444,6 @@ public class GridH2QueryRequest implements Message, GridCacheQueryMarshallable {
         if (lazy)
             flags |= FLAG_LAZY;
 
-        flags = setDataPageScanEnabled(flags, dataPageScanEnabled);
-
         if (treatReplicatedAsPartitioned)
             flags |= FLAG_REPLICATED_AS_PARTITIONED;
 
@@ -504,34 +451,28 @@ public class GridH2QueryRequest implements Message, GridCacheQueryMarshallable {
     }
 
     /**
-     * Checks if data page scan enabled.
+     * Id of the query assigned by {@link RunningQueryManager} on originator node.
      *
-     * @return {@code true} If data page scan enabled, {@code false} if not, and {@code null} if not set.
+     * @return Query id.
      */
-    public Boolean isDataPageScanEnabled() {
-        return isDataPageScanEnabled(flags);
+    public long queryId() {
+        return qryId;
     }
 
     /**
-     * Checks if data page scan enabled.
+     * Sets id of the query assigned by {@link RunningQueryManager}.
      *
-     * @param flags Flags.
-     * @return {@code true} If data page scan enabled, {@code false} if not, and {@code null} if not set.
+     * @param queryId Query id.
+     * @return {@code this} for chaining.
      */
-    public static Boolean isDataPageScanEnabled(int flags) {
-        switch (flags & FLAG_DATA_PAGE_SCAN_MASK) {
-            case FLAG_DATA_PAGE_SCAN_ENABLED:
-                return true;
+    public GridH2QueryRequest queryId(long queryId) {
+        qryId = queryId;
 
-            case FLAG_DATA_PAGE_SCAN_DISABLED:
-                return false;
-        }
-
-        return null;
+        return this;
     }
 
     /** {@inheritDoc} */
-    @Override public void marshall(Marshaller m) {
+    @Override public void marshall(BinaryMarshaller m) {
         if (paramsBytes != null)
             return;
 
@@ -547,277 +488,15 @@ public class GridH2QueryRequest implements Message, GridCacheQueryMarshallable {
 
     /** {@inheritDoc} */
     @SuppressWarnings("IfMayBeConditional")
-    @Override public void unmarshall(Marshaller m, GridKernalContext ctx) {
+    @Override public void unmarshall(GridKernalContext ctx) {
         assert paramsBytes != null;
 
-        try {
-            final ClassLoader ldr = U.resolveClassLoader(ctx.config());
+        final ClassLoader ldr = U.resolveClassLoader(ctx.config());
 
-            if (m instanceof BinaryMarshaller)
-                // To avoid deserializing of enum types.
-                params = ((BinaryMarshaller)m).binaryMarshaller().unmarshal(paramsBytes, ldr);
-            else
-                params = U.unmarshal(m, paramsBytes, ldr);
-        }
-        catch (IgniteCheckedException e) {
-            throw new IgniteException(e);
-        }
+        // To avoid deserializing of enum types.
+        params = BinaryUtils.rawArrayFromBinary(ctx.marshaller().binaryMarshaller().unmarshal(paramsBytes, ldr));
     }
 
-    /** {@inheritDoc} */
-    @Override public boolean writeTo(ByteBuffer buf, MessageWriter writer) {
-        writer.setBuffer(buf);
-
-        if (!writer.isHeaderWritten()) {
-            if (!writer.writeHeader(directType(), fieldsCount()))
-                return false;
-
-            writer.onHeaderWritten();
-        }
-
-        switch (writer.state()) {
-            case 0:
-                if (!writer.writeCollection("caches", caches, MessageCollectionItemType.INT))
-                    return false;
-
-                writer.incrementState();
-
-            case 1:
-                if (!writer.writeByte("flags", flags))
-                    return false;
-
-                writer.incrementState();
-
-            case 2:
-                if (!writer.writeInt("pageSize", pageSize))
-                    return false;
-
-                writer.incrementState();
-
-            case 3:
-                if (!writer.writeByteArray("paramsBytes", paramsBytes))
-                    return false;
-
-                writer.incrementState();
-
-            case 4:
-                if (!writer.writeMap("parts", parts, MessageCollectionItemType.UUID, MessageCollectionItemType.INT_ARR))
-                    return false;
-
-                writer.incrementState();
-
-            case 5:
-                if (!writer.writeCollection("qrys", qrys, MessageCollectionItemType.MSG))
-                    return false;
-
-                writer.incrementState();
-
-            case 6:
-                if (!writer.writeLong("reqId", reqId))
-                    return false;
-
-                writer.incrementState();
-
-            case 7:
-                if (!writer.writeCollection("tbls", tbls, MessageCollectionItemType.MSG))
-                    return false;
-
-                writer.incrementState();
-
-            case 8:
-                if (!writer.writeInt("timeout", timeout))
-                    return false;
-
-                writer.incrementState();
-
-            case 9:
-                if (!writer.writeAffinityTopologyVersion("topVer", topVer))
-                    return false;
-
-                writer.incrementState();
-
-            case 10:
-                if (!writer.writeIntArray("qryParts", qryParts))
-                    return false;
-
-                writer.incrementState();
-
-            case 11:
-                if (!writer.writeString("schemaName", schemaName))
-                    return false;
-
-                writer.incrementState();
-
-            case 12:
-                if (!writer.writeMessage("mvccSnapshot", mvccSnapshot))
-                    return false;
-
-                writer.incrementState();
-
-            case 13:
-                if (!writer.writeMessage("txReq", txReq))
-                    return false;
-
-                writer.incrementState();
-
-            case 14:
-                if (!writer.writeBoolean("explicitTimeout", explicitTimeout))
-                    return false;
-
-                writer.incrementState();
-
-        }
-
-        return true;
-    }
-
-    /** {@inheritDoc} */
-    @Override public boolean readFrom(ByteBuffer buf, MessageReader reader) {
-        reader.setBuffer(buf);
-
-        if (!reader.beforeMessageRead())
-            return false;
-
-        switch (reader.state()) {
-            case 0:
-                caches = reader.readCollection("caches", MessageCollectionItemType.INT);
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 1:
-                flags = reader.readByte("flags");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 2:
-                pageSize = reader.readInt("pageSize");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 3:
-                paramsBytes = reader.readByteArray("paramsBytes");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 4:
-                parts = reader.readMap("parts", MessageCollectionItemType.UUID, MessageCollectionItemType.INT_ARR, false);
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 5:
-                qrys = reader.readCollection("qrys", MessageCollectionItemType.MSG);
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 6:
-                reqId = reader.readLong("reqId");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 7:
-                tbls = reader.readCollection("tbls", MessageCollectionItemType.MSG);
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 8:
-                timeout = reader.readInt("timeout");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 9:
-                topVer = reader.readAffinityTopologyVersion("topVer");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 10:
-                qryParts = reader.readIntArray("qryParts");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 11:
-                schemaName = reader.readString("schemaName");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 12:
-                mvccSnapshot = reader.readMessage("mvccSnapshot");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 13:
-                txReq = reader.readMessage("txReq");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 14:
-                explicitTimeout = reader.readBoolean("explicitTimeout");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-        }
-
-        return reader.afterMessageRead(GridH2QueryRequest.class);
-    }
-
-    /** {@inheritDoc} */
-    @Override public short directType() {
-        return -33;
-    }
-
-    /** {@inheritDoc} */
-    @Override public byte fieldsCount() {
-        return 15;
-    }
-
-    /** {@inheritDoc} */
-    @Override public void onAckReceived() {
-        // No-op.
-    }
 
     /** {@inheritDoc} */
     @Override public String toString() {

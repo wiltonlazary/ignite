@@ -69,7 +69,7 @@ public class PlatformBroadcastingMultiClosureTask extends PlatformAbstractTask {
                         first = false;
                     }
                     else
-                        map.put(ctx.createClosureJob(this, job.pointer(), job.job()), node);
+                        map.put(ctx.createClosureJob(this, job.pointer(), job.job(), job.name()), node);
                 }
             }
 
@@ -84,5 +84,8 @@ public class PlatformBroadcastingMultiClosureTask extends PlatformAbstractTask {
      */
     public void jobs(Collection<PlatformJob> jobs) {
         this.jobs = jobs;
+
+        if (!F.isEmpty(jobs))
+            this.taskName = jobs.iterator().next().name();
     }
 }

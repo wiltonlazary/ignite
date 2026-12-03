@@ -44,7 +44,10 @@ import static org.apache.ignite.internal.visor.util.VisorTaskUtils.logStart;
  * @param <R> Task result type.
  * @param <J> Job result type
  */
-public abstract class VisorMultiNodeTask<A, R, J> implements ComputeTask<VisorTaskArgument<A>, R> {
+public abstract class VisorMultiNodeTask<A, R, J> implements ComputeTask<VisorTaskArgument<A>, VisorTaskResult<R>> {
+    /** The value equal to computed by JVM for 2.18.0. Keep it to provide compatibility. */
+    private static final long serialVersionUID = 7060784081451397428L;
+
     /** Auto-injected grid instance. */
     @IgniteInstanceResource
     protected transient IgniteEx ignite;
@@ -135,9 +138,12 @@ public abstract class VisorMultiNodeTask<A, R, J> implements ComputeTask<VisorTa
     @Nullable protected abstract R reduce0(List<ComputeJobResult> results) throws IgniteException;
 
     /** {@inheritDoc} */
-    @Nullable @Override public final R reduce(List<ComputeJobResult> results) {
+    @Nullable @Override public final VisorTaskResult<R> reduce(List<ComputeJobResult> results) {
         try {
-            return reduce0(results);
+            return new VisorTaskResult<>(reduce0(results), null);
+        }
+        catch (Exception e) {
+            return new VisorTaskResult<>(null, e);
         }
         finally {
             if (debug)

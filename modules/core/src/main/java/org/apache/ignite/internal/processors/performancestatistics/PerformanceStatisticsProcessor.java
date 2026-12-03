@@ -17,31 +17,33 @@
 
 package org.apache.ignite.internal.processors.performancestatistics;
 
-import java.io.Serializable;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.EventListener;
 import java.util.UUID;
 import java.util.function.Consumer;
 import org.apache.ignite.IgniteCheckedException;
 import org.apache.ignite.IgniteException;
+import org.apache.ignite.cache.query.IndexQueryCriterion;
 import org.apache.ignite.internal.GridKernalContext;
-import org.apache.ignite.internal.IgniteFeatures;
 import org.apache.ignite.internal.NodeStoppingException;
 import org.apache.ignite.internal.processors.GridProcessorAdapter;
 import org.apache.ignite.internal.processors.cache.query.GridCacheQueryType;
+import org.apache.ignite.internal.processors.cache.query.IndexQueryDesc;
 import org.apache.ignite.internal.processors.metastorage.DistributedMetaStorage;
 import org.apache.ignite.internal.processors.metastorage.DistributedMetastorageLifecycleListener;
 import org.apache.ignite.internal.processors.metastorage.ReadableDistributedMetaStorage;
 import org.apache.ignite.internal.util.GridIntList;
 import org.apache.ignite.internal.util.distributed.DistributedProcess;
 import org.apache.ignite.internal.util.lang.GridPlainRunnable;
+import org.apache.ignite.internal.util.typedef.F;
 import org.apache.ignite.internal.util.typedef.internal.A;
 import org.apache.ignite.internal.util.typedef.internal.U;
 import org.apache.ignite.lang.IgniteFuture;
 import org.apache.ignite.lang.IgniteUuid;
+import org.apache.ignite.plugin.extensions.communication.Message;
 import org.jetbrains.annotations.Nullable;
 
-import static org.apache.ignite.internal.IgniteFeatures.allNodesSupports;
 import static org.apache.ignite.internal.processors.metastorage.DistributedMetaStorage.IGNITE_INTERNAL_KEY_PREFIX;
 import static org.apache.ignite.internal.util.distributed.DistributedProcess.DistributedProcessType.PERFORMANCE_STATISTICS_ROTATE;
 
@@ -60,6 +62,9 @@ public class PerformanceStatisticsProcessor extends GridProcessorAdapter {
     /** Performance statistics writer. {@code Null} if collecting statistics disabled. */
     @Nullable private volatile FilePerformanceStatisticsWriter writer;
 
+    /** Performance statistics system view writer. {@code Null} if collecting statistics disabled. */
+    @Nullable private SystemViewFileWriter sysViewWriter;
+
     /** Metastorage with the write access. */
     @Nullable private volatile DistributedMetaStorage metastorage;
 
@@ -70,7 +75,10 @@ public class PerformanceStatisticsProcessor extends GridProcessorAdapter {
     private final ArrayList<PerformanceStatisticsStateListener> lsnrs = new ArrayList<>();
 
     /** Rotate performance statistics process. */
-    private DistributedProcess<Serializable, Serializable> rotateProc;
+    private DistributedProcess<Message, Message> rotateProc;
+
+    /** Whether performance statistics collection is running. */
+    private volatile boolean isRunning;
 
     /** @param ctx Kernal context. */
     public PerformanceStatisticsProcessor(GridKernalContext ctx) {
@@ -116,7 +124,7 @@ public class PerformanceStatisticsProcessor extends GridProcessorAdapter {
             });
 
         rotateProc = new DistributedProcess<>(ctx, PERFORMANCE_STATISTICS_ROTATE,
-            req -> ctx.closure().callLocalSafe(() -> {
+            (id, req) -> ctx.closure().callLocalSafe(() -> {
                 rotateWriter();
 
                 return null;
@@ -160,6 +168,8 @@ public class PerformanceStatisticsProcessor extends GridProcessorAdapter {
     /**
      * @param type Cache query type.
      * @param text Query text in case of SQL query. Cache name in case of SCAN query.
+     *             In case of an INDEX query, the text represents the pattern:
+     *             <pre>{@code <cacheName>:<indexName>:<valueType>:<comma separated fields>}</pre>
      * @param id Query id.
      * @param startTime Start time in milliseconds.
      * @param duration Duration in nanoseconds.
@@ -178,6 +188,28 @@ public class PerformanceStatisticsProcessor extends GridProcessorAdapter {
      */
     public void queryReads(GridCacheQueryType type, UUID queryNodeId, long id, long logicalReads, long physicalReads) {
         write(writer -> writer.queryReads(type, queryNodeId, id, logicalReads, physicalReads));
+    }
+
+    /**
+     * @param type Cache query type.
+     * @param qryNodeId Originating node id.
+     * @param id Query id.
+     * @param action Action with rows.
+     * @param rows Number of rows processed.
+     */
+    public void queryRowsProcessed(GridCacheQueryType type, UUID qryNodeId, long id, String action, long rows) {
+        write(writer -> writer.queryRows(type, qryNodeId, id, action, rows));
+    }
+
+    /**
+     * @param type Cache query type.
+     * @param qryNodeId Originating node id.
+     * @param id Query id.
+     * @param name Query property name.
+     * @param val Query property value.
+     */
+    public void queryProperty(GridCacheQueryType type, UUID qryNodeId, long id, String name, String val) {
+        write(writer -> writer.queryProperty(type, qryNodeId, id, name, val));
     }
 
     /**
@@ -230,6 +262,7 @@ public class PerformanceStatisticsProcessor extends GridProcessorAdapter {
         long walCpRecordFsyncDuration,
         long writeCpEntryDuration,
         long splitAndSortCpPagesDuration,
+        long recoveryDataWriteDuration,
         long totalDuration,
         long cpStartTime,
         int pagesSize,
@@ -245,6 +278,7 @@ public class PerformanceStatisticsProcessor extends GridProcessorAdapter {
             walCpRecordFsyncDuration,
             writeCpEntryDuration,
             splitAndSortCpPagesDuration,
+            recoveryDataWriteDuration,
             totalDuration,
             cpStartTime,
             pagesSize,
@@ -267,9 +301,6 @@ public class PerformanceStatisticsProcessor extends GridProcessorAdapter {
      */
     public void startCollectStatistics() throws IgniteCheckedException {
         A.notNull(metastorage, "Metastorage not ready. Node not started?");
-
-        if (!allNodesSupports(ctx.discovery().allNodes(), IgniteFeatures.PERFORMANCE_STATISTICS))
-            throw new IllegalStateException("Not all nodes in the cluster support collecting performance statistics.");
 
         if (ctx.isStopping())
             throw new NodeStoppingException("Operation has been cancelled (node is stopping)");
@@ -308,7 +339,7 @@ public class PerformanceStatisticsProcessor extends GridProcessorAdapter {
 
     /** @return {@code True} if collecting performance statistics is enabled. */
     public boolean enabled() {
-        return writer != null;
+        return isRunning;
     }
 
     /** {@inheritDoc} */
@@ -337,12 +368,16 @@ public class PerformanceStatisticsProcessor extends GridProcessorAdapter {
     private void startWriter() {
         try {
             synchronized (mux) {
-                if (writer != null)
+                if (isRunning)
                     return;
 
                 writer = new FilePerformanceStatisticsWriter(ctx);
+                sysViewWriter = new SystemViewFileWriter(ctx);
 
                 writer.start();
+                U.newThread(sysViewWriter).start();
+
+                isRunning = true;
             }
 
             lsnrs.forEach(PerformanceStatisticsStateListener::onStarted);
@@ -357,14 +392,19 @@ public class PerformanceStatisticsProcessor extends GridProcessorAdapter {
     /** Stops performance statistics writer. */
     private void stopWriter() {
         synchronized (mux) {
-            if (writer == null)
+            if (!isRunning)
                 return;
 
             FilePerformanceStatisticsWriter writer = this.writer;
+            SystemViewFileWriter sysViewWriter = this.sysViewWriter;
 
             this.writer = null;
+            this.sysViewWriter = null;
 
             writer.stop();
+            U.awaitForWorkersStop(Collections.singleton(sysViewWriter), true, log);
+
+            isRunning = false;
         }
 
         log.info("Performance statistics writer stopped.");
@@ -375,7 +415,7 @@ public class PerformanceStatisticsProcessor extends GridProcessorAdapter {
         FilePerformanceStatisticsWriter oldWriter = null;
 
         synchronized (mux) {
-            if (writer == null)
+            if (!isRunning)
                 return;
 
             FilePerformanceStatisticsWriter newWriter = new FilePerformanceStatisticsWriter(ctx);
@@ -405,5 +445,20 @@ public class PerformanceStatisticsProcessor extends GridProcessorAdapter {
     public interface PerformanceStatisticsStateListener extends EventListener {
         /** This method is called whenever the performance statistics collecting is started. */
         public void onStarted();
+    }
+
+    /** @return Text representation of index query. */
+    public static String indexQueryText(String cacheName, IndexQueryDesc desc) {
+        StringBuilder s = new StringBuilder();
+
+        s.append(cacheName);
+        s.append(':');
+        s.append(desc.idxName());
+        s.append(':');
+        s.append(desc.valType());
+        s.append(':');
+        s.append(String.join(",", F.viewReadOnly(desc.criteria(), IndexQueryCriterion::field)));
+
+        return s.toString();
     }
 }

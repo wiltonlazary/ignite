@@ -19,47 +19,53 @@ package org.apache.ignite.internal;
 
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
+import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 import org.apache.ignite.Ignite;
 import org.apache.ignite.IgniteCache;
 import org.apache.ignite.IgniteCheckedException;
 import org.apache.ignite.IgniteDataStreamer;
 import org.apache.ignite.IgniteException;
-import org.apache.ignite.IgniteLogger;
 import org.apache.ignite.IgniteTransactions;
 import org.apache.ignite.cluster.ClusterNode;
 import org.apache.ignite.configuration.CacheConfiguration;
 import org.apache.ignite.configuration.IgniteConfiguration;
 import org.apache.ignite.internal.managers.communication.GridIoMessage;
 import org.apache.ignite.internal.processors.cache.distributed.dht.atomic.GridDhtAtomicDeferredUpdateResponse;
+import org.apache.ignite.internal.processors.cache.distributed.dht.preloader.GridDhtPartitionsSingleMessage;
 import org.apache.ignite.internal.processors.cache.persistence.DatabaseLifecycleListener;
 import org.apache.ignite.internal.processors.cache.persistence.IgniteCacheDatabaseSharedManager;
 import org.apache.ignite.lang.IgniteInClosure;
 import org.apache.ignite.lifecycle.LifecycleBean;
 import org.apache.ignite.lifecycle.LifecycleEventType;
+import org.apache.ignite.metric.MetricRegistry;
 import org.apache.ignite.plugin.extensions.communication.Message;
 import org.apache.ignite.resources.IgniteInstanceResource;
 import org.apache.ignite.spi.IgniteSpiException;
 import org.apache.ignite.spi.communication.tcp.TcpCommunicationSpi;
+import org.apache.ignite.spi.metric.LongMetric;
 import org.apache.ignite.testframework.GridTestUtils;
 import org.apache.ignite.testframework.ListeningTestLogger;
+import org.apache.ignite.testframework.LogListener;
 import org.apache.ignite.testframework.junits.WithSystemProperty;
 import org.apache.ignite.testframework.junits.common.GridCommonAbstractTest;
 import org.apache.ignite.transactions.Transaction;
 import org.apache.ignite.transactions.TransactionConcurrency;
 import org.apache.ignite.transactions.TransactionIsolation;
-import org.jetbrains.annotations.Nullable;
 import org.junit.Test;
 
 import static org.apache.ignite.IgniteSystemProperties.IGNITE_LONG_OPERATIONS_DUMP_TIMEOUT;
 import static org.apache.ignite.cache.CacheAtomicityMode.ATOMIC;
 import static org.apache.ignite.cache.CacheAtomicityMode.TRANSACTIONAL;
+import static org.apache.ignite.internal.processors.cache.transactions.TransactionMetricsAdapter.METRIC_LONG_RUNNING_CACHE_FUTURES_COUNT;
+import static org.apache.ignite.internal.processors.cache.transactions.TransactionMetricsAdapter.METRIC_MAX_CACHE_FUTURE_DURATION;
+import static org.apache.ignite.internal.processors.metric.GridMetricManager.TX_METRICS;
 
 /**
  * Test exchange manager warnings.
@@ -81,7 +87,10 @@ public class GridCachePartitionExchangeManagerWarningsTest extends GridCommonAbs
     private String oldLongOpsDumpTimeout;
 
     /** */
-    private CustomTestLogger testLog;
+    private ListeningTestLogger testLog;
+
+    /** */
+    private Supplier<TcpCommunicationSpi> spiSupp = CustomTcpCommunicationSpi::new;
 
     /** {@inheritDoc} */
     @Override protected void beforeTestsStarted() throws Exception {
@@ -104,8 +113,8 @@ public class GridCachePartitionExchangeManagerWarningsTest extends GridCommonAbs
             testLog.clearListeners();
 
         testLog = null;
-
         lifecycleBean = null;
+        spiSupp = CustomTcpCommunicationSpi::new;
 
         stopAllGrids();
     }
@@ -114,7 +123,7 @@ public class GridCachePartitionExchangeManagerWarningsTest extends GridCommonAbs
     @Override protected IgniteConfiguration getConfiguration(String igniteInstanceName) throws Exception {
         IgniteConfiguration cfg = super.getConfiguration(igniteInstanceName);
 
-        cfg.setCommunicationSpi(new CustomTcpCommunicationSpi());
+        cfg.setCommunicationSpi(spiSupp.get());
 
         if (testLog != null)
             cfg.setGridLogger(testLog);
@@ -134,16 +143,85 @@ public class GridCachePartitionExchangeManagerWarningsTest extends GridCommonAbs
     }
 
     /**
+     *
+     */
+    @Test
+    public void testSingleMessageErrorWarnings() throws Exception {
+        String logSubstr = "Failed to send local partitions to node because it left grid [nodeId=";
+
+        LogListener logListener = LogListener.matches(logSubstr).atLeast(1).build();
+        testLog = new ListeningTestLogger(log, logListener);
+
+        CountDownLatch singleMsgLatch = new CountDownLatch(1);
+        CountDownLatch nodeStopLatch = new CountDownLatch(1);
+
+        AtomicReference<UUID> crdIdRef = new AtomicReference<>();
+
+        spiSupp = () -> new TcpCommunicationSpi() {
+            /** {@inheritDoc} */
+            @Override public void sendMessage(ClusterNode node, Message msg, IgniteInClosure<IgniteException> ackC)
+                throws IgniteSpiException {
+                boolean isSingleMsg = ((GridIoMessage)msg).message() instanceof GridDhtPartitionsSingleMessage;
+                UUID crdId = crdIdRef.get();
+
+                if (isSingleMsg && node != null && crdId != null && crdId.equals(node.id())) {
+                    singleMsgLatch.countDown();
+
+                    try {
+                        nodeStopLatch.await();
+                    }
+                    catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+
+                        throw new IgniteSpiException("Interrupted while waiting to proceed", e);
+                    }
+                }
+
+                super.sendMessage(node, msg, ackC);
+            }
+        };
+
+        IgniteEx crd = startGrid(0);
+        IgniteEx node1 = startGrid(1);
+
+        awaitPartitionMapExchange();
+
+        crdIdRef.set(crd.localNode().id());
+
+        IgniteInternalFuture<?> fut = GridTestUtils.runAsync(() ->
+            node1.context().cache().context().exchange().refreshPartitions());
+
+        try {
+            singleMsgLatch.await();
+
+            stopGrid(0);
+
+            nodeStopLatch.countDown();
+
+            assertTrue("Expected log not found", GridTestUtils.waitForCondition(logListener::check, getTestTimeout()));
+        }
+        finally {
+            singleMsgLatch.countDown();
+            nodeStopLatch.countDown();
+
+            fut.cancel();
+        }
+    }
+
+    /**
      * @throws Exception If failed.
      */
     @Test
     @WithSystemProperty(key = IGNITE_LONG_OPERATIONS_DUMP_TIMEOUT, value = LONG_OPERATIONS_DUMP_TIMEOUT)
     public void testLongRunningCacheFutures() throws Exception {
         long timeout = Long.parseLong(LONG_OPERATIONS_DUMP_TIMEOUT);
-
-        testLog = new CustomTestLogger(false, log, "future");
-
         int longRunFuturesCnt = 1000;
+        String logSubstr = "future";
+
+        LogListener minWarnings = LogListener.matches(logSubstr).atLeast(1).build();
+        LogListener maxWarnings = LogListener.matches(logSubstr).atMost(longRunFuturesCnt - 1).build();
+
+        testLog = new ListeningTestLogger(log, minWarnings, maxWarnings);
 
         startGrids(2);
 
@@ -157,12 +235,22 @@ public class GridCachePartitionExchangeManagerWarningsTest extends GridCommonAbs
 
         doSleep(timeout * 2);
 
+        long longRunningFutNum = 0;
+
+        for (int i = 0; i < 2; i++) {
+            MetricRegistry mreg = grid(i).context().metric().registry(TX_METRICS);
+
+            assertTrue(mreg.<LongMetric>findMetric(METRIC_MAX_CACHE_FUTURE_DURATION).value() > timeout);
+
+            longRunningFutNum += mreg.<LongMetric>findMetric(METRIC_LONG_RUNNING_CACHE_FUTURES_COUNT).value();
+        }
+
+        assertEquals(longRunFuturesCnt, longRunningFutNum);
+
         stopAllGrids();
 
-        assertTrue("Warnings were not found", testLog.warningsTotal() > 0);
-
-        assertTrue("Too much warnings in the logs: " + testLog.warningsTotal(),
-            testLog.warningsTotal() < longRunFuturesCnt);
+        assertTrue("Warnings were not found", minWarnings.check());
+        assertTrue("Too much warnings in the logs", maxWarnings.check());
     }
 
     /**
@@ -172,10 +260,13 @@ public class GridCachePartitionExchangeManagerWarningsTest extends GridCommonAbs
     @WithSystemProperty(key = IGNITE_LONG_OPERATIONS_DUMP_TIMEOUT, value = LONG_OPERATIONS_DUMP_TIMEOUT)
     public void testLongRunningTransactions() throws Exception {
         long timeout = Long.parseLong(LONG_OPERATIONS_DUMP_TIMEOUT);
-
-        testLog = new CustomTestLogger(false, log, "transaction");
-
         int transactions = 100;
+        String logSubstr = "transaction";
+
+        LogListener minWarnings = LogListener.matches(logSubstr).atLeast(1).build();
+        LogListener maxWarnings = LogListener.matches(logSubstr).atMost(transactions - 1).build();
+
+        testLog = new ListeningTestLogger(log, minWarnings, maxWarnings);
 
         ExecutorService excSvc = Executors.newFixedThreadPool(transactions);
 
@@ -201,10 +292,8 @@ public class GridCachePartitionExchangeManagerWarningsTest extends GridCommonAbs
                 fail("Unable to wait for thread pool termination.");
         }
 
-        assertTrue("Warnings were not found", testLog.warningsTotal() > 0);
-
-        assertTrue("Too much warnings in the logs: " + testLog.warningsTotal(),
-            testLog.warningsTotal() < transactions);
+        assertTrue("Warnings were not found", minWarnings.check());
+        assertTrue("Too much warnings in the logs", maxWarnings.check());
     }
 
     /** */
@@ -360,43 +449,6 @@ public class GridCachePartitionExchangeManagerWarningsTest extends GridCommonAbs
 
                 tx.rollback();
             }
-        }
-    }
-
-    /**
-     * Custom logger for counting warning messages.
-     */
-    private static class CustomTestLogger extends ListeningTestLogger {
-        /** */
-        private final AtomicInteger warningsTotal = new AtomicInteger();
-
-        /** */
-        private final String substr;
-
-        /**
-         * @param dbg If set to {@code true}, enables debug and trace log messages processing.
-         * @param echo Logger to echo all messages, limited by {@code dbg} flag.
-         * @param substr Substring to filter warning messages.
-         */
-        public CustomTestLogger(boolean dbg, @Nullable IgniteLogger echo, String substr) {
-            super(dbg, echo);
-
-            this.substr = substr;
-        }
-
-        /** {@inheritDoc} */
-        @Override public void warning(String msg, @Nullable Throwable t) {
-            super.warning(msg, t);
-
-            if (substr == null || msg.toLowerCase().contains(substr.toLowerCase()))
-                warningsTotal.incrementAndGet();
-        }
-
-        /**
-         * @return Total number of warnings.
-         */
-        public int warningsTotal() {
-            return warningsTotal.get();
         }
     }
 

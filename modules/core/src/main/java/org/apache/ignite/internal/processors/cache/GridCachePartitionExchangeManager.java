@@ -20,7 +20,6 @@ package org.apache.ignite.internal.processors.cache;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -38,7 +37,6 @@ import java.util.concurrent.ConcurrentNavigableMap;
 import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.LinkedBlockingDeque;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -48,31 +46,21 @@ import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.stream.Collectors;
-import org.apache.ignite.Ignite;
 import org.apache.ignite.IgniteCheckedException;
-import org.apache.ignite.IgniteCompute;
 import org.apache.ignite.IgniteLogger;
 import org.apache.ignite.IgniteSystemProperties;
 import org.apache.ignite.cache.CacheRebalanceMode;
 import org.apache.ignite.cache.affinity.AffinityFunction;
-import org.apache.ignite.cluster.BaselineNode;
-import org.apache.ignite.cluster.ClusterGroup;
 import org.apache.ignite.cluster.ClusterGroupEmptyException;
 import org.apache.ignite.cluster.ClusterNode;
-import org.apache.ignite.cluster.ClusterState;
 import org.apache.ignite.configuration.CacheConfiguration;
 import org.apache.ignite.configuration.IgniteConfiguration;
-import org.apache.ignite.events.BaselineChangedEvent;
-import org.apache.ignite.events.ClusterActivationEvent;
-import org.apache.ignite.events.ClusterStateChangeEvent;
 import org.apache.ignite.events.DiscoveryEvent;
-import org.apache.ignite.events.Event;
-import org.apache.ignite.events.EventType;
 import org.apache.ignite.failure.FailureContext;
-import org.apache.ignite.internal.GridKernalContext;
 import org.apache.ignite.internal.IgniteClientDisconnectedCheckedException;
 import org.apache.ignite.internal.IgniteDiagnosticAware;
 import org.apache.ignite.internal.IgniteDiagnosticPrepareContext;
+import org.apache.ignite.internal.IgniteEx;
 import org.apache.ignite.internal.IgniteFutureTimeoutCheckedException;
 import org.apache.ignite.internal.IgniteInternalFuture;
 import org.apache.ignite.internal.IgniteInterruptedCheckedException;
@@ -84,14 +72,10 @@ import org.apache.ignite.internal.managers.discovery.DiscoCache;
 import org.apache.ignite.internal.managers.discovery.DiscoveryCustomMessage;
 import org.apache.ignite.internal.managers.discovery.DiscoveryLocalJoinData;
 import org.apache.ignite.internal.managers.eventstorage.DiscoveryEventListener;
-import org.apache.ignite.internal.managers.eventstorage.GridEventStorageManager;
 import org.apache.ignite.internal.processors.affinity.AffinityTopologyVersion;
 import org.apache.ignite.internal.processors.affinity.GridAffinityAssignmentCache;
-import org.apache.ignite.internal.processors.cache.distributed.dht.preloader.CachePartitionFullCountersMap;
-import org.apache.ignite.internal.processors.cache.distributed.dht.preloader.CachePartitionPartialCountersMap;
 import org.apache.ignite.internal.processors.cache.distributed.dht.preloader.FinishPreloadingTask;
 import org.apache.ignite.internal.processors.cache.distributed.dht.preloader.ForceRebalanceExchangeTask;
-import org.apache.ignite.internal.processors.cache.distributed.dht.preloader.GridDhtPartitionDemandLegacyMessage;
 import org.apache.ignite.internal.processors.cache.distributed.dht.preloader.GridDhtPartitionDemandMessage;
 import org.apache.ignite.internal.processors.cache.distributed.dht.preloader.GridDhtPartitionDemander.RebalanceFuture;
 import org.apache.ignite.internal.processors.cache.distributed.dht.preloader.GridDhtPartitionExchangeId;
@@ -102,8 +86,7 @@ import org.apache.ignite.internal.processors.cache.distributed.dht.preloader.Gri
 import org.apache.ignite.internal.processors.cache.distributed.dht.preloader.GridDhtPartitionsFullMessage;
 import org.apache.ignite.internal.processors.cache.distributed.dht.preloader.GridDhtPartitionsSingleMessage;
 import org.apache.ignite.internal.processors.cache.distributed.dht.preloader.GridDhtPartitionsSingleRequest;
-import org.apache.ignite.internal.processors.cache.distributed.dht.preloader.IgniteDhtPartitionHistorySuppliersMap;
-import org.apache.ignite.internal.processors.cache.distributed.dht.preloader.IgniteDhtPartitionsToReloadMap;
+import org.apache.ignite.internal.processors.cache.distributed.dht.preloader.GroupPartitionIdPair;
 import org.apache.ignite.internal.processors.cache.distributed.dht.preloader.PartitionsExchangeAware;
 import org.apache.ignite.internal.processors.cache.distributed.dht.preloader.RebalanceReassignExchangeTask;
 import org.apache.ignite.internal.processors.cache.distributed.dht.preloader.StopCachesOnClientReconnectExchangeTask;
@@ -111,22 +94,20 @@ import org.apache.ignite.internal.processors.cache.distributed.dht.preloader.lat
 import org.apache.ignite.internal.processors.cache.distributed.dht.topology.GridClientPartitionTopology;
 import org.apache.ignite.internal.processors.cache.distributed.dht.topology.GridDhtPartitionTopology;
 import org.apache.ignite.internal.processors.cache.distributed.near.GridNearTxLocal;
-import org.apache.ignite.internal.processors.cache.persistence.snapshot.SnapshotDiscoveryMessage;
+import org.apache.ignite.internal.processors.cache.persistence.snapshot.SnapshotStartDiscoveryMessage;
 import org.apache.ignite.internal.processors.cache.transactions.IgniteInternalTx;
 import org.apache.ignite.internal.processors.cache.transactions.IgniteTxManager;
 import org.apache.ignite.internal.processors.cache.version.GridCacheVersion;
 import org.apache.ignite.internal.processors.cluster.ChangeGlobalStateFinishMessage;
 import org.apache.ignite.internal.processors.cluster.ChangeGlobalStateMessage;
-import org.apache.ignite.internal.processors.cluster.DiscoveryDataClusterState;
-import org.apache.ignite.internal.processors.metric.MetricRegistry;
+import org.apache.ignite.internal.processors.metric.MetricRegistryImpl;
 import org.apache.ignite.internal.processors.metric.impl.BooleanMetricImpl;
 import org.apache.ignite.internal.processors.metric.impl.HistogramMetricImpl;
 import org.apache.ignite.internal.processors.query.schema.SchemaNodeLeaveExchangeWorkerTask;
-import org.apache.ignite.internal.processors.security.OperationSecurityContext;
-import org.apache.ignite.internal.processors.security.SecurityContext;
 import org.apache.ignite.internal.processors.timeout.GridTimeoutObject;
-import org.apache.ignite.internal.processors.tracing.Span;
-import org.apache.ignite.internal.processors.tracing.SpanTags;
+import org.apache.ignite.internal.thread.context.OperationContext;
+import org.apache.ignite.internal.thread.context.Scope;
+import org.apache.ignite.internal.thread.context.function.OperationContextAwareWrapper;
 import org.apache.ignite.internal.util.GridListSet;
 import org.apache.ignite.internal.util.GridPartitionStateMap;
 import org.apache.ignite.internal.util.GridStringBuilder;
@@ -142,17 +123,15 @@ import org.apache.ignite.internal.util.typedef.CI2;
 import org.apache.ignite.internal.util.typedef.F;
 import org.apache.ignite.internal.util.typedef.T2;
 import org.apache.ignite.internal.util.typedef.X;
-import org.apache.ignite.internal.util.typedef.internal.A;
 import org.apache.ignite.internal.util.typedef.internal.CU;
 import org.apache.ignite.internal.util.typedef.internal.S;
 import org.apache.ignite.internal.util.typedef.internal.U;
 import org.apache.ignite.internal.util.worker.GridWorker;
+import org.apache.ignite.internal.util.worker.queue.IgniteAsyncObjectHandler;
 import org.apache.ignite.lang.IgniteBiInClosure;
-import org.apache.ignite.lang.IgniteFuture;
 import org.apache.ignite.lang.IgniteInClosure;
-import org.apache.ignite.lang.IgniteProductVersion;
 import org.apache.ignite.lang.IgniteUuid;
-import org.apache.ignite.thread.IgniteThread;
+import org.apache.ignite.metric.MetricRegistry;
 import org.apache.ignite.transactions.TransactionState;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -163,21 +142,16 @@ import static org.apache.ignite.IgniteSystemProperties.IGNITE_IO_DUMP_ON_TIMEOUT
 import static org.apache.ignite.IgniteSystemProperties.IGNITE_PRELOAD_RESEND_TIMEOUT;
 import static org.apache.ignite.IgniteSystemProperties.IGNITE_THREAD_DUMP_ON_EXCHANGE_TIMEOUT;
 import static org.apache.ignite.IgniteSystemProperties.getLong;
-import static org.apache.ignite.events.EventType.EVT_CLUSTER_ACTIVATED;
-import static org.apache.ignite.events.EventType.EVT_CLUSTER_DEACTIVATED;
-import static org.apache.ignite.events.EventType.EVT_CLUSTER_STATE_CHANGED;
 import static org.apache.ignite.events.EventType.EVT_NODE_FAILED;
 import static org.apache.ignite.events.EventType.EVT_NODE_JOINED;
 import static org.apache.ignite.events.EventType.EVT_NODE_LEFT;
 import static org.apache.ignite.failure.FailureType.CRITICAL_ERROR;
 import static org.apache.ignite.failure.FailureType.SYSTEM_WORKER_TERMINATION;
+import static org.apache.ignite.internal.GridClosureCallMode.BALANCE;
 import static org.apache.ignite.internal.GridTopic.TOPIC_CACHE;
-import static org.apache.ignite.internal.IgniteFeatures.TRANSACTION_OWNER_THREAD_DUMP_PROVIDING;
-import static org.apache.ignite.internal.IgniteFeatures.allNodesSupports;
 import static org.apache.ignite.internal.events.DiscoveryCustomEvent.EVT_DISCOVERY_CUSTOM_EVT;
 import static org.apache.ignite.internal.managers.communication.GridIoPolicy.SYSTEM_POOL;
 import static org.apache.ignite.internal.processors.affinity.AffinityTopologyVersion.NONE;
-import static org.apache.ignite.internal.processors.cache.distributed.dht.preloader.CachePartitionPartialCountersMap.PARTIAL_COUNTERS_MAP_SINCE;
 import static org.apache.ignite.internal.processors.cache.distributed.dht.preloader.GridDhtPartitionsExchangeFuture.nextDumpTimeout;
 import static org.apache.ignite.internal.processors.cache.distributed.dht.preloader.GridDhtPreloader.DFLT_PRELOAD_RESEND_TIMEOUT;
 import static org.apache.ignite.internal.processors.metric.GridMetricManager.CLUSTER_METRICS;
@@ -187,9 +161,8 @@ import static org.apache.ignite.internal.processors.metric.GridMetricManager.PME
 import static org.apache.ignite.internal.processors.metric.GridMetricManager.PME_OPS_BLOCKED_DURATION;
 import static org.apache.ignite.internal.processors.metric.GridMetricManager.PME_OPS_BLOCKED_DURATION_HISTOGRAM;
 import static org.apache.ignite.internal.processors.metric.GridMetricManager.REBALANCED;
-import static org.apache.ignite.internal.processors.security.SecurityUtils.remoteSecurityContext;
-import static org.apache.ignite.internal.processors.security.SecurityUtils.withRemoteSecurityContext;
-import static org.apache.ignite.internal.processors.tracing.SpanType.EXCHANGE_FUTURE;
+import static org.apache.ignite.internal.processors.task.TaskExecutionOptions.options;
+import static org.apache.ignite.internal.util.lang.ClusterNodeFunc.nodeIds;
 
 /**
  * Partition exchange manager.
@@ -219,9 +192,6 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
     private final int DIAGNOSTIC_WARN_LIMIT =
         IgniteSystemProperties.getInteger(IGNITE_DIAGNOSTIC_WARN_LIMIT, DFLT_DIAGNOSTIC_WARN_LIMIT);
 
-    /** */
-    private static final IgniteProductVersion EXCHANGE_PROTOCOL_2_SINCE = IgniteProductVersion.fromString("2.1.4");
-
     /** Atomic reference for pending partition resend timeout object. */
     private AtomicReference<ResendTimeoutObject> pendingResend = new AtomicReference<>();
 
@@ -239,7 +209,7 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
 
     /** */
     @GridToStringInclude
-    private ExchangeWorker exchWorker;
+    private ExchangeTaskHandler exchTaskHandler;
 
     /** */
     @GridToStringExclude
@@ -400,22 +370,24 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
 
         if (log.isDebugEnabled())
             log.debug("Ignore event, cluster is inactive: " + evt);
-   }
+    }
 
     /** {@inheritDoc} */
     @Override protected void start0() throws IgniteCheckedException {
         super.start0();
 
-        exchWorker = new ExchangeWorker();
+        exchTaskHandler = new ExchangeTaskHandler();
 
         latchMgr = new ExchangeLatchManager(cctx.kernalContext());
 
         cctx.gridEvents().addDiscoveryEventListener(discoLsnr, EVT_NODE_JOINED, EVT_NODE_LEFT, EVT_NODE_FAILED,
             EVT_DISCOVERY_CUSTOM_EVT);
 
-        cctx.io().addCacheHandler(0, GridDhtPartitionsSingleMessage.class,
+        cctx.io().addCacheHandler(GridDhtPartitionsSingleMessage.class,
             new MessageHandler<GridDhtPartitionsSingleMessage>() {
                 @Override public void onMessage(final ClusterNode node, final GridDhtPartitionsSingleMessage msg) {
+                    msg.afterReceive();
+
                     GridDhtPartitionExchangeId exchangeId = msg.exchangeId();
 
                     if (exchangeId != null) {
@@ -450,13 +422,15 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
                 }
             });
 
-        cctx.io().addCacheHandler(0, GridDhtPartitionsFullMessage.class,
+        cctx.io().addCacheHandler(GridDhtPartitionsFullMessage.class,
             new MessageHandler<GridDhtPartitionsFullMessage>() {
                 @Override public void onMessage(ClusterNode node, GridDhtPartitionsFullMessage msg) {
-                    if (msg.exchangeId() == null) {
-                        GridDhtPartitionsExchangeFuture currentExchange = lastTopologyFuture();
+                    msg.received();
 
-                        if (currentExchange != null && currentExchange.addOrMergeDelayedFullMessage(node, msg)) {
+                    if (msg.exchangeId() == null) {
+                        GridDhtPartitionsExchangeFuture curExchange = lastTopologyFuture();
+
+                        if (curExchange != null && curExchange.addOrMergeDelayedFullMessage(node, msg)) {
                             if (log.isInfoEnabled()) {
                                 log.info("Delay process full message without exchange id (there is exchange in progress) " +
                                     "[nodeId=" + node.id() + "]");
@@ -470,7 +444,7 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
                 }
             });
 
-        cctx.io().addCacheHandler(0, GridDhtPartitionsSingleRequest.class,
+        cctx.io().addCacheHandler(GridDhtPartitionsSingleRequest.class,
             new MessageHandler<GridDhtPartitionsSingleRequest>() {
                 @Override public void onMessage(ClusterNode node, GridDhtPartitionsSingleRequest msg) {
                     processSinglePartitionRequest(node, msg);
@@ -497,12 +471,6 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
                                 }
                                 else if (m instanceof GridDhtPartitionDemandMessage) {
                                     grp.preloader().handleDemandMessage(idx, id, (GridDhtPartitionDemandMessage)m);
-
-                                    return;
-                                }
-                                else if (m instanceof GridDhtPartitionDemandLegacyMessage) {
-                                    grp.preloader().handleDemandMessage(idx, id,
-                                        new GridDhtPartitionDemandMessage((GridDhtPartitionDemandLegacyMessage)m));
 
                                     return;
                                 }
@@ -533,7 +501,7 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
         durationHistogram = mreg.findMetric(PME_DURATION_HISTOGRAM);
         blockingDurationHistogram = mreg.findMetric(PME_OPS_BLOCKED_DURATION_HISTOGRAM);
 
-        MetricRegistry clusterReg = cctx.kernalContext().metric().registry(CLUSTER_METRICS);
+        MetricRegistryImpl clusterReg = cctx.kernalContext().metric().registry(CLUSTER_METRICS);
 
         rebalanced = clusterReg.booleanMetric(REBALANCED,
             "True if the cluster has fully achieved rebalanced state. Note that an inactive cluster always has" +
@@ -595,7 +563,7 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
                 }
             }
 
-            if (!n.isClient() && !n.isDaemon())
+            if (!n.isClient())
                 exchActs = cctx.kernalContext().state().autoAdjustExchangeActions(exchActs);
 
             exchFut = exchangeFuture(exchId, evt, cache, exchActs, null);
@@ -612,23 +580,6 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
                     exchId = exchangeId(n.id(), affinityTopologyVersion(evt), evt);
 
                     exchFut = exchangeFuture(exchId, evt, cache, exchActions, null);
-
-                    boolean baselineChanging;
-                    if (stateChangeMsg.forceChangeBaselineTopology())
-                        baselineChanging = true;
-                    else {
-                        DiscoveryDataClusterState state = cctx.kernalContext().state().clusterState();
-
-                        assert state.transition() : state;
-
-                        baselineChanging = exchActions.changedBaseline()
-                            // Or it is the first activation.
-                            || state.state() != ClusterState.INACTIVE
-                                && !state.previouslyActive()
-                                && state.previousBaselineTopology() == null;
-                    }
-
-                    exchFut.listen(f -> onClusterStateChangeFinish(f, exchActions, baselineChanging));
                 }
             }
             else if (customMsg instanceof DynamicCacheChangeBatch) {
@@ -656,16 +607,17 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
                     exchangeFuture(msg.exchangeId(), null, null, null, null)
                         .onAffinityChangeMessage(evt.eventNode(), msg);
             }
-            else if (customMsg instanceof DynamicCacheChangeFailureMessage) {
-                DynamicCacheChangeFailureMessage msg = (DynamicCacheChangeFailureMessage) customMsg;
+            else if (customMsg instanceof ExchangeFailureMessage) {
+                ExchangeFailureMessage msg = (ExchangeFailureMessage)customMsg;
 
-                if (msg.exchangeId().topologyVersion().topologyVersion() >=
-                    affinityTopologyVersion(cctx.discovery().localJoinEvent()).topologyVersion())
-                    exchangeFuture(msg.exchangeId(), null, null, null, null)
-                        .onDynamicCacheChangeFail(evt.eventNode(), msg);
+                long exchangeTopVer = msg.exchangeId().topologyVersion().topologyVersion();
+                long locNodeJoinTopVer = affinityTopologyVersion(cctx.discovery().localJoinEvent()).topologyVersion();
+
+                if (exchangeTopVer >= locNodeJoinTopVer)
+                    exchangeFuture(msg.exchangeId(), null, null, null, null).onExchangeFailureMessage(evt.eventNode(), msg);
             }
-            else if (customMsg instanceof SnapshotDiscoveryMessage
-                && ((SnapshotDiscoveryMessage) customMsg).needExchange()) {
+            else if (customMsg instanceof SnapshotStartDiscoveryMessage
+                && ((SnapshotStartDiscoveryMessage)customMsg).needExchange()) {
                 exchId = exchangeId(n.id(), affinityTopologyVersion(evt), evt);
 
                 exchFut = exchangeFuture(exchId, evt, null, null, null);
@@ -682,7 +634,7 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
                     cctx.cache().exchangeTaskForCustomDiscoveryMessage(customMsg);
 
                 if (task != null)
-                    exchWorker.addCustomTask(task);
+                    exchTaskHandler.addCustomTask(task);
             }
         }
 
@@ -692,27 +644,6 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
 
             // Event callback - without this callback future will never complete.
             exchFut.onEvent(exchId, evt, cache);
-
-            Span span = cctx.kernalContext().tracing().create(EXCHANGE_FUTURE, evt.span());
-
-            if (exchId != null) {
-                GridDhtPartitionExchangeId exchIdf = exchId;
-
-                span.addTag(SpanTags.tag(SpanTags.EVENT_NODE, SpanTags.ID), () -> evt.eventNode().id().toString());
-                span.addTag(SpanTags.tag(SpanTags.EVENT_NODE, SpanTags.CONSISTENT_ID),
-                    () -> evt.eventNode().consistentId().toString());
-                span.addTag(SpanTags.tag(SpanTags.EVENT, SpanTags.TYPE), () -> String.valueOf(evt.type()));
-                span.addTag(SpanTags.tag(SpanTags.EXCHANGE, SpanTags.ID), () -> String.valueOf(exchIdf.toString()));
-                span.addTag(SpanTags.tag(SpanTags.INITIAL, SpanTags.TOPOLOGY_VERSION, SpanTags.MAJOR),
-                    () -> String.valueOf(exchIdf.topologyVersion().topologyVersion()));
-                span.addTag(SpanTags.tag(SpanTags.INITIAL, SpanTags.TOPOLOGY_VERSION, SpanTags.MINOR),
-                    () -> String.valueOf(exchIdf.topologyVersion().minorTopologyVersion()));
-            }
-
-            span.addTag(SpanTags.NODE_ID, () -> cctx.localNodeId().toString());
-            span.addLog(() -> "Created");
-
-            exchFut.span(span);
 
             // Start exchange process.
             addFuture(exchFut);
@@ -726,89 +657,18 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
 
         // Notify indexing engine about node leave so that we can re-map coordinator accordingly.
         if (evt.type() == EVT_NODE_LEFT || evt.type() == EVT_NODE_FAILED) {
-            SecurityContext secCtx = remoteSecurityContext(cctx.kernalContext());
-
-            exchWorker.addCustomTask(new SchemaNodeLeaveExchangeWorkerTask(secCtx, evt.eventNode()));
-            exchWorker.addCustomTask(new WalStateNodeLeaveExchangeTask(secCtx, evt.eventNode()));
-        }
-    }
-
-    /** */
-    private void onClusterStateChangeFinish(IgniteInternalFuture<AffinityTopologyVersion> fut,
-        ExchangeActions exchActions, boolean baselineChanging) {
-        A.notNull(exchActions, "exchActions");
-
-        GridEventStorageManager evtMngr = cctx.kernalContext().event();
-
-        if (exchActions.activate() && evtMngr.isRecordable(EVT_CLUSTER_ACTIVATED) ||
-            exchActions.deactivate() && evtMngr.isRecordable(EVT_CLUSTER_DEACTIVATED) ||
-            exchActions.changedClusterState() && evtMngr.isRecordable(EVT_CLUSTER_STATE_CHANGED)
-        ) {
-            List<Event> evts = new ArrayList<>(2);
-
-            ClusterNode locNode = cctx.kernalContext().discovery().localNode();
-
-            Collection<BaselineNode> bltNodes = cctx.kernalContext().cluster().get().currentBaselineTopology();
-
-            boolean collectionUsed = false;
-
-            if (exchActions.activate() && evtMngr.isRecordable(EVT_CLUSTER_ACTIVATED)) {
-                assert !exchActions.deactivate() : exchActions;
-
-                collectionUsed = true;
-
-                evts.add(new ClusterActivationEvent(locNode, "Cluster activated.", EVT_CLUSTER_ACTIVATED, bltNodes));
-            }
-
-            if (exchActions.deactivate() && evtMngr.isRecordable(EVT_CLUSTER_DEACTIVATED)) {
-                assert !exchActions.activate() : exchActions;
-
-                collectionUsed = true;
-
-                evts.add(new ClusterActivationEvent(locNode, "Cluster deactivated.", EVT_CLUSTER_DEACTIVATED, bltNodes));
-            }
-
-            if (exchActions.changedClusterState() && evtMngr.isRecordable(EVT_CLUSTER_STATE_CHANGED)) {
-                StateChangeRequest req = exchActions.stateChangeRequest();
-
-                if (collectionUsed && bltNodes != null)
-                    bltNodes = new ArrayList<>(bltNodes);
-
-                evts.add(new ClusterStateChangeEvent(req.prevState(), req.state(), bltNodes, locNode, "Cluster state changed."));
-            }
-
-            A.notEmpty(evts, "events " + exchActions);
-
-            cctx.kernalContext().pools().getSystemExecutorService()
-                .submit(() -> evts.forEach(e -> cctx.kernalContext().event().record(e)));
-        }
-
-        GridKernalContext ctx = cctx.kernalContext();
-        DiscoveryDataClusterState state = ctx.state().clusterState();
-
-        if (baselineChanging) {
-            ctx.pools().getStripedExecutorService().execute(new Runnable() {
-                @Override public void run() {
-                    if (ctx.event().isRecordable(EventType.EVT_BASELINE_CHANGED)) {
-                        ctx.event().record(new BaselineChangedEvent(
-                            ctx.discovery().localNode(),
-                            "Baseline changed.",
-                            EventType.EVT_BASELINE_CHANGED,
-                            ctx.cluster().get().currentBaselineTopology()
-                        ));
-                    }
-                }
-            });
+            exchTaskHandler.addCustomTask(new SchemaNodeLeaveExchangeWorkerTask(evt.eventNode()));
+            exchTaskHandler.addCustomTask(new WalStateNodeLeaveExchangeTask(evt.eventNode()));
         }
     }
 
     /**
-     * @param task Task to run in exchange worker thread.
+     * @param task Task to run in exchange task handler.
      */
     void addCustomTask(CachePartitionExchangeWorkerTask task) {
         assert task != null;
 
-        exchWorker.addCustomTask(task);
+        exchTaskHandler.addCustomTask(task);
     }
 
     /**
@@ -852,22 +712,15 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
             reconnectExchangeFut = new GridFutureAdapter<>();
 
         if (active) {
-            DiscoveryEvent discoEvt = locJoin.event();
-            DiscoCache discoCache = locJoin.discoCache();
-
             GridDhtPartitionExchangeId exchId = initialExchangeId();
 
-            fut = exchangeFuture(
-                exchId,
-                reconnect ? null : discoEvt,
-                reconnect ? null : discoCache,
-                null,
-                null);
+            // exchId is enough to find the required exchange future.
+            fut = exchangeFuture(exchId);
         }
         else if (reconnect)
             reconnectExchangeFut.onDone();
 
-        new IgniteThread(cctx.igniteInstanceName(), "exchange-worker", exchWorker).start();
+        exchTaskHandler.start();
 
         if (reconnect) {
             if (fut != null) {
@@ -942,17 +795,6 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
     }
 
     /**
-     * @param ver Node version.
-     * @return Supported exchange protocol version.
-     */
-    public static int exchangeProtocolVersion(IgniteProductVersion ver) {
-        if (ver.compareToIgnoreTimestamp(EXCHANGE_PROTOCOL_2_SINCE) >= 0)
-            return 2;
-
-        return 1;
-    }
-
-    /**
      * @param idx Index.
      * @return Topic for index.
      */
@@ -962,7 +804,7 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
 
     /** {@inheritDoc} */
     @Override protected void onKernalStop0(boolean cancel) {
-        exchWorker.onKernalStop();
+        exchTaskHandler.onKernalStop();
 
         cctx.gridEvents().removeDiscoveryEventListener(discoLsnr);
 
@@ -975,13 +817,13 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
                 "Client node disconnected: " + cctx.igniteInstanceName()) :
             new NodeStoppingException("Node is stopping: " + cctx.igniteInstanceName());
 
-        // Stop exchange worker
-        U.cancel(exchWorker);
+        // Stop exchange task handler.
+        U.cancel(exchTaskHandler);
 
         if (log.isDebugEnabled())
-            log.debug("Before joining on exchange worker: " + exchWorker);
+            log.debug("Before joining on exchange worker: " + exchTaskHandler);
 
-        U.join(exchWorker, log);
+        U.join(exchTaskHandler, log);
 
         if (cctx.kernalContext().clientDisconnected())
             cctx.affinity().removeGroupHolders();
@@ -989,7 +831,7 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
         // Finish all exchange futures.
         ExchangeFutureSet exchFuts0 = exchFuts;
 
-        for (CachePartitionExchangeWorkerTask task : exchWorker.futQ) {
+        for (CachePartitionExchangeWorkerTask task : exchTaskHandler.queuedElements()) {
             if (task instanceof GridDhtPartitionsExchangeFuture)
                 ((GridDhtPartitionsExchangeFuture)task).onDone(stopErr);
         }
@@ -1199,22 +1041,25 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
      * @return {@code True} if pending future queue contains exchange task.
      */
     public boolean hasPendingExchange() {
-        return exchWorker.hasPendingExchange();
+        return exchTaskHandler.hasPendingExchange();
     }
 
     /**
      * @return {@code True} if pending future queue contains server exchange task.
      */
     public boolean hasPendingServerExchange() {
-        return exchWorker.hasPendingServerExchange();
+        return exchTaskHandler.hasPendingServerExchange();
     }
 
     /**
-     *
      * @param topVer Topology version.
-     * @return Last topology version before the provided one when affinity was modified.
+     * @return Last topology version before the provided one when affinity was modified or {@link AffinityTopologyVersion#NONE}
+     * if {@code topVer} is null.
      */
     public AffinityTopologyVersion lastAffinityChangedTopologyVersion(AffinityTopologyVersion topVer) {
+        if (topVer == null)
+            return NONE;
+
         if (topVer.topologyVersion() <= 0)
             return topVer;
 
@@ -1266,7 +1111,7 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
      * @param exchId Exchange ID.
      */
     public void forceReassign(GridDhtPartitionExchangeId exchId, GridDhtPartitionsExchangeFuture fut) {
-        exchWorker.forceReassign(exchId, fut);
+        exchTaskHandler.forceReassign(exchId, fut);
     }
 
     /**
@@ -1274,7 +1119,7 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
      * @return Rebalance future.
      */
     public IgniteInternalFuture<Boolean> forceRebalance(GridDhtPartitionExchangeId exchId) {
-        return exchWorker.forceRebalance(exchId);
+        return exchTaskHandler.forceRebalance(exchId);
     }
 
     /**
@@ -1283,7 +1128,7 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
      * @param rebalanceId Rebalance id.
      */
     public void finishPreloading(AffinityTopologyVersion topVer, int grpId, long rebalanceId) {
-        exchWorker.finishPreloading(topVer, grpId, rebalanceId);
+        exchTaskHandler.finishPreloading(topVer, grpId, rebalanceId);
     }
 
     /**
@@ -1293,7 +1138,7 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
     public IgniteInternalFuture<Void> deferStopCachesOnClientReconnect(Collection<GridCacheAdapter> caches) {
         assert cctx.discovery().localNode().isClient();
 
-        return exchWorker.deferStopCachesOnClientReconnect(caches);
+        return exchTaskHandler.deferStopCachesOnClientReconnect(caches);
     }
 
     /**
@@ -1343,16 +1188,6 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
      * @param grps Cache groups for partitions refresh.
      */
     public void refreshPartitions(@NotNull Collection<CacheGroupContext> grps) {
-        // TODO https://issues.apache.org/jira/browse/IGNITE-6857
-        if (cctx.snapshot().snapshotOperationInProgress()) {
-            if (log.isDebugEnabled())
-                log.debug("Schedule resend parititions due to snapshot in progress");
-
-            scheduleResendPartitions();
-
-            return;
-        }
-
         if (grps.isEmpty()) {
             if (log.isDebugEnabled())
                 log.debug("Skip partitions refresh, there are no cache groups for partition refresh.");
@@ -1378,12 +1213,10 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
         if (oldest.id().equals(cctx.localNodeId())) {
             // Check rebalance state & send CacheAffinityChangeMessage if need.
             for (CacheGroupContext grp : cctx.cache().cacheGroups()) {
-                if (!grp.isLocal()) {
-                    GridDhtPartitionTopology top = grp.topology();
+                GridDhtPartitionTopology top = grp.topology();
 
-                    if (top != null)
-                        cctx.affinity().checkRebalanceState(top, grp.groupId());
-                }
+                if (top != null)
+                    cctx.affinity().checkRebalanceState(top, grp.groupId());
             }
 
             GridDhtPartitionsExchangeFuture lastFut = lastInitializedFut;
@@ -1415,7 +1248,9 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
      * For coordinator causes {@link GridDhtPartitionsFullMessage FullMessages} send,
      * for non coordinator -  {@link GridDhtPartitionsSingleMessage SingleMessages} send
      */
-    public void refreshPartitions() { refreshPartitions(cctx.cache().cacheGroups()); }
+    public void refreshPartitions() {
+        refreshPartitions(cctx.cache().cacheGroups());
+    }
 
     /**
      * @param nodes Target Nodes.
@@ -1429,7 +1264,7 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
     ) {
         long time = System.currentTimeMillis();
 
-        GridDhtPartitionsFullMessage m = createPartitionsFullMessage(true, false, null, null, null, null, grps);
+        GridDhtPartitionsFullMessage m = createPartitionsFullMessage(null, null, null, null, grps);
 
         m.topologyVersion(msgTopVer);
 
@@ -1443,7 +1278,7 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
         }
 
         if (log.isTraceEnabled())
-            log.trace("Sending all partitions [nodeIds=" + U.nodeIds(nodes) + ", cacheGroups=" + grps +
+            log.trace("Sending all partitions [nodeIds=" + nodeIds(nodes) + ", cacheGroups=" + grps +
                 ", msg=" + m + ']');
 
         time = System.currentTimeMillis();
@@ -1474,43 +1309,15 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
 
             if (latency > 50 || log.isDebugEnabled()) {
                 log.info("Finished sending full message [msgTopVer=" + msgTopVer + ", groups=" + grps +
-                    (failedNodes.isEmpty() ? "" : (", skipped=" + U.nodeIds(failedNodes))) +
+                    (failedNodes.isEmpty() ? "" : (", skipped=" + nodeIds(failedNodes))) +
                     ", latency=" + latency + "ms]");
             }
         }
     }
 
     /**
-     * Creates partitions full message for all cache groups.
+     * Creates partitions full message for selected cache groups and prepares it to send to another node.
      *
-     * @param compress {@code True} if possible to compress message (properly work only if prepareMarshall/
-     * finishUnmarshall methods are called).
-     * @param newCntrMap {@code True} if possible to use {@link CachePartitionFullCountersMap}.
-     * @param exchId Non-null exchange ID if message is created for exchange.
-     * @param lastVer Last version.
-     * @param partHistSuppliers Partition history suppliers map.
-     * @param partsToReload Partitions to reload map.
-     * @return Message.
-     */
-    public GridDhtPartitionsFullMessage createPartitionsFullMessage(
-        boolean compress,
-        boolean newCntrMap,
-        @Nullable final GridDhtPartitionExchangeId exchId,
-        @Nullable GridCacheVersion lastVer,
-        @Nullable IgniteDhtPartitionHistorySuppliersMap partHistSuppliers,
-        @Nullable IgniteDhtPartitionsToReloadMap partsToReload
-    ) {
-        Collection<CacheGroupContext> grps = cctx.cache().cacheGroups();
-
-        return createPartitionsFullMessage(compress, newCntrMap, exchId, lastVer, partHistSuppliers, partsToReload, grps);
-    }
-
-    /**
-     * Creates partitions full message for selected cache groups.
-     *
-     * @param compress {@code True} if possible to compress message (properly work only if prepareMarshall/
-     *     finishUnmarshall methods are called).
-     * @param newCntrMap {@code True} if possible to use {@link CachePartitionFullCountersMap}.
      * @param exchId Non-null exchange ID if message is created for exchange.
      * @param lastVer Last version.
      * @param partHistSuppliers Partition history suppliers map.
@@ -1519,12 +1326,10 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
      * @return Message.
      */
     public GridDhtPartitionsFullMessage createPartitionsFullMessage(
-        boolean compress,
-        boolean newCntrMap,
         @Nullable final GridDhtPartitionExchangeId exchId,
         @Nullable GridCacheVersion lastVer,
-        @Nullable IgniteDhtPartitionHistorySuppliersMap partHistSuppliers,
-        @Nullable IgniteDhtPartitionsToReloadMap partsToReload,
+        @Nullable Map<UUID, Map<GroupPartitionIdPair, Long>> partHistSuppliers,
+        @Nullable Map<UUID, Map<Integer, Set<Integer>>> partsToReload,
         Collection<CacheGroupContext> grps
     ) {
         AffinityTopologyVersion ver = exchId != null ? exchId.topologyVersion() : AffinityTopologyVersion.NONE;
@@ -1532,46 +1337,35 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
         final GridDhtPartitionsFullMessage m =
             new GridDhtPartitionsFullMessage(exchId, lastVer, ver, partHistSuppliers, partsToReload);
 
-        m.compressed(compress);
-
         final Map<Object, T2<Integer, GridDhtPartitionFullMap>> dupData = new HashMap<>();
 
         Map<Integer, Map<Integer, Long>> partsSizes = new HashMap<>();
 
         for (CacheGroupContext grp : grps) {
-            if (!grp.isLocal()) {
-                if (exchId != null) {
-                    AffinityTopologyVersion startTopVer = grp.localStartVersion();
+            if (exchId != null) {
+                AffinityTopologyVersion startTopVer = grp.localStartVersion();
 
-                    if (startTopVer.compareTo(exchId.topologyVersion()) > 0)
-                        continue;
-                }
+                if (startTopVer.compareTo(exchId.topologyVersion()) > 0)
+                    continue;
+            }
 
-                GridAffinityAssignmentCache affCache = grp.affinity();
+            GridAffinityAssignmentCache affCache = grp.affinity();
 
-                GridDhtPartitionFullMap locMap = grp.topology().partitionMap(true);
+            GridDhtPartitionFullMap locMap = grp.topology().partitionMap(true);
 
-                if (locMap != null)
-                    addFullPartitionsMap(m, dupData, compress, grp.groupId(), locMap, affCache.similarAffinityKey());
+            if (locMap != null)
+                addFullPartitionsMap(m, dupData, grp.groupId(), locMap, affCache.similarAffinityKey());
 
-                Map<Integer, Long> partSizesMap = grp.topology().globalPartSizes();
+            Map<Integer, Long> partSizesMap = grp.topology().globalPartSizes();
 
-                if (!partSizesMap.isEmpty())
-                    partsSizes.put(grp.groupId(), partSizesMap);
+            if (!partSizesMap.isEmpty())
+                partsSizes.put(grp.groupId(), partSizesMap);
 
-                if (exchId != null) {
-                    CachePartitionFullCountersMap cntrsMap = grp.topology().fullUpdateCounters();
+            if (exchId != null) {
+                m.addPartitionUpdateCounters(grp.groupId(), grp.topology().fullUpdateCounters());
 
-                    if (newCntrMap)
-                        m.addPartitionUpdateCounters(grp.groupId(), cntrsMap);
-                    else {
-                        m.addPartitionUpdateCounters(grp.groupId(),
-                            CachePartitionFullCountersMap.toCountersMap(cntrsMap));
-                    }
-
-                    // Lost partitions can be skipped on node left or activation.
-                    m.addLostPartitions(grp.groupId(), grp.topology().lostPartitions());
-                }
+                // Lost partitions can be skipped on node left or activation.
+                m.addLostPartitions(grp.groupId(), grp.topology().lostPartitions());
             }
         }
 
@@ -1580,15 +1374,10 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
             GridDhtPartitionFullMap map = top.partitionMap(true);
 
             if (map != null)
-                addFullPartitionsMap(m, dupData, compress, top.groupId(), map, top.similarAffinityKey());
+                addFullPartitionsMap(m, dupData, top.groupId(), map, top.similarAffinityKey());
 
             if (exchId != null) {
-                CachePartitionFullCountersMap cntrsMap = top.fullUpdateCounters();
-
-                if (newCntrMap)
-                    m.addPartitionUpdateCounters(top.groupId(), cntrsMap);
-                else
-                    m.addPartitionUpdateCounters(top.groupId(), CachePartitionFullCountersMap.toCountersMap(cntrsMap));
+                m.addPartitionUpdateCounters(top.groupId(), top.fullUpdateCounters());
 
                 Map<Integer, Long> partSizesMap = top.globalPartSizes();
 
@@ -1600,7 +1389,9 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
         }
 
         if (!partsSizes.isEmpty())
-            m.partitionSizes(cctx, partsSizes);
+            m.partitionSizes(partsSizes);
+
+        m.prepareToSend();
 
         return m;
     }
@@ -1608,14 +1399,12 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
     /**
      * @param m Message.
      * @param dupData Duplicated data map.
-     * @param compress {@code True} if need check for duplicated partition state data.
      * @param grpId Cache group ID.
      * @param map Map to add.
      * @param affKey Cache affinity key.
      */
     private void addFullPartitionsMap(GridDhtPartitionsFullMessage m,
         Map<Object, T2<Integer, GridDhtPartitionFullMap>> dupData,
-        boolean compress,
         Integer grpId,
         GridDhtPartitionFullMap map,
         Object affKey) {
@@ -1623,7 +1412,7 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
 
         Integer dupDataCache = null;
 
-        if (compress && affKey != null && !m.containsGroup(grpId)) {
+        if (affKey != null && !m.containsGroup(grpId)) {
             T2<Integer, GridDhtPartitionFullMap> state0 = dupData.get(affKey);
 
             if (state0 != null && state0.get2().partitionStateEquals(map)) {
@@ -1659,7 +1448,6 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
             createPartitionsSingleMessage(id,
                 cctx.kernalContext().clientNode(),
                 false,
-                node.version().compareToIgnoreTimestamp(PARTIAL_COUNTERS_MAP_SINCE) >= 0,
                 null,
                 grps);
 
@@ -1669,10 +1457,8 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
         try {
             cctx.io().sendNoRetry(node, m, SYSTEM_POOL);
         }
-        catch (ClusterTopologyCheckedException ignore) {
-            if (log.isDebugEnabled())
-                log.debug("Failed to send partition update to node because it left grid (will ignore) [node=" +
-                    node.id() + ", msg=" + m + ']');
+        catch (ClusterTopologyCheckedException e) {
+            log.warning("Failed to send local partitions to node because it left grid [nodeId=" + node.id() + ", exchId=" + id + ']', e);
         }
         catch (IgniteCheckedException e) {
             U.error(log, "Failed to send local partition map to node [node=" + node + ", exchId=" + id + ']', e);
@@ -1685,19 +1471,17 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
      * @param exchangeId Exchange ID.
      * @param clientOnlyExchange Client exchange flag.
      * @param sndCounters {@code True} if need send partition update counters.
-     * @param newCntrMap {@code True} if possible to use {@link CachePartitionPartialCountersMap}.
      * @return Message.
      */
     public GridDhtPartitionsSingleMessage createPartitionsSingleMessage(
         @Nullable GridDhtPartitionExchangeId exchangeId,
         boolean clientOnlyExchange,
         boolean sndCounters,
-        boolean newCntrMap,
         ExchangeActions exchActions
     ) {
         Collection<CacheGroupContext> grps = cctx.cache().cacheGroups();
 
-        return createPartitionsSingleMessage(exchangeId, clientOnlyExchange, sndCounters, newCntrMap, exchActions, grps);
+        return createPartitionsSingleMessage(exchangeId, clientOnlyExchange, sndCounters, exchActions, grps);
     }
 
     /**
@@ -1706,7 +1490,6 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
      * @param exchangeId Exchange ID.
      * @param clientOnlyExchange Client exchange flag.
      * @param sndCounters {@code True} if need send partition update counters.
-     * @param newCntrMap {@code True} if possible to use {@link CachePartitionPartialCountersMap}.
      * @param grps Selected cache groups.
      * @return Message.
      */
@@ -1714,19 +1497,17 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
         @Nullable GridDhtPartitionExchangeId exchangeId,
         boolean clientOnlyExchange,
         boolean sndCounters,
-        boolean newCntrMap,
         ExchangeActions exchActions,
         Collection<CacheGroupContext> grps
     ) {
         GridDhtPartitionsSingleMessage m = new GridDhtPartitionsSingleMessage(exchangeId,
             clientOnlyExchange,
-            cctx.versions().last(),
-            true);
+            cctx.versions().last());
 
         Map<Object, T2<Integer, GridPartitionStateMap>> dupData = new HashMap<>();
 
         for (CacheGroupContext grp : grps) {
-            if (!grp.isLocal() && (exchActions == null || !exchActions.cacheGroupStopping(grp.groupId()))) {
+            if (exchActions == null || !exchActions.cacheGroupStopping(grp.groupId())) {
                 GridDhtPartitionMap locMap = grp.topology().localPartitionMap();
 
                 addPartitionMap(m,
@@ -1736,15 +1517,13 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
                     locMap,
                     grp.affinity().similarAffinityKey());
 
-                if (sndCounters) {
-                    CachePartitionPartialCountersMap cntrsMap = grp.topology().localUpdateCounters(true);
-
-                    m.addPartitionUpdateCounters(grp.groupId(),
-                        newCntrMap ? cntrsMap : CachePartitionPartialCountersMap.toCountersMap(cntrsMap));
-                }
+                if (sndCounters)
+                    m.addPartitionUpdateCounters(grp.groupId(), grp.topology().localUpdateCounters(true));
 
                 m.addPartitionSizes(grp.groupId(), grp.topology().partitionSizes());
             }
+            else if (sndCounters && grp.persistenceEnabled() && exchActions.deactivate())
+                m.addPartitionUpdateCounters(grp.groupId(), grp.topology().localUpdateCounters(true));
         }
 
         for (GridClientPartitionTopology top : clientTops.values()) {
@@ -1760,12 +1539,8 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
                 locMap,
                 top.similarAffinityKey());
 
-            if (sndCounters) {
-                CachePartitionPartialCountersMap cntrsMap = top.localUpdateCounters(true);
-
-                m.addPartitionUpdateCounters(top.groupId(),
-                    newCntrMap ? cntrsMap : CachePartitionPartialCountersMap.toCountersMap(cntrsMap));
-            }
+            if (sndCounters)
+                m.addPartitionUpdateCounters(top.groupId(), top.localUpdateCounters(true));
 
             m.addPartitionSizes(top.groupId(), top.partitionSizes());
         }
@@ -1838,20 +1613,14 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
         @Nullable ExchangeActions exchActions,
         @Nullable CacheAffinityChangeMessage affChangeMsg
     ) {
-        GridDhtPartitionsExchangeFuture fut;
+        GridDhtPartitionsExchangeFuture fut = exchFuts.addx(
+            new GridDhtPartitionsExchangeFuture(cctx, busyLock, exchId, exchActions, affChangeMsg));
 
-        GridDhtPartitionsExchangeFuture old = exchFuts.addx(
-            fut = new GridDhtPartitionsExchangeFuture(cctx, busyLock, exchId, exchActions, affChangeMsg));
+        if (exchActions != null)
+            fut.exchangeActions(exchActions);
 
-        if (old != null) {
-            fut = old;
-
-            if (exchActions != null)
-                fut.exchangeActions(exchActions);
-
-            if (affChangeMsg != null)
-                fut.affinityChangeMessage(affChangeMsg);
-        }
+        if (affChangeMsg != null)
+            fut.affinityChangeMessage(affChangeMsg);
 
         if (discoEvt != null)
             fut.onEvent(exchId, discoEvt, cache);
@@ -1888,10 +1657,11 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
                 if (initTopVer.compareTo(fut.exchangeId().topologyVersion()) < 0)
                     continue;
 
-                skipped++;
-
-                if (skipped > 10)
+                // Skip recent exchange futures (ignore futures that have been merged into another).
+                if (skipped == 10 || fut.isMerged())
                     fut.cleanUp();
+                else
+                    skipped++;
             }
         }
     }
@@ -1924,7 +1694,7 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
      */
     private boolean addFuture(GridDhtPartitionsExchangeFuture fut) {
         if (fut.onAdded()) {
-            exchWorker.addExchangeFuture(fut);
+            exchTaskHandler.addExchangeFuture(fut);
 
             return true;
         }
@@ -1947,26 +1717,21 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
 
                 boolean updated = false;
 
-                Map<Integer, Map<Integer, Long>> partsSizes = msg.partitionSizes(cctx);
+                Map<Integer, Map<Integer, Long>> partsSizes = F.emptyIfNull(msg.partitionSizes());
 
                 for (Map.Entry<Integer, GridDhtPartitionFullMap> entry : msg.partitions().entrySet()) {
                     Integer grpId = entry.getKey();
 
                     CacheGroupContext grp = cctx.cache().cacheGroup(grpId);
 
-                    GridDhtPartitionTopology top = null;
-
-                    if (grp == null)
-                        top = clientTops.get(grpId);
-                    else if (!grp.isLocal())
-                        top = grp.topology();
+                    GridDhtPartitionTopology top = grp == null ? clientTops.get(grpId) : grp.topology();
 
                     if (top != null) {
                         updated |= top.update(null,
                             entry.getValue(),
                             null,
                             msg.partsToReload(cctx.localNodeId(), grpId),
-                            partsSizes.getOrDefault(grpId, Collections.emptyMap()),
+                            F.emptyIfNull(partsSizes.get(grpId)),
                             msg.topologyVersion(),
                             null,
                             null);
@@ -1983,7 +1748,7 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
                 boolean hasMovingParts = false;
 
                 for (CacheGroupContext grp : cctx.cache().cacheGroups()) {
-                    if (!grp.isLocal() && grp.topology().hasMovingPartitions()) {
+                    if (grp.topology().hasMovingPartitions()) {
                         hasMovingParts = true;
 
                         break;
@@ -2025,12 +1790,7 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
                     if (grp != null && !grp.topology().initialized())
                         continue;
 
-                    GridDhtPartitionTopology top = null;
-
-                    if (grp == null)
-                        top = clientTops.get(grpId);
-                    else if (!grp.isLocal())
-                        top = grp.topology();
+                    GridDhtPartitionTopology top = grp == null ? clientTops.get(grpId) : grp.topology();
 
                     if (top != null) {
                         updated |= top.update(null, entry.getValue(), false);
@@ -2121,7 +1881,7 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
 
         U.warn(diagnosticLog, "Last exchange future: " + lastInitializedFut);
 
-        exchWorker.dumpExchangeDebugInfo();
+        exchTaskHandler.dumpExchangeDebugInfo();
 
         if (!readyFuts.isEmpty()) {
             int warningsLimit = IgniteSystemProperties.getInteger(IGNITE_DIAGNOSTIC_WARN_LIMIT, 5);
@@ -2200,12 +1960,10 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
      */
     public void checkRebalanceState() {
         for (CacheGroupContext grp : cctx.cache().cacheGroups()) {
-            if (!grp.isLocal()) {
-                GridDhtPartitionTopology top = grp.topology();
+            GridDhtPartitionTopology top = grp.topology();
 
-                if (top != null)
-                    cctx.affinity().checkRebalanceState(top, grp.groupId());
-            }
+            if (top != null)
+                cctx.affinity().checkRebalanceState(top, grp.groupId());
         }
     }
 
@@ -2291,6 +2049,22 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
         }
 
         if (mvcc != null) {
+            WarningsGroup lockWarnings = new WarningsGroup("First %d long running explicit locks [total=%d]",
+                diagnosticLog, DIAGNOSTIC_WARN_LIMIT);
+
+            for (GridCacheExplicitLockSpan lockSpan : mvcc.activeExplicitLocks()) {
+                if (lockSpan.maxHoldTime() > timeout) {
+                    found = true;
+
+                    if (lockWarnings.canAddMessage())
+                        lockWarnings.add(explicitLockWarning(lockSpan));
+                    else
+                        lockWarnings.incTotal();
+                }
+            }
+
+            lockWarnings.printToLog();
+
             WarningsGroup activeWarnings = new WarningsGroup("First %d long running cache futures [total=%d]",
                 diagnosticLog, DIAGNOSTIC_WARN_LIMIT);
 
@@ -2364,67 +2138,57 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
 
             long txOwnerThreadId = tx.threadId();
 
-            Ignite ignite = cctx.kernalContext().grid();
+            IgniteEx ignite = cctx.kernalContext().grid();
 
-            ClusterGroup nearNode = ignite.cluster().forNodeId(nearNodeId);
-
-            String txRequestInfo = String.format(
+            String txReqInfo = String.format(
                 "[xidVer=%s, nodeId=%s]",
                 tx.xidVersion().toString(),
                 nearNodeId.toString()
             );
 
-            if (allNodesSupports(nearNode.nodes(), TRANSACTION_OWNER_THREAD_DUMP_PROVIDING)) {
-                IgniteCompute compute = ignite.compute(ignite.cluster().forNodeId(nearNodeId));
+            try {
+                ignite.context().closure()
+                    .callAsync(
+                        BALANCE,
+                        new FetchActiveTxOwnerTraceClosure(txOwnerThreadId),
+                        options(ignite.cluster().forNodeId(nearNodeId).nodes())
+                    ).listen(new IgniteInClosure<IgniteInternalFuture<String>>() {
+                        @Override public void apply(IgniteInternalFuture<String> strIgniteFut) {
+                            String traceDump = null;
 
-                try {
-                    compute
-                        .callAsync(new FetchActiveTxOwnerTraceClosure(txOwnerThreadId))
-                        .listen(new IgniteInClosure<IgniteFuture<String>>() {
-                            @Override public void apply(IgniteFuture<String> strIgniteFut) {
-                                String traceDump = null;
-
-                                try {
-                                    traceDump = strIgniteFut.get();
-                                }
-                                catch (ClusterGroupEmptyException e) {
-                                    U.error(
-                                        diagnosticLog,
-                                        "Could not get thread dump from transaction owner because near node " +
-                                                "is out of topology now. " + txRequestInfo
-                                    );
-                                }
-                                catch (Exception e) {
-                                    U.error(
-                                        diagnosticLog,
-                                        "Could not get thread dump from transaction owner near node " + txRequestInfo,
-                                        e
-                                    );
-                                }
-
-                                if (traceDump != null) {
-                                    U.warn(
-                                        diagnosticLog,
-                                        String.format(
-                                            "Dumping the near node thread that started transaction %s\n%s",
-                                            txRequestInfo,
-                                            traceDump
-                                        )
-                                    );
-                                }
+                            try {
+                                traceDump = strIgniteFut.get();
                             }
-                        });
-                }
-                catch (Exception e) {
-                    U.error(diagnosticLog, "Could not send dump request to transaction owner near node " + txRequestInfo, e);
-                }
+                            catch (ClusterGroupEmptyException e) {
+                                U.error(
+                                    diagnosticLog,
+                                    "Could not get thread dump from transaction owner because near node " +
+                                            "is out of topology now. " + txReqInfo
+                                );
+                            }
+                            catch (Exception e) {
+                                U.error(
+                                    diagnosticLog,
+                                    "Could not get thread dump from transaction owner near node " + txReqInfo,
+                                    e
+                                );
+                            }
+
+                            if (traceDump != null) {
+                                U.warn(
+                                    diagnosticLog,
+                                    String.format(
+                                        "Dumping the near node thread that started transaction %s\n%s",
+                                        txReqInfo,
+                                        traceDump
+                                    )
+                                );
+                            }
+                        }
+                    });
             }
-            else {
-                U.warn(
-                    diagnosticLog,
-                    "Could not send dump request to transaction owner near node: node does not support this feature. " +
-                        txRequestInfo
-                );
+            catch (Exception e) {
+                U.error(diagnosticLog, "Could not send dump request to transaction owner near node " + txReqInfo, e);
             }
         }
     }
@@ -2501,6 +2265,21 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
             task instanceof ForceRebalanceExchangeTask;
     }
 
+    /** @return Span and, if it holds a lock, the stack trace of the holding thread. */
+    private static String explicitLockWarning(GridCacheExplicitLockSpan lockSpan) {
+        GridStringBuilder sb = new GridStringBuilder(">>> ").a(lockSpan);
+
+        GridCacheMvccCandidate cand = F.first(lockSpan.candidates());
+
+        if (cand != null && lockSpan.maxHoldTime() > 0) {
+            sb.a(U.nl()).a("Stack trace of the explicit lock owner thread:").a(U.nl());
+
+            U.printStackTrace(cand.threadId(), sb);
+        }
+
+        return sb.toString();
+    }
+
     /**
      * @param exchTopVer Exchange topology version.
      * @param diagCtx Diagnostic request.
@@ -2541,7 +2320,7 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
                     first = false;
                 }
 
-                U.warn(diagnosticLog, ">>> " + lockSpan);
+                U.warn(diagnosticLog, explicitLockWarning(lockSpan));
             }
 
             first = true;
@@ -2598,9 +2377,6 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
         int affDumpCnt = 0;
 
         for (CacheGroupContext grp : cctx.cache().cacheGroups()) {
-            if (grp.isLocal())
-                continue;
-
             GridCachePreloader preloader = grp.preloader();
 
             if (preloader != null)
@@ -2613,8 +2389,6 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
                     affDumpCnt++;
             }
         }
-
-        cctx.kernalContext().coordinators().dumpDebugInfo(diagnosticLog, diagCtx);
     }
 
     /**
@@ -2664,12 +2438,12 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
         throws IgniteInterruptedCheckedException {
         AffinityTopologyVersion resVer = msg.resultTopologyVersion();
 
-        if (exchWorker.waitForExchangeFuture(resVer))
+        if (exchTaskHandler.waitForExchangeFuture(resVer))
             return true;
 
-        for (CachePartitionExchangeWorkerTask task : exchWorker.futQ) {
+        for (CachePartitionExchangeWorkerTask task : exchTaskHandler.queuedElements()) {
             if (task instanceof GridDhtPartitionsExchangeFuture) {
-                GridDhtPartitionsExchangeFuture fut = (GridDhtPartitionsExchangeFuture) task;
+                GridDhtPartitionsExchangeFuture fut = (GridDhtPartitionsExchangeFuture)task;
 
                 if (fut.initialVersion().compareTo(resVer) > 0) {
                     if (log.isInfoEnabled()) {
@@ -2747,7 +2521,7 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
         synchronized (curFut.mutex()) {
             int awaited = 0;
 
-            for (CachePartitionExchangeWorkerTask task : exchWorker.futQ) {
+            for (CachePartitionExchangeWorkerTask task : exchTaskHandler.queuedElements()) {
                 if (task instanceof GridDhtPartitionsExchangeFuture) {
                     GridDhtPartitionsExchangeFuture fut = (GridDhtPartitionsExchangeFuture)task;
 
@@ -2775,13 +2549,6 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
                     }
 
                     ClusterNode node = evt.eventNode();
-
-                    if (!curFut.context().supportsMergeExchanges(node)) {
-                        if (log.isInfoEnabled())
-                            log.info("Stop merge, node does not support merge: " + node);
-
-                        break;
-                    }
 
                     if (evt.type() == EVT_NODE_JOINED && cctx.cache().hasCachesReceivedFromJoin(node)) {
                         if (log.isInfoEnabled())
@@ -2853,7 +2620,7 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
         while (U.currentTimeMillis() < end) {
             boolean found = false;
 
-            for (CachePartitionExchangeWorkerTask task : exchWorker.futQ) {
+            for (CachePartitionExchangeWorkerTask task : exchTaskHandler.queuedElements()) {
                 if (task instanceof GridDhtPartitionsExchangeFuture) {
                     GridDhtPartitionsExchangeFuture fut = (GridDhtPartitionsExchangeFuture)task;
 
@@ -2884,33 +2651,33 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
     }
 
     /**
-     * Invokes {@link GridWorker#updateHeartbeat()} for exchange worker.
+     * Invokes {@link GridWorker#updateHeartbeat()} for exchange task handler.
      */
     public void exchangerUpdateHeartbeat() {
-        exchWorker.updateHeartbeat();
+        exchTaskHandler.updateHeartbeat();
     }
 
     /**
-     * Invokes {@link GridWorker#blockingSectionBegin()} for exchange worker.
+     * Invokes {@link GridWorker#blockingSectionBegin()} for exchange task handler.
      * Should be called from exchange worker thread.
      */
     public void exchangerBlockingSectionBegin() {
         if (currentThreadIsExchanger())
-            exchWorker.blockingSectionBegin();
+            exchTaskHandler.blockingSectionBegin();
     }
 
     /**
-     * Invokes {@link GridWorker#blockingSectionEnd()} for exchange worker.
+     * Invokes {@link GridWorker#blockingSectionEnd()} for exchange task handler.
      * Should be called from exchange worker thread.
      */
     public void exchangerBlockingSectionEnd() {
         if (currentThreadIsExchanger())
-            exchWorker.blockingSectionEnd();
+            exchTaskHandler.blockingSectionEnd();
     }
 
     /** */
     private boolean currentThreadIsExchanger() {
-        return exchWorker != null && Thread.currentThread() == exchWorker.runner();
+        return exchTaskHandler != null && Thread.currentThread() == exchTaskHandler.runner();
     }
 
     /** */
@@ -2972,14 +2739,10 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
     }
 
     /**
-     * Exchange future thread. All exchanges happen only by one thread and next
+     * Exchange task handler. All exchanges happen only by one thread and next
      * exchange will not start until previous one completes.
      */
-    private class ExchangeWorker extends GridWorker {
-        /** Future queue. */
-        private final LinkedBlockingDeque<CachePartitionExchangeWorkerTask> futQ =
-            new LinkedBlockingDeque<>();
-
+    private class ExchangeTaskHandler extends IgniteAsyncObjectHandler<CachePartitionExchangeWorkerTask> {
         /** */
         private AffinityTopologyVersion lastFutVer;
 
@@ -2995,9 +2758,13 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
         /**
          * Constructor.
          */
-        private ExchangeWorker() {
-            super(cctx.igniteInstanceName(), "partition-exchanger", GridCachePartitionExchangeManager.this.log,
-                cctx.kernalContext().workersRegistry());
+        private ExchangeTaskHandler() {
+            super(
+                cctx.igniteInstanceName(),
+                "exchange-worker",
+                GridCachePartitionExchangeManager.this.log,
+                cctx.kernalContext().workersRegistry()
+            );
         }
 
         /**
@@ -3005,7 +2772,7 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
          */
         void forceReassign(GridDhtPartitionExchangeId exchId, GridDhtPartitionsExchangeFuture fut) {
             if (!hasPendingExchange())
-                futQ.add(new RebalanceReassignExchangeTask(remoteSecurityContext(cctx.kernalContext()), exchId, fut));
+                addToQueue(new RebalanceReassignExchangeTask(exchId, fut));
         }
 
         /**
@@ -3015,7 +2782,7 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
         IgniteInternalFuture<Boolean> forceRebalance(GridDhtPartitionExchangeId exchId) {
             GridCompoundFuture<Boolean, Boolean> fut = new GridCompoundFuture<>(CU.boolReducer());
 
-            futQ.add(new ForceRebalanceExchangeTask(remoteSecurityContext(cctx.kernalContext()), exchId, fut));
+            addToQueue(new ForceRebalanceExchangeTask(exchId, fut));
 
             return fut;
         }
@@ -3024,10 +2791,9 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
          * @param caches Caches to stop.
          */
         IgniteInternalFuture<Void> deferStopCachesOnClientReconnect(Collection<GridCacheAdapter> caches) {
-            StopCachesOnClientReconnectExchangeTask task =
-                new StopCachesOnClientReconnectExchangeTask(remoteSecurityContext(cctx.kernalContext()), caches);
+            StopCachesOnClientReconnectExchangeTask task = new StopCachesOnClientReconnectExchangeTask(caches);
 
-            futQ.add(task);
+            addToQueue(task);
 
             return task;
         }
@@ -3038,7 +2804,7 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
          * @param rebalanceId Rebalance id.
          */
         void finishPreloading(AffinityTopologyVersion topVer, int grpId, long rebalanceId) {
-            futQ.add(new FinishPreloadingTask(remoteSecurityContext(cctx.kernalContext()), topVer, grpId, rebalanceId));
+            addToQueue(new FinishPreloadingTask(topVer, grpId, rebalanceId));
         }
 
         /**
@@ -3047,7 +2813,7 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
         void addExchangeFuture(GridDhtPartitionsExchangeFuture exchFut) {
             assert exchFut != null;
 
-            futQ.offer(exchFut);
+            addToQueue(exchFut);
 
             synchronized (this) {
                 lastFutVer = exchFut.initialVersion();
@@ -3094,14 +2860,14 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
             if (resVer.compareTo(exchFut.initialVersion()) != 0) {
                 waitForExchangeFuture(resVer);
 
-                for (CachePartitionExchangeWorkerTask task : futQ) {
+                for (CachePartitionExchangeWorkerTask task : queuedElements()) {
                     if (task instanceof GridDhtPartitionsExchangeFuture) {
                         GridDhtPartitionsExchangeFuture fut0 = (GridDhtPartitionsExchangeFuture)task;
 
                         if (resVer.compareTo(fut0.initialVersion()) >= 0) {
                             fut0.finishMerged(resVer, exchFut);
 
-                            futQ.remove(fut0);
+                            removeQueuedElement(fut0);
                         }
                         else
                             break;
@@ -3120,7 +2886,7 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
 
             assert !isExchangeTask(task);
 
-            futQ.offer(task);
+            addToQueue(task);
         }
 
         /**
@@ -3143,8 +2909,8 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
          * @return Whether pending exchange future exists.
          */
         boolean hasPendingExchange() {
-            if (!futQ.isEmpty()) {
-                for (CachePartitionExchangeWorkerTask task : futQ) {
+            if (!isQueueEmpty()) {
+                for (CachePartitionExchangeWorkerTask task : queuedElements()) {
                     if (isExchangeTask(task))
                         return true;
                 }
@@ -3157,8 +2923,8 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
          * @return Whether pending exchange future triggered by non client node exists.
          */
         boolean hasPendingServerExchange() {
-            if (!futQ.isEmpty()) {
-                for (CachePartitionExchangeWorkerTask task : futQ) {
+            if (!isQueueEmpty()) {
+                for (CachePartitionExchangeWorkerTask task : queuedElements()) {
                     if (task instanceof GridDhtPartitionsExchangeFuture) {
                         if (((GridDhtPartitionsExchangeFuture)task).changedAffinity())
                             return true;
@@ -3173,12 +2939,12 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
          * Dump debug info.
          */
         void dumpExchangeDebugInfo() {
-            U.warn(log, "First " + DIAGNOSTIC_WARN_LIMIT + " pending exchange futures [total=" + futQ.size() + ']');
+            U.warn(log, "First " + DIAGNOSTIC_WARN_LIMIT + " pending exchange futures [total=" + queueSize() + ']');
 
             if (DIAGNOSTIC_WARN_LIMIT > 0) {
                 int cnt = 0;
 
-                for (CachePartitionExchangeWorkerTask task : futQ) {
+                for (CachePartitionExchangeWorkerTask task : queuedElements()) {
                     if (task instanceof GridDhtPartitionsExchangeFuture) {
                         U.warn(log, ">>> " + ((GridDhtPartitionsExchangeFuture)task).shortInfo());
 
@@ -3231,15 +2997,12 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
 
                 cnt++;
 
-                CachePartitionExchangeWorkerTask task = null;
+                OperationContextAwareWrapper<CachePartitionExchangeWorkerTask> contextualTask = null;
 
                 try {
                     boolean preloadFinished = true;
 
                     for (CacheGroupContext grp : cctx.cache().cacheGroups()) {
-                        if (grp.isLocal())
-                            continue;
-
                         preloadFinished &= grp.preloader() != null && grp.preloader().syncFuture().isDone();
 
                         if (!preloadFinished)
@@ -3266,16 +3029,14 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
                     if (isCancelled())
                         Thread.currentThread().interrupt();
 
-                    blockingSectionBegin();
+                    contextualTask = pollQueuedElement(timeout, MILLISECONDS);
 
-                    task = futQ.poll(timeout, MILLISECONDS);
-
-                    blockingSectionEnd();
-
-                    if (task == null)
+                    if (contextualTask == null)
                         continue; // Main while loop.
 
-                    try (OperationSecurityContext c = withRemoteSecurityContext(cctx.kernalContext(), task.securityContext())) {
+                    try (Scope ignored = OperationContext.restoreSnapshot(contextualTask.contextSnapshot())) {
+                        CachePartitionExchangeWorkerTask task = contextualTask.delegate();
+
                         if (!isExchangeTask(task)) {
                             processCustomTask(task);
 
@@ -3300,7 +3061,7 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
 
                             assert fut.changedAffinity() :
                                 "Reassignment request started for exchange future which didn't change affinity " +
-                                    "[exchId=" + exchId + ", fut=" + exchFut + ']';
+                                    "[exchId=" + exchId + ", fut=" + fut + ']';
 
                             if (fut.hasInapplicableNodesForRebalance()) {
                                 GridDhtPartitionsExchangeFuture lastFut = lastFinishedFut.get();
@@ -3311,15 +3072,11 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
                                 if (fut.topologyVersion().equals(lastAffChangedVer))
                                     exchFut = fut;
                                 else if (lastAffChangedVer.after(exchId.topologyVersion())) {
-                                    // There is a new exchange which should trigger rebalancing.
-                                    // This reassignment request can be skipped.
-                                    if (log.isInfoEnabled()) {
-                                        log.info("Partitions reassignment request skipped due to affinity was already changed" +
-                                            " [reassignTopVer=" + exchId.topologyVersion() +
-                                            ", lastAffChangedTopVer=" + lastAffChangedVer + ']');
-                                    }
+                                    exchId = lastFut.exchangeId();
 
-                                    continue;
+                                    exchFut = lastFut;
+
+                                    exchFut.copyInapplicableNodesFrom(fut);
                                 }
                             }
                         }
@@ -3405,7 +3162,7 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
 
                                     break;
                                 }
-                                catch (IgniteFutureTimeoutCheckedException ignored) {
+                                catch (IgniteFutureTimeoutCheckedException ignoredEx) {
                                     updateHeartbeat();
 
                                     if (nextDumpTime <= U.currentTimeMillis()) {
@@ -3457,12 +3214,8 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
                             // same event.
                             boolean changed = false;
 
-                            for (CacheGroupContext grp : cctx.cache().cacheGroups()) {
-                                if (grp.isLocal())
-                                    continue;
-
+                            for (CacheGroupContext grp : cctx.cache().cacheGroups())
                                 changed |= grp.topology().afterExchange(exchFut);
-                            }
 
                             if (!cctx.kernalContext().clientNode() && changed) {
                                 if (log.isDebugEnabled())
@@ -3486,11 +3239,6 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
                                 forcedRebFut = ((ForceRebalanceExchangeTask)task).forcedRebalanceFuture();
 
                             for (CacheGroupContext grp : assignsSet.descendingSet()) {
-                                boolean disableRebalance = cctx.snapshot().partitionsAreFrozen(grp);
-
-                                if (disableRebalance)
-                                    continue;
-
                                 RebalanceFuture cur = grp.preloader().prepare(exchId,
                                     exchFut,
                                     cnt,
@@ -3519,13 +3267,14 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
 
                                 long rebId = cnt;
 
+                                final GridDhtPartitionExchangeId finalExchId = exchId;
                                 rebFut.listen(new IgniteInClosure<IgniteInternalFuture<Boolean>>() {
                                     @Override public void apply(IgniteInternalFuture<Boolean> f) {
                                         U.log(log, "Rebalancing scheduled [order=" + rebList +
                                             ", top=" + finalR.topologyVersion() +
                                             ", rebalanceId=" + rebId +
-                                            ", evt=" + exchId.discoveryEventName() +
-                                            ", node=" + exchId.nodeId() + ']');
+                                            ", evt=" + finalExchId.discoveryEventName() +
+                                            ", node=" + finalExchId.nodeId() + ']');
 
                                         finalR.requestPartitions();
                                     }
@@ -3533,7 +3282,6 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
                             }
                             else {
                                 resVer = resVer == null ? assignsSet.stream()
-                                    .filter(g -> !g.isLocal())
                                     .map(g -> g.topology().readyTopologyVersion())
                                     .filter(Objects::nonNull)
                                     .findFirst()
@@ -3575,7 +3323,7 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
                 }
                 catch (IgniteCheckedException e) {
                     U.error(log, "Failed to wait for completion of partition map exchange " +
-                        "(preloading will not start): " + task, e);
+                        "(preloading will not start): " + contextualTask == null ? null : contextualTask.delegate(), e);
 
                     throw e;
                 }
@@ -3701,11 +3449,15 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
         }
 
         /**
+         * Either adds the given {@code fut} to the set and returns it
+         * or returns a future that is already present in this set.
+         *
          * @param fut Future to add.
-         * @return {@code True} if added.
+         * @return An instance of {@link GridDhtPartitionsExchangeFuture}.
          */
         @Override public synchronized GridDhtPartitionsExchangeFuture addx(
-            GridDhtPartitionsExchangeFuture fut) {
+            GridDhtPartitionsExchangeFuture fut
+        ) {
             GridDhtPartitionsExchangeFuture cur = super.addx(fut);
 
             while (size() > histSize) {
@@ -3901,8 +3653,8 @@ public class GridCachePartitionExchangeManager<K, V> extends GridCacheSharedMana
             if (warningsTotal > 0) {
                 U.warn(log, String.format(title, warningsLimit, warningsTotal));
 
-                for (String message : messages)
-                    U.warn(log, message);
+                for (String msg : messages)
+                    U.warn(log, msg);
             }
         }
     }

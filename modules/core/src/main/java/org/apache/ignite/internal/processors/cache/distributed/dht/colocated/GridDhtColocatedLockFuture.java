@@ -29,7 +29,6 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.atomic.AtomicReference;
-import org.apache.ignite.IgniteCacheRestartingException;
 import org.apache.ignite.IgniteCheckedException;
 import org.apache.ignite.IgniteLogger;
 import org.apache.ignite.cluster.ClusterNode;
@@ -39,7 +38,6 @@ import org.apache.ignite.internal.IgniteInternalFuture;
 import org.apache.ignite.internal.cluster.ClusterTopologyCheckedException;
 import org.apache.ignite.internal.cluster.ClusterTopologyServerNotFoundException;
 import org.apache.ignite.internal.processors.affinity.AffinityTopologyVersion;
-import org.apache.ignite.internal.processors.cache.CacheEntryPredicate;
 import org.apache.ignite.internal.processors.cache.CacheInvalidStateException;
 import org.apache.ignite.internal.processors.cache.CacheObject;
 import org.apache.ignite.internal.processors.cache.CacheOperationContext;
@@ -65,22 +63,16 @@ import org.apache.ignite.internal.processors.cache.transactions.IgniteTxKey;
 import org.apache.ignite.internal.processors.cache.transactions.TxDeadlock;
 import org.apache.ignite.internal.processors.cache.version.GridCacheVersion;
 import org.apache.ignite.internal.processors.timeout.GridTimeoutObjectAdapter;
-import org.apache.ignite.internal.processors.tracing.MTC;
-import org.apache.ignite.internal.processors.tracing.Span;
-import org.apache.ignite.internal.processors.tracing.SpanType;
 import org.apache.ignite.internal.transactions.IgniteTxTimeoutCheckedException;
 import org.apache.ignite.internal.util.future.GridEmbeddedFuture;
 import org.apache.ignite.internal.util.future.GridFutureAdapter;
 import org.apache.ignite.internal.util.tostring.GridToStringExclude;
 import org.apache.ignite.internal.util.tostring.GridToStringInclude;
-import org.apache.ignite.internal.util.typedef.C1;
-import org.apache.ignite.internal.util.typedef.C2;
 import org.apache.ignite.internal.util.typedef.F;
 import org.apache.ignite.internal.util.typedef.internal.CU;
 import org.apache.ignite.internal.util.typedef.internal.S;
 import org.apache.ignite.internal.util.typedef.internal.U;
 import org.apache.ignite.lang.IgniteBiTuple;
-import org.apache.ignite.lang.IgniteInClosure;
 import org.apache.ignite.lang.IgniteUuid;
 import org.apache.ignite.transactions.TransactionDeadlockException;
 import org.apache.ignite.transactions.TransactionIsolation;
@@ -88,8 +80,6 @@ import org.jetbrains.annotations.Nullable;
 
 import static org.apache.ignite.cache.CacheWriteSynchronizationMode.FULL_SYNC;
 import static org.apache.ignite.events.EventType.EVT_CACHE_OBJECT_READ;
-import static org.apache.ignite.internal.processors.tracing.MTC.TraceSurroundings;
-import static org.apache.ignite.internal.processors.tracing.SpanType.TX_COLOCATED_LOCK_MAP;
 
 /**
  * Colocated cache lock future.
@@ -98,9 +88,6 @@ public final class GridDhtColocatedLockFuture extends GridCacheCompoundIdentityF
     implements GridCacheVersionedFuture<Boolean>, IgniteDiagnosticAware {
     /** */
     private static final long serialVersionUID = 0L;
-
-    /** Tracing span. */
-    private Span span;
 
     /** Logger reference. */
     private static final AtomicReference<IgniteLogger> logRef = new AtomicReference<>();
@@ -125,7 +112,7 @@ public final class GridDhtColocatedLockFuture extends GridCacheCompoundIdentityF
 
     /** Keys to lock. */
     @GridToStringInclude
-    private Collection<KeyCacheObject> keys;
+    private final Collection<KeyCacheObject> keys;
 
     /** Future ID. */
     private final IgniteUuid futId;
@@ -146,11 +133,14 @@ public final class GridDhtColocatedLockFuture extends GridCacheCompoundIdentityF
     @GridToStringExclude
     private volatile LockTimeoutObject timeoutObj;
 
-    /** Lock timeout. */
+    /** Transaction timeout. */
     private final long timeout;
 
-    /** Filter. */
-    private final CacheEntryPredicate[] filter;
+    /** Lock wait timeout. */
+    private final long waitTimeout;
+
+    /** Time when the first primary batch starts, or zero before mapping. */
+    private long lockWaitStartTime;
 
     /** Transaction. */
     @GridToStringExclude
@@ -174,6 +164,12 @@ public final class GridDhtColocatedLockFuture extends GridCacheCompoundIdentityF
     /** Skip store flag. */
     private final boolean skipStore;
 
+    /** Skip read-through cache store flag. */
+    private final boolean skipReadThrough;
+
+    /** Handle binary in interceptor operation flag. */
+    private final boolean keepBinaryInInterceptor;
+
     /** */
     private Deque<GridNearLockMapping> mappings;
 
@@ -192,17 +188,22 @@ public final class GridDhtColocatedLockFuture extends GridCacheCompoundIdentityF
     /** */
     private boolean trackable = true;
 
+    /** Whether the thread already holds some of the keys. */
+    private boolean reentrant;
+
     /**
      * @param cctx Registry.
      * @param keys Keys to lock.
      * @param tx Transaction.
      * @param read Read flag.
      * @param retval Flag to return value or not.
-     * @param timeout Lock acquisition timeout.
+     * @param timeout Transaction timeout.
+     * @param waitTimeout Lock wait timeout.
      * @param createTtl TTL for create operation.
      * @param accessTtl TTL for read operation.
-     * @param filter Filter.
      * @param skipStore Skip store flag.
+     * @param skipReadThrough Skip read-through cache store flag.
+     * @param keepBinaryInInterceptor Handle binary in interceptor operation flag.
      */
     public GridDhtColocatedLockFuture(
         GridCacheContext<?, ?> cctx,
@@ -211,10 +212,12 @@ public final class GridDhtColocatedLockFuture extends GridCacheCompoundIdentityF
         boolean read,
         boolean retval,
         long timeout,
+        long waitTimeout,
         long createTtl,
         long accessTtl,
-        CacheEntryPredicate[] filter,
         boolean skipStore,
+        boolean skipReadThrough,
+        boolean keepBinaryInInterceptor,
         boolean keepBinary,
         boolean recovery
     ) {
@@ -228,12 +231,14 @@ public final class GridDhtColocatedLockFuture extends GridCacheCompoundIdentityF
         this.read = read;
         this.retval = retval;
         this.timeout = timeout;
+        this.waitTimeout = waitTimeout;
         this.createTtl = createTtl;
         this.accessTtl = accessTtl;
-        this.filter = filter;
         this.skipStore = skipStore;
+        this.skipReadThrough = skipReadThrough;
         this.keepBinary = keepBinary;
         this.recovery = recovery;
+        this.keepBinaryInInterceptor = keepBinaryInInterceptor;
 
         ignoreInterrupts();
 
@@ -324,8 +329,8 @@ public final class GridDhtColocatedLockFuture extends GridCacheCompoundIdentityF
      *
      * @param entry Entry to add.
      * @return Non-reentry candidate if lock should be acquired on remote node,
-     *      reentry candidate if locks has been already acquired and {@code null} if explicit locks is held and
-     *      implicit transaction accesses locked entry.
+     *      reentry candidate if the key is repeated in the collection and {@code null} if the thread already holds
+     *      the key, within an implicit transaction or the thread locks it again.
      * @throws IgniteCheckedException If failed to add entry due to external locking.
      */
     @Nullable private GridCacheMvccCandidate addEntry(GridDistributedCacheEntry entry) throws IgniteCheckedException {
@@ -357,8 +362,8 @@ public final class GridDhtColocatedLockFuture extends GridCacheCompoundIdentityF
                     lockVer,
                     true,
                     txEntry.locked(),
-                    inTx(),
-                    inTx() && tx.implicitSingle(),
+                    true,
+                    tx.implicitSingle(),
                     false,
                     false,
                     null,
@@ -377,8 +382,8 @@ public final class GridDhtColocatedLockFuture extends GridCacheCompoundIdentityF
                     lockVer,
                     true,
                     false,
-                    inTx(),
-                    inTx() && tx.implicitSingle(),
+                    false,
+                    false,
                     false,
                     false,
                     null,
@@ -386,13 +391,30 @@ public final class GridDhtColocatedLockFuture extends GridCacheCompoundIdentityF
 
                 cand.topologyVersion(topVer);
             }
-            else
+            else if (cand.version().equals(lockVer))
+                // Key repeated in lockAll([k, k]): this attempt created the base, the reentry is released with it on failure.
                 cand = cand.reenter();
+            else {
+                // The thread already holds the key.
+                reentrant = true;
+
+                return null;
+            }
 
             cctx.mvcc().addExplicitLock(threadId, cand, topVer);
         }
 
         return cand;
+    }
+
+    /** Reenters the keys the thread already held, on success only: a failed attempt has nothing to release on them. */
+    private void reenterHeldKeys() {
+        for (KeyCacheObject key : keys) {
+            GridCacheMvccCandidate cand = cctx.mvcc().explicitLock(threadId, cctx.txKey(key));
+
+            if (cand != null && !cand.version().equals(lockVer))
+                cctx.mvcc().addExplicitLock(threadId, cand.reenter(), cand.topologyVersion());
+        }
     }
 
     /**
@@ -417,13 +439,6 @@ public final class GridDhtColocatedLockFuture extends GridCacheCompoundIdentityF
         }
 
         cctx.mvcc().recheckPendingLocks();
-    }
-
-    /**
-     * @param success Success flag.
-     */
-    public void complete(boolean success) {
-        onComplete(success, true);
     }
 
     /**
@@ -608,31 +623,37 @@ public final class GridDhtColocatedLockFuture extends GridCacheCompoundIdentityF
                     }
             }
         }
+        else if (timeoutObj != null) {
+            synchronized (timeoutObj) {
+                return onComplete(false, true);
+            }
+        }
 
         return onComplete(false, true);
     }
 
     /** {@inheritDoc} */
     @Override public boolean onDone(Boolean success, Throwable err) {
-        try (TraceSurroundings ignored = MTC.support(span)) {
-            if (log.isDebugEnabled())
-                log.debug("Received onDone(..) callback [success=" + success + ", err=" + err + ", fut=" + this + ']');
+        if (log.isDebugEnabled())
+            log.debug("Received onDone(..) callback [success=" + success + ", err=" + err + ", fut=" + this + ']');
 
-            // Local GridDhtLockFuture
-            if (inTx() && this.err instanceof IgniteTxTimeoutCheckedException && cctx.tm().deadlockDetectionEnabled())
-                return false;
+        // Local GridDhtLockFuture
+        if (inTx() && this.err instanceof IgniteTxTimeoutCheckedException && cctx.tm().deadlockDetectionEnabled())
+            return false;
 
-            if (isDone())
-                return false;
+        if (isDone())
+            return false;
 
-            if (err != null)
-                onError(err);
+        if (err != null)
+            onError(err);
 
-            if (err != null)
-                success = false;
+        if (err != null)
+            success = false;
 
-            return onComplete(success, true);
-        }
+        if (!success && err == null && CU.isWaitTimeoutExpiresFirst(waitTimeout, timeout))
+            return onComplete(false, true, false);
+
+        return onComplete(success, true);
     }
 
     /**
@@ -643,6 +664,18 @@ public final class GridDhtColocatedLockFuture extends GridCacheCompoundIdentityF
      * @return {@code True} if complete by this operation.
      */
     private boolean onComplete(boolean success, boolean distribute) {
+        return onComplete(success, distribute, !success);
+    }
+
+    /**
+     * Completeness callback.
+     *
+     * @param success {@code True} if lock was acquired.
+     * @param distribute {@code True} if need to distribute lock removal in case of failure.
+     * @param rollback {@code True} if should rollback tx on failure.
+     * @return {@code True} if complete by this operation.
+     */
+    private boolean onComplete(boolean success, boolean distribute, boolean rollback) {
         if (log.isDebugEnabled()) {
             log.debug("Received onComplete(..) callback [success=" + success + ", distribute=" + distribute +
                 ", fut=" + this + ']');
@@ -651,15 +684,18 @@ public final class GridDhtColocatedLockFuture extends GridCacheCompoundIdentityF
         if (!DONE_UPD.compareAndSet(this, 0, 1))
             return false;
 
-        if (!success)
+        if (!success && rollback)
             undoLocks(distribute, true);
 
         if (tx != null) {
             cctx.tm().txContext(tx);
 
-            if (success)
+            if (!rollback)
                 tx.clearLockFuture(this);
         }
+
+        if (success && reentrant)
+            reenterHeldKeys();
 
         if (super.onDone(success, err)) {
             if (log.isDebugEnabled())
@@ -728,21 +764,19 @@ public final class GridDhtColocatedLockFuture extends GridCacheCompoundIdentityF
 
     /** {@inheritDoc} */
     @Override public String toString() {
-        Collection<String> futs = F.viewReadOnly(futures(), new C1<IgniteInternalFuture<?>, String>() {
-            @Override public String apply(IgniteInternalFuture<?> f) {
-                if (isMini(f)) {
-                    MiniFuture m = (MiniFuture)f;
+        Collection<String> futs = F.viewReadOnly(futures(), (IgniteInternalFuture<?> f) -> {
+            if (isMini(f)) {
+                MiniFuture m = (MiniFuture)f;
 
-                    synchronized (m) {
-                        return "[node=" + m.node().id() +
-                            ", rcvRes=" + m.rcvRes +
-                            ", loc=" + m.node().isLocal() +
-                            ", done=" + f.isDone() + "]";
-                    }
+                synchronized (m) {
+                    return "[node=" + m.node().id() +
+                        ", rcvRes=" + m.rcvRes +
+                        ", loc=" + m.node().isLocal() +
+                        ", done=" + f.isDone() + "]";
                 }
-                else
-                    return "[loc=true, done=" + f.isDone() + "]";
             }
+            else
+                return "[loc=true, done=" + f.isDone() + "]";
         });
 
         return S.toString(GridDhtColocatedLockFuture.class, this,
@@ -770,66 +804,63 @@ public final class GridDhtColocatedLockFuture extends GridCacheCompoundIdentityF
      * part. Note that if primary node leaves grid, the future will fail and transaction will be rolled back.
      */
     void map() {
-        try (TraceSurroundings ignored =
-                 MTC.supportContinual(span = cctx.kernalContext().tracing().create(TX_COLOCATED_LOCK_MAP, MTC.span()))) {
-            if (isDone()) // Possible due to async rollback.
-                return;
+        if (isDone()) // Possible due to async rollback.
+            return;
 
-            if (timeout > 0) {
-                timeoutObj = new LockTimeoutObject();
+        if (timeout > 0) {
+            timeoutObj = new LockTimeoutObject();
 
-                cctx.time().addTimeoutObject(timeoutObj);
-            }
-
-            // Obtain the topology version to use.
-            AffinityTopologyVersion topVer = cctx.mvcc().lastExplicitLockTopologyVersion(threadId);
-
-            // If there is another system transaction in progress, use it's topology version to prevent deadlock.
-            if (topVer == null && tx != null && tx.system())
-                topVer = cctx.tm().lockedTopologyVersion(Thread.currentThread().getId(), tx);
-
-            if (topVer != null && tx != null)
-                tx.topologyVersion(topVer);
-
-            if (topVer == null && tx != null)
-                topVer = tx.topologyVersionSnapshot();
-
-            if (topVer != null) {
-                AffinityTopologyVersion lastChangeVer =
-                    cctx.shared().exchange().lastAffinityChangedTopologyVersion(topVer);
-
-                IgniteInternalFuture<AffinityTopologyVersion> affFut =
-                    cctx.shared().exchange().affinityReadyFuture(lastChangeVer);
-
-                if (!affFut.isDone()) {
-                    try {
-                        affFut.get();
-                    }
-                    catch (IgniteCheckedException e) {
-                        onDone(err);
-
-                        return;
-                    }
-                }
-
-                // Continue mapping on the same topology version as it was before.
-                synchronized (this) {
-                    if (this.topVer == null)
-                        this.topVer = topVer;
-                }
-
-                cctx.mvcc().addFuture(this);
-
-                map(keys, false, true);
-
-                markInitialized();
-
-                return;
-            }
-
-            // Must get topology snapshot and map on that version.
-            mapOnTopology(false, null);
+            cctx.time().addTimeoutObject(timeoutObj);
         }
+
+        // Obtain the topology version to use.
+        AffinityTopologyVersion topVer = cctx.mvcc().lastExplicitLockTopologyVersion(threadId);
+
+        // If there is another system transaction in progress, use it's topology version to prevent deadlock.
+        if (topVer == null && tx != null && tx.system())
+            topVer = cctx.tm().lockedTopologyVersion(Thread.currentThread().getId(), tx);
+
+        if (topVer != null && tx != null)
+            tx.topologyVersion(topVer);
+
+        if (topVer == null && tx != null)
+            topVer = tx.topologyVersionSnapshot();
+
+        if (topVer != null) {
+            AffinityTopologyVersion lastChangeVer =
+                cctx.shared().exchange().lastAffinityChangedTopologyVersion(topVer);
+
+            IgniteInternalFuture<AffinityTopologyVersion> affFut =
+                cctx.shared().exchange().affinityReadyFuture(lastChangeVer);
+
+            if (!affFut.isDone()) {
+                try {
+                    affFut.get();
+                }
+                catch (IgniteCheckedException e) {
+                    onDone(err);
+
+                    return;
+                }
+            }
+
+            // Continue mapping on the same topology version as it was before.
+            synchronized (this) {
+                if (this.topVer == null)
+                    this.topVer = topVer;
+            }
+
+            cctx.mvcc().addFuture(this);
+
+            map(keys, false, true);
+
+            markInitialized();
+
+            return;
+        }
+
+        // Must get topology snapshot and map on that version.
+        mapOnTopology(false, null);
     }
 
     /**
@@ -849,10 +880,7 @@ public final class GridDhtColocatedLockFuture extends GridCacheCompoundIdentityF
 
         try {
             if (cctx.topology().stopping()) {
-                onDone(
-                    cctx.shared().cache().isCacheRestarting(cctx.name()) ?
-                        new IgniteCacheRestartingException(cctx.name()) :
-                        new CacheStoppedException(cctx.name()));
+                onDone(new CacheStoppedException(cctx.name()));
 
                 return;
             }
@@ -932,10 +960,15 @@ public final class GridDhtColocatedLockFuture extends GridCacheCompoundIdentityF
      */
     private void map(Collection<KeyCacheObject> keys, boolean remap, boolean topLocked) {
         try {
-            map0(
-                keys,
-                remap,
-                topLocked);
+            if (tx != null || timeoutObj == null)
+                map0(keys, remap, topLocked);
+            else {
+                // Same monitor as in the timeout and cancel(); transactions release their locks on rollback.
+                synchronized (timeoutObj) {
+                    if (!isDone())
+                        map0(keys, remap, topLocked);
+                }
+            }
         }
         catch (IgniteCheckedException ex) {
             onDone(false, ex);
@@ -1004,8 +1037,6 @@ public final class GridDhtColocatedLockFuture extends GridCacheCompoundIdentityF
             if (log.isDebugEnabled())
                 log.debug("Starting (re)map for mappings [mappings=" + mappings + ", fut=" + this + ']');
 
-            boolean hasRmtNodes = false;
-
             boolean first = true;
 
             // Create mini futures.
@@ -1048,15 +1079,6 @@ public final class GridDhtColocatedLockFuture extends GridCacheCompoundIdentityF
                         try {
                             if (entry == null)
                                 entry = cctx.colocated().entryExx(key, topVer, true);
-
-                            if (!cctx.isAll(entry, filter)) {
-                                if (log.isDebugEnabled())
-                                    log.debug("Entry being locked did not pass filter (will not lock): " + entry);
-
-                                onComplete(false, false);
-
-                                return;
-                            }
 
                             assert loc ^ entry.detached() : "Invalid entry [loc=" + loc + ", entry=" + entry + ']';
 
@@ -1108,10 +1130,11 @@ public final class GridDhtColocatedLockFuture extends GridCacheCompoundIdentityF
                                         read ? createTtl : -1L,
                                         read ? accessTtl : -1L,
                                         skipStore,
+                                        skipReadThrough,
+                                        keepBinaryInInterceptor,
                                         keepBinary,
                                         clientFirst,
                                         false,
-                                        cctx.deploymentEnabled(),
                                         inTx() ? tx.label() : null);
 
                                     mapping.request(req);
@@ -1125,8 +1148,7 @@ public final class GridDhtColocatedLockFuture extends GridCacheCompoundIdentityF
                                 req.addKeyBytes(
                                     key,
                                     retval,
-                                    dhtVer, // Include DHT version to match remote DHT entry.
-                                    cctx);
+                                    dhtVer); // Include DHT version to match remote DHT entry.
                             }
 
                             explicit = inTx() && cand == null;
@@ -1152,11 +1174,8 @@ public final class GridDhtColocatedLockFuture extends GridCacheCompoundIdentityF
                     }
                 }
 
-                if (!distributedKeys.isEmpty()) {
+                if (!distributedKeys.isEmpty())
                     mapping.distributedKeys(distributedKeys);
-
-                    hasRmtNodes |= !mapping.node().isLocal();
-                }
                 else {
                     assert mapping.request() == null;
 
@@ -1180,17 +1199,14 @@ public final class GridDhtColocatedLockFuture extends GridCacheCompoundIdentityF
      * @throws IgniteCheckedException If failed.
      */
     private void proceedMapping() throws IgniteCheckedException {
-        try (TraceSurroundings ignored =
-                 MTC.support(cctx.kernalContext().tracing().create(SpanType.TX_MAP_PROCEED, MTC.span()))) {
-            boolean set = tx != null && cctx.shared().tm().setTxTopologyHint(tx.topologyVersionSnapshot());
+        boolean set = tx != null && cctx.shared().tm().setTxTopologyHint(tx.topologyVersionSnapshot());
 
-            try {
-                proceedMapping0();
-            }
-            finally {
-                if (set)
-                    cctx.tm().setTxTopologyHint(null);
-            }
+        try {
+            proceedMapping0();
+        }
+        finally {
+            if (set)
+                cctx.tm().setTxTopologyHint(null);
         }
     }
 
@@ -1213,7 +1229,7 @@ public final class GridDhtColocatedLockFuture extends GridCacheCompoundIdentityF
 
         // Fail fast if the transaction is timed out.
         if (tx != null && tx.remainingTime() == -1) {
-            GridDhtColocatedLockFuture.this.onDone(false, tx.timeoutException());
+            onDone(false, tx.timeoutException());
 
             clear();
 
@@ -1232,12 +1248,24 @@ public final class GridDhtColocatedLockFuture extends GridCacheCompoundIdentityF
         final Collection<KeyCacheObject> mappedKeys = map.distributedKeys();
         final ClusterNode node = map.node();
 
-        if (filter != null && filter.length != 0)
-            req.filter(filter, cctx);
+        long remainingWaitTimeout = waitTimeout;
+
+        if (waitTimeout > 0) {
+            long now = U.currentTimeMillis();
+
+            if (lockWaitStartTime == 0)
+                lockWaitStartTime = now;
+
+            long elapsed = now - lockWaitStartTime;
+
+            remainingWaitTimeout = elapsed < waitTimeout ? waitTimeout - elapsed : -1;
+        }
 
         if (node.isLocal())
-            lockLocally(mappedKeys, req.topologyVersion());
+            lockLocally(mappedKeys, req.topologyVersion(), remainingWaitTimeout);
         else {
+            req.waitTimeout(remainingWaitTimeout);
+
             final MiniFuture fut = new MiniFuture(node, mappedKeys, ++miniId);
 
             req.miniId(fut.futureId());
@@ -1265,10 +1293,12 @@ public final class GridDhtColocatedLockFuture extends GridCacheCompoundIdentityF
      * Locks given keys directly through dht cache.
      * @param keys Collection of keys.
      * @param topVer Topology version to lock on.
+     * @param remainingWaitTimeout Remaining lock wait budget for this batch.
      */
     private void lockLocally(
         final Collection<KeyCacheObject> keys,
-        AffinityTopologyVersion topVer
+        AffinityTopologyVersion topVer,
+        long remainingWaitTimeout
     ) {
         if (log.isDebugEnabled())
             log.debug("Before locally locking keys : " + keys);
@@ -1282,60 +1312,81 @@ public final class GridDhtColocatedLockFuture extends GridCacheCompoundIdentityF
             read,
             retval,
             timeout,
+            remainingWaitTimeout,
             createTtl,
             accessTtl,
-            filter,
             skipStore,
+            skipReadThrough,
+            keepBinaryInInterceptor,
             keepBinary);
 
         // Add new future.
         add(new GridEmbeddedFuture<>(
-            new C2<Exception, Exception, Boolean>() {
-                @Override public Boolean apply(Exception resEx, Exception e) {
-                    if (CU.isLockTimeoutOrCancelled(e) ||
-                        (resEx != null && CU.isLockTimeoutOrCancelled(resEx)))
-                        return false;
+            (Exception resEx, Exception e) -> {
+                if (CU.isLockTimeoutOrCancelled(e) || (CU.isLockTimeoutOrCancelled(resEx)))
+                    return false;
 
-                    if (e != null) {
-                        onError(e);
+                if (e != null) {
+                    onError(e);
 
-                        return false;
-                    }
-
-                    if (resEx != null) {
-                        onError(resEx);
-
-                        return false;
-                    }
-
-                    if (log.isDebugEnabled())
-                        log.debug("Acquired lock for local DHT mapping [locId=" + cctx.nodeId() +
-                            ", mappedKeys=" + keys + ", fut=" + GridDhtColocatedLockFuture.this + ']');
-
-                    if (inTx()) {
-                        for (KeyCacheObject key : keys)
-                            tx.entry(cctx.txKey(key)).markLocked();
-                    }
-                    else {
-                        for (KeyCacheObject key : keys)
-                            cctx.mvcc().markExplicitOwner(cctx.txKey(key), threadId);
-                    }
-
-                    try {
-                        // Proceed and add new future (if any) before completing embedded future.
-                        if (mappings != null)
-                            proceedMapping();
-                    }
-                    catch (IgniteCheckedException ex) {
-                        onError(ex);
-
-                        return false;
-                    }
-
-                    return true;
+                    return false;
                 }
+
+                if (resEx != null) {
+                    onError(resEx);
+
+                    return false;
+                }
+
+                if (log.isDebugEnabled())
+                    log.debug("Acquired lock for local DHT mapping [locId=" + cctx.nodeId() +
+                        ", mappedKeys=" + keys + ", fut=" + this + ']');
+
+                try {
+                    if (timeoutObj == null)
+                        markLocalDhtLocksAcquired(keys);
+                    else {
+                        synchronized (timeoutObj) {
+                            if (isDone())
+                                return false;
+
+                            markLocalDhtLocksAcquired(keys);
+                        }
+                    }
+
+                    // Proceed and add new future (if any) before completing embedded future.
+                    if (mappings != null)
+                        proceedMapping();
+                }
+                catch (IgniteCheckedException ex) {
+                    onError(ex);
+
+                    return false;
+                }
+
+                return true;
             },
             fut));
+    }
+
+    /** @param keys Locally locked keys. */
+    private void markLocalDhtLocksAcquired(Collection<KeyCacheObject> keys) {
+        if (inTx()) {
+            for (KeyCacheObject key : keys)
+                tx.entry(cctx.txKey(key)).markLocked();
+        }
+        else {
+            for (KeyCacheObject key : keys)
+                markExplicitOwner(key);
+        }
+    }
+
+    /** */
+    private void markExplicitOwner(KeyCacheObject key) {
+        boolean marked = cctx.mvcc().markExplicitOwner(cctx.txKey(key), threadId);
+
+        assert marked || isDone() : "Explicit lock candidate not found for active lock future [key=" + key +
+            ", fut=" + this + ']';
     }
 
     /**
@@ -1382,7 +1433,7 @@ public final class GridDhtColocatedLockFuture extends GridCacheCompoundIdentityF
                     tx.addKeyMapping(cctx.txKey(key), cctx.localNode());
             }
 
-            lockLocally(distributedKeys, topVer);
+            lockLocally(distributedKeys, topVer, waitTimeout);
         }
 
         GridDhtPartitionsExchangeFuture lastFinishedFut = cctx.shared().exchange().lastFinishedFuture();
@@ -1415,15 +1466,6 @@ public final class GridDhtColocatedLockFuture extends GridCacheCompoundIdentityF
         GridDistributedCacheEntry entry = cctx.colocated().entryExx(key, topVer, false);
 
         assert !entry.detached();
-
-        if (!cctx.isAll(entry, filter)) {
-            if (log.isDebugEnabled())
-                log.debug("Entry being locked did not pass filter (will not lock): " + entry);
-
-            onComplete(false, false);
-
-            return false;
-        }
 
         GridCacheMvccCandidate cand = addEntry(entry);
 
@@ -1534,30 +1576,33 @@ public final class GridDhtColocatedLockFuture extends GridCacheCompoundIdentityF
 
                     IgniteInternalFuture<TxDeadlock> fut = cctx.tm().detectDeadlock(tx, keys);
 
-                    fut.listen(new IgniteInClosure<IgniteInternalFuture<TxDeadlock>>() {
-                        @Override public void apply(IgniteInternalFuture<TxDeadlock> fut) {
-                            try {
-                                TxDeadlock deadlock = fut.get();
+                    fut.listen(() -> {
+                        try {
+                            TxDeadlock deadlock = fut.get();
 
-                                err = new IgniteTxTimeoutCheckedException("Failed to acquire lock within provided " +
-                                    "timeout for transaction [timeout=" + tx.timeout() + ", tx=" + CU.txString(tx) + ']',
-                                    deadlock != null ? new TransactionDeadlockException(deadlock.toString(cctx.shared())) :
-                                        null);
-                            }
-                            catch (IgniteCheckedException e) {
-                                err = e;
+                            err = new IgniteTxTimeoutCheckedException("Failed to acquire lock within provided " +
+                                "timeout for transaction [timeout=" + tx.timeout() + ", tx=" + CU.txString(tx) + ']',
+                                deadlock != null ? new TransactionDeadlockException(deadlock.toString(cctx.shared())) :
+                                    null);
+                        }
+                        catch (IgniteCheckedException e) {
+                            err = e;
 
-                                U.warn(log, "Failed to detect deadlock.", e);
-                            }
+                            U.warn(log, "Failed to detect deadlock.", e);
+                        }
 
-                            synchronized (LockTimeoutObject.this) {
-                                onComplete(false, true);
-                            }
+                        synchronized (this) {
+                            onComplete(false, true);
                         }
                     });
                 }
-                else
+                else {
                     err = tx.timeoutException();
+
+                    synchronized (this) {
+                        onComplete(false, true);
+                    }
+                }
             }
             else {
                 synchronized (this) {
@@ -1591,9 +1636,6 @@ public final class GridDhtColocatedLockFuture extends GridCacheCompoundIdentityF
         /** */
         private boolean rcvRes;
 
-        /** Remap topology version for debug purpose. */
-        private AffinityTopologyVersion remapTopVer;
-
         /**
          * @param node Node.
          * @param keys Keys.
@@ -1621,13 +1663,6 @@ public final class GridDhtColocatedLockFuture extends GridCacheCompoundIdentityF
          */
         public ClusterNode node() {
             return node;
-        }
-
-        /**
-         * @return Keys.
-         */
-        public Collection<KeyCacheObject> keys() {
-            return keys;
         }
 
         /**
@@ -1668,8 +1703,6 @@ public final class GridDhtColocatedLockFuture extends GridCacheCompoundIdentityF
                     return;
 
                 rcvRes = true;
-
-                remapTopVer = res.clientRemapVersion();
             }
 
             if (res.error() != null) {
@@ -1686,6 +1719,12 @@ public final class GridDhtColocatedLockFuture extends GridCacheCompoundIdentityF
                     onDone(false);
                 else
                     onDone(res.error());
+
+                return;
+            }
+
+            if (!res.lockAcquired()) {
+                onDone(false);
 
                 return;
             }
@@ -1771,7 +1810,7 @@ public final class GridDhtColocatedLockFuture extends GridCacheCompoundIdentityF
                         log.debug("Processed response for entry [res=" + res + ", entry=" + entry + ']');
                 }
                 else
-                    cctx.mvcc().markExplicitOwner(cctx.txKey(k), threadId);
+                    markExplicitOwner(k);
 
                 if (retval && cctx.events().isRecordable(EVT_CACHE_OBJECT_READ)) {
                     cctx.events().addEvent(cctx.affinity().partition(k),
@@ -1810,11 +1849,7 @@ public final class GridDhtColocatedLockFuture extends GridCacheCompoundIdentityF
             for (KeyCacheObject key : GridDhtColocatedLockFuture.this.keys)
                 cctx.mvcc().removeExplicitLock(threadId, cctx.txKey(key), lockVer);
 
-            mapOnTopology(true, new Runnable() {
-                @Override public void run() {
-                    onDone(true);
-                }
-            });
+            mapOnTopology(true, () -> onDone(true));
         }
 
         /** {@inheritDoc} */

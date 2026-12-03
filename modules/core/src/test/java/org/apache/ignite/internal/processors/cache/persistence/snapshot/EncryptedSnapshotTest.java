@@ -17,34 +17,50 @@
 
 package org.apache.ignite.internal.processors.cache.persistence.snapshot;
 
+import java.io.File;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
 import java.util.function.Function;
 import org.apache.ignite.IgniteCheckedException;
 import org.apache.ignite.IgniteDataStreamer;
 import org.apache.ignite.IgniteException;
+import org.apache.ignite.cluster.ClusterState;
 import org.apache.ignite.configuration.CacheConfiguration;
 import org.apache.ignite.internal.IgniteEx;
 import org.apache.ignite.internal.encryption.AbstractEncryptionTest;
+import org.apache.ignite.internal.processors.cache.persistence.filename.SnapshotFileTree;
 import org.apache.ignite.internal.util.distributed.FullMessage;
 import org.apache.ignite.internal.util.typedef.F;
+import org.apache.ignite.internal.util.typedef.G;
 import org.apache.ignite.internal.util.typedef.internal.CU;
+import org.apache.ignite.internal.util.typedef.internal.U;
 import org.apache.ignite.lang.IgniteFuture;
 import org.apache.ignite.spi.IgniteSpiException;
-import org.apache.ignite.testframework.GridTestUtils;
 import org.junit.Test;
 import org.junit.runners.Parameterized;
 
+import static org.apache.ignite.cluster.ClusterState.ACTIVE;
+import static org.apache.ignite.internal.util.distributed.DistributedProcess.DistributedProcessType.CACHE_GROUP_KEY_CHANGE_PREPARE;
+import static org.apache.ignite.internal.util.distributed.DistributedProcess.DistributedProcessType.MASTER_KEY_CHANGE_PREPARE;
+import static org.apache.ignite.internal.util.distributed.DistributedProcess.DistributedProcessType.RESTORE_CACHE_GROUP_SNAPSHOT_PREPARE;
+import static org.apache.ignite.testframework.GridTestUtils.assertThrowsAnyCause;
+
 /**
- * Snapshot test for encrypted snapshots.
+ * Snapshot test for encrypted-only snapshots.
  */
+
 public class EncryptedSnapshotTest extends AbstractSnapshotSelfTest {
     /** Second cache name. */
     private static final String CACHE2 = "cache2";
 
     /** Parameters. */
-    @Parameterized.Parameters(name = "Encryption is enabled.")
-    public static Iterable<Boolean> enableEncryption() {
-        return Collections.singletonList(true);
+    @Parameterized.Parameters(name = "encryption={0}, onlyPrimay={1}")
+    public static List<Object[]> disableEncryption() {
+        return Arrays.asList(
+            new Object[]{true, false},
+            new Object[]{true, true}
+        );
     }
 
     /** {@inheritDoc} */
@@ -67,51 +83,51 @@ public class EncryptedSnapshotTest extends AbstractSnapshotSelfTest {
     /** Checks re-encryption fails during snapshot restoration. */
     @Test
     public void testReencryptDuringRestore() throws Exception {
-        checkActionFailsDuringSnapshotOperation(true, this::chageCacheKey, "Cache group key change was rejected.",
-            IgniteException.class);
+        checkActionFailsDuringSnapshotOperation(true, this::changeCacheKey, "Cache group key change " +
+            "was rejected.", IgniteException.class);
     }
 
     /** Checks master key changing fails during snapshot restoration. */
     @Test
     public void testMasterKeyChangeDuringRestore() throws Exception {
-        checkActionFailsDuringSnapshotOperation(true, this::chageMasterKey, "Master key change was rejected.",
-            IgniteException.class);
+        checkActionFailsDuringSnapshotOperation(true, this::changeMasterKey, "Master key change was " +
+            "rejected.", IgniteException.class);
     }
 
     /** Checks re-encryption fails during snapshot creation. */
     @Test
     public void testReencryptDuringSnapshot() throws Exception {
-        checkActionFailsDuringSnapshotOperation(false, this::chageCacheKey, "Cache group key change was rejected.",
-            IgniteException.class);
+        checkActionFailsDuringSnapshotOperation(false, this::changeCacheKey, "Cache group key change " +
+            "was rejected.", IgniteException.class);
     }
 
     /** Checks master key changing fails during snapshot creation. */
     @Test
     public void testMasterKeyChangeDuringSnapshot() throws Exception {
-        checkActionFailsDuringSnapshotOperation(false, this::chageMasterKey, "Master key change was rejected.",
-            IgniteException.class);
+        checkActionFailsDuringSnapshotOperation(false, this::changeMasterKey, "Master key change was " +
+            "rejected.", IgniteException.class);
     }
 
     /** Checks snapshot action fail during cache group key change. */
     @Test
     public void testSnapshotFailsDuringCacheKeyChange() throws Exception {
-        checkSnapshotActionFailsDuringReencryption(this::chageCacheKey, "Caches re-encryption process is not " +
-            "finished yet");
+        checkSnapshotActionFailsDuringReencryption(this::changeCacheKey, "Caches re-encryption process " +
+            "is not finished yet");
     }
 
     /** Checks snapshot action fail during master key change. */
     @Test
     public void testSnapshotFailsDuringMasterKeyChange() throws Exception {
-        checkSnapshotActionFailsDuringReencryption(this::chageMasterKey, "Master key changing process is not " +
-            "finished yet.");
+        checkSnapshotActionFailsDuringReencryption(this::changeMasterKey, "Master key changing process " +
+            "is not finished yet.");
     }
 
-    /** Checks snapshot restoration fails if different master key is contained in the snapshot. */
+    /** Checks snapshot restoration fails if different master key is used. */
     @Test
-    public void testStartFromSnapshotFailedWithOtherMasterKey() throws Exception {
-        IgniteEx ig = startGridsWithCache(1, CACHE_KEYS_RANGE, valueBuilder(), dfltCacheCfg);
+    public void testSnapshotRestoringFailsWithOtherMasterKey() throws Exception {
+        IgniteEx ig = startGridsWithCache(2, CACHE_KEYS_RANGE, valueBuilder(), dfltCacheCfg);
 
-        ig.snapshot().createSnapshot(SNAPSHOT_NAME).get();
+        createAndCheckSnapshot(ig, SNAPSHOT_NAME);
 
         ig.destroyCache(dfltCacheCfg.getName());
 
@@ -121,9 +137,142 @@ public class EncryptedSnapshotTest extends AbstractSnapshotSelfTest {
 
         masterKeyName = AbstractEncryptionTest.MASTER_KEY_NAME_2;
 
-        GridTestUtils.assertThrowsAnyCause(
+        final IgniteEx ig1 = startGrids(2);
+
+        ig1.cluster().state(ACTIVE);
+
+        assertThrowsAnyCause(
             log,
-            () -> startGridsFromSnapshot(1, SNAPSHOT_NAME),
+            () -> snp(ig1).restoreSnapshot(SNAPSHOT_NAME, Collections.singletonList(dfltCacheCfg.getName())).get(TIMEOUT),
+            IllegalStateException.class,
+            "Snapshot '" + SNAPSHOT_NAME + "' has different master key digest."
+        );
+    }
+
+    /** Checks both encrypted and plain caches can be restored from same snapshot. */
+    @Test
+    public void testRestoringEncryptedAndPlainCaches() throws Exception {
+        start2GridsWithEncryptesAndPlainCachesSnapshot();
+
+        grid(1).snapshot().restoreSnapshot(SNAPSHOT_NAME, null).get(TIMEOUT);
+
+        assertCacheKeys(grid(1).cache(DEFAULT_CACHE_NAME), CACHE_KEYS_RANGE);
+        assertCacheKeys(grid(1).cache(CACHE2), CACHE_KEYS_RANGE);
+    }
+
+    /** Checks both encrypted and plain caches can be restored from same snapshot. */
+    @Test
+    public void testStartingWithEncryptedAndPlainCaches() throws Exception {
+        start2GridsWithEncryptesAndPlainCachesSnapshot();
+
+        stopAllGrids();
+
+        IgniteEx ig = startGridsFromSnapshot(2, SNAPSHOT_NAME);
+
+        assertCacheKeys(ig.cache(DEFAULT_CACHE_NAME), CACHE_KEYS_RANGE);
+        assertCacheKeys(ig.cache(CACHE2), CACHE_KEYS_RANGE);
+    }
+
+    /** Checks snapshot after single reencryption. */
+    @Test
+    public void testSnapshotRestoringAfterSingleReencryption() throws Exception {
+        checkSnapshotWithReencryptedCache(1);
+    }
+
+    /** Checks snapshot after multiple reencryption. */
+    @Test
+    public void testSnapshotRestoringAfterMultipleReencryption() throws Exception {
+        checkSnapshotWithReencryptedCache(3);
+    }
+
+    /** Checks snapshot validati fails if different master key is used. */
+    @Test
+    public void testValidatingSnapshotFailsWithOtherMasterKey() throws Exception {
+        IgniteEx ig = startGridsWithCache(2, CACHE_KEYS_RANGE, valueBuilder(), dfltCacheCfg);
+
+        createAndCheckSnapshot(ig, SNAPSHOT_NAME);
+
+        ig.destroyCache(dfltCacheCfg.getName());
+
+        ensureCacheAbsent(dfltCacheCfg);
+
+        stopAllGrids(false);
+
+        masterKeyName = AbstractEncryptionTest.MASTER_KEY_NAME_2;
+
+        IgniteEx ig2 = startGrids(2);
+
+        assertThrowsAnyCause(
+            log,
+            () -> snp(ig2).checkSnapshot(SNAPSHOT_NAME, null).get().idleVerifyResult(),
+            IllegalStateException.class,
+            "Snapshot '" + SNAPSHOT_NAME + "' has different master key digest."
+        );
+    }
+
+    /** @throws Exception If fails. */
+    @Test
+    public void testValidatingSnapshotFailsWithNoEncryption() throws Exception {
+        File tmpSnpDir = null;
+
+        try {
+            startGridsWithSnapshot(3, CACHE_KEYS_RANGE, false);
+
+            stopAllGrids();
+
+            encryption = false;
+            dfltCacheCfg = null;
+
+            File snpDir = sharedFileTree().snapshotsRoot();
+            assertTrue(snpDir.isDirectory() && snpDir.listFiles().length > 0);
+
+            tmpSnpDir = new File(snpDir.getAbsolutePath() + "_tmp");
+
+            assertTrue(tmpSnpDir.length() == 0);
+
+            assertTrue(snpDir.renameTo(tmpSnpDir));
+
+            cleanPersistenceDir(false);
+
+            assertTrue(tmpSnpDir.renameTo(snpDir));
+
+            IgniteEx ig = startGrids(3);
+
+            snpDir.renameTo(sharedFileTree().snapshotsRoot());
+
+            ig.cluster().state(ACTIVE);
+
+            assertThrowsAnyCause(
+                log,
+                () -> snp(ig).checkSnapshot(SNAPSHOT_NAME, null).get().idleVerifyResult(),
+                IllegalStateException.class,
+                "has encrypted caches while encryption is disabled"
+            );
+        }
+        finally {
+            if (tmpSnpDir != null)
+                U.delete(tmpSnpDir);
+        }
+    }
+
+    /** Checks snapshot restoration fails if different master key is contained in the snapshot. */
+    @Test
+    public void testStartFromSnapshotFailedWithOtherMasterKey() throws Exception {
+        IgniteEx ig = startGridsWithCache(2, CACHE_KEYS_RANGE, valueBuilder(), dfltCacheCfg);
+
+        createAndCheckSnapshot(ig, SNAPSHOT_NAME);
+
+        ig.destroyCache(dfltCacheCfg.getName());
+
+        ensureCacheAbsent(dfltCacheCfg);
+
+        stopAllGrids(false);
+
+        masterKeyName = AbstractEncryptionTest.MASTER_KEY_NAME_2;
+
+        assertThrowsAnyCause(
+            log,
+            () -> startGridsFromSnapshot(2, SNAPSHOT_NAME),
             IgniteSpiException.class,
             "bad key is used during decryption"
         );
@@ -135,35 +284,87 @@ public class EncryptedSnapshotTest extends AbstractSnapshotSelfTest {
         // Start grid node with data before each test.
         IgniteEx ig = startGridsWithCache(1, CACHE_KEYS_RANGE, valueBuilder(), dfltCacheCfg);
 
-        GridTestUtils.assertThrowsAnyCause(log,
-            () -> snp(ig).registerSnapshotTask(SNAPSHOT_NAME, ig.localNode().id(),
-                F.asMap(CU.cacheId(dfltCacheCfg.getName()), null), false,
-                snp(ig).localSnapshotSenderFactory().apply(SNAPSHOT_NAME)).get(TIMEOUT),
+        SnapshotFileTree sft = snapshotFileTree(ig, SNAPSHOT_NAME);
+
+        assertThrowsAnyCause(log,
+            () -> snp(ig).registerSnapshotTask(
+                sft,
+                ig.localNode().id(),
+                null,
+                F.asMap(CU.cacheId(dfltCacheCfg.getName()), null),
+                false,
+                false,
+                false,
+                false,
+                false,
+                snp(ig).localSnapshotSenderFactory().apply(sft)
+            ).get(TIMEOUT),
             IgniteCheckedException.class,
-            "Metastore is required because it contains encryption keys");
+            "Metastore is required because it holds encryption keys");
+    }
+
+    /** {@inheritDoc} */
+    @Override protected void ensureCacheAbsent(
+        CacheConfiguration<?, ?> ccfg) throws IgniteCheckedException, InterruptedException {
+        awaitPartitionMapExchange();
+
+        super.ensureCacheAbsent(ccfg);
     }
 
     /**
      * Ensures that same-name-cache is created after putting cache into snapshot and deleting.
      *
-     * @param encryptedFirst If {@code true}, creates encrypted cache before snapshoting and deleting. In reverse
-     *                       order if {@code false}.
+     * @param encryptedFirst If {@code true}, creates encrypted cache before snapshoting and deleting. In reverse order
+     *                       {@code false}.
      */
     private void testCacheCreatedAfterSnapshotting(boolean encryptedFirst) throws Exception {
-        CacheConfiguration<Integer, Object> ccfg = new CacheConfiguration<>(dfltCacheCfg).setName(CACHE2);
+        startGrids(2);
 
-        if (encryptedFirst)
-            ccfg.setEncryptionEnabled(true);
+        grid(0).cluster().state(ClusterState.ACTIVE);
 
-        startGridsWithCache(3, ccfg, CACHE_KEYS_RANGE);
+        addCache(encryptedFirst);
 
-        grid(1).snapshot().createSnapshot(SNAPSHOT_NAME).get(TIMEOUT);
+        snp(grid(1)).createSnapshot(SNAPSHOT_NAME, null, false, onlyPrimary).get(TIMEOUT);
 
-        grid(2).destroyCache(CACHE2);
+        awaitPartitionMapExchange();
+
+        grid(0).destroyCache(CACHE2);
 
         awaitPartitionMapExchange();
 
         addCache(!encryptedFirst);
+    }
+
+    /**
+     * Checks snapshot after reencryption.
+     *
+     * @param reencryptionIterations Number re-encryptions turns.
+     */
+    private void checkSnapshotWithReencryptedCache(int reencryptionIterations) throws Exception {
+        IgniteEx ig = startGridsWithCache(2, CACHE_KEYS_RANGE, valueBuilder(), dfltCacheCfg.setName(CACHE2));
+
+        for (int r = 0; r < reencryptionIterations; ++r) {
+            changeCacheKey(0).get(TIMEOUT);
+
+            for (int g = 0; g < 2; ++g)
+                grid(g).context().encryption().reencryptionFuture(CU.cacheId(dfltCacheCfg.getName())).get();
+        }
+
+        createAndCheckSnapshot(ig, SNAPSHOT_NAME, null, TIMEOUT);
+
+        ig.cache(dfltCacheCfg.getName()).destroy();
+
+        ensureCacheAbsent(dfltCacheCfg);
+
+        ig.snapshot().restoreSnapshot(SNAPSHOT_NAME, null).get(TIMEOUT);
+
+        assertCacheKeys(grid(1).cache(dfltCacheCfg.getName()), CACHE_KEYS_RANGE);
+
+        stopAllGrids();
+
+        startGridsFromSnapshot(2, SNAPSHOT_NAME);
+
+        assertCacheKeys(grid(1).cache(dfltCacheCfg.getName()), CACHE_KEYS_RANGE);
     }
 
     /**
@@ -176,37 +377,34 @@ public class EncryptedSnapshotTest extends AbstractSnapshotSelfTest {
      */
     private void checkActionFailsDuringSnapshotOperation(boolean restore, Function<Integer, IgniteFuture<?>> action,
         String errPrefix, Class<? extends Exception> errType) throws Exception {
-        startGridsWithCache(3, CACHE_KEYS_RANGE, valueBuilder(), dfltCacheCfg);
+        startGridsWithCache(3, CACHE_KEYS_RANGE, valueBuilder(), dfltCacheCfg,
+            new CacheConfiguration<>(dfltCacheCfg).setName(CACHE2));
 
         BlockingCustomMessageDiscoverySpi spi0 = discoSpi(grid(0));
 
         IgniteFuture<Void> fut;
 
         if (restore) {
-            CacheConfiguration<?, ?> notEncrCacheCfg = addCache(false);
+            createAndCheckSnapshot(grid(1), SNAPSHOT_NAME, null, TIMEOUT);
 
-            grid(1).snapshot().createSnapshot(SNAPSHOT_NAME).get(TIMEOUT);
+            grid(1).cache(dfltCacheCfg.getName()).destroy();
 
-            grid(2).cache(notEncrCacheCfg.getName()).destroy();
+            ensureCacheAbsent(dfltCacheCfg);
 
-            awaitPartitionMapExchange();
+            spi0.block((msg) -> msg instanceof FullMessage && ((FullMessage<?>)msg).error().isEmpty()
+                && ((FullMessage<?>)msg).type() == RESTORE_CACHE_GROUP_SNAPSHOT_PREPARE.ordinal());
 
-            ensureCacheAbsent(notEncrCacheCfg);
-
-            spi0.block((msg) -> msg instanceof FullMessage && ((FullMessage<?>)msg).error().isEmpty());
-
-            fut = grid(1).snapshot().restoreSnapshot(SNAPSHOT_NAME,
-                Collections.singletonList(notEncrCacheCfg.getName()));
+            fut = grid(1).snapshot().restoreSnapshot(SNAPSHOT_NAME, Collections.singletonList(dfltCacheCfg.getName()));
         }
         else {
             spi0.block((msg) -> msg instanceof FullMessage && ((FullMessage<?>)msg).error().isEmpty());
 
-            fut = grid(1).snapshot().createSnapshot(SNAPSHOT_NAME);
+            fut = snp(grid(1)).createSnapshot(SNAPSHOT_NAME, null, false, onlyPrimary);
         }
 
         spi0.waitBlocked(TIMEOUT);
 
-        GridTestUtils.assertThrowsAnyCause(log, () -> action.apply(2).get(TIMEOUT), errType,
+        assertThrowsAnyCause(log, () -> action.apply(2).get(TIMEOUT), errType,
             errPrefix + " Snapshot operation is in progress.");
 
         spi0.unblock();
@@ -218,37 +416,43 @@ public class EncryptedSnapshotTest extends AbstractSnapshotSelfTest {
      * Checks snapshot action is blocked during {@code reencryption}.
      *
      * @param reencryption Any kind of re-encryption action.
-     * @param expectedError Expected error text.
      */
     private void checkSnapshotActionFailsDuringReencryption(Function<Integer, IgniteFuture<?>> reencryption,
         String expectedError) throws Exception {
-        startGridsWithCache(3, CACHE_KEYS_RANGE, valueBuilder(), dfltCacheCfg);
+        startGridsWithCache(3, CACHE_KEYS_RANGE, valueBuilder(), dfltCacheCfg,
+            new CacheConfiguration<>(dfltCacheCfg).setName(CACHE2));
 
-        CacheConfiguration<?, ?> notEncrCacheCfg = addCache(false);
+        // + non-baseline node.
+        grid(0).cluster().baselineAutoAdjustEnabled(false);
 
-        grid(1).snapshot().createSnapshot(SNAPSHOT_NAME).get(TIMEOUT);
+        grid(0).cluster().setBaselineTopology(grid(0).cluster().topologyVersion());
 
-        grid(2).destroyCache(notEncrCacheCfg.getName());
+        startGrid(G.allGrids().size());
 
-        awaitPartitionMapExchange();
+        createAndCheckSnapshot(grid(1), SNAPSHOT_NAME, null, TIMEOUT);
 
-        ensureCacheAbsent(notEncrCacheCfg);
+        grid(2).destroyCache(dfltCacheCfg.getName());
+
+        ensureCacheAbsent(dfltCacheCfg);
 
         BlockingCustomMessageDiscoverySpi discoSpi = discoSpi(grid(0));
 
-        discoSpi.block(msg -> msg instanceof FullMessage && ((FullMessage<?>)msg).error().isEmpty());
+        discoSpi.block(msg -> msg instanceof FullMessage &&
+            (((FullMessage<?>)msg).type() == CACHE_GROUP_KEY_CHANGE_PREPARE.ordinal()
+                || (((FullMessage<?>)msg).type() == MASTER_KEY_CHANGE_PREPARE.ordinal()) &&
+                ((FullMessage<?>)msg).error().isEmpty()));
 
         IgniteFuture<?> fut = reencryption.apply(1);
 
         discoSpi.waitBlocked(TIMEOUT);
 
-        GridTestUtils.assertThrowsAnyCause(log,
+        assertThrowsAnyCause(log,
             () -> grid(1).snapshot().restoreSnapshot(SNAPSHOT_NAME, Collections.singletonList(CACHE2)).get(TIMEOUT),
             IgniteCheckedException.class,
             expectedError);
 
-        GridTestUtils.assertThrowsAnyCause(log,
-            () -> grid(2).snapshot().createSnapshot(SNAPSHOT_NAME + "_v2").get(TIMEOUT), IgniteCheckedException.class,
+        assertThrowsAnyCause(log,
+            () -> snp(grid(2)).createSnapshot(SNAPSHOT_NAME + "_v2", null, false, onlyPrimary).get(TIMEOUT), IgniteCheckedException.class,
             expectedError);
 
         discoSpi.unblock();
@@ -262,7 +466,7 @@ public class EncryptedSnapshotTest extends AbstractSnapshotSelfTest {
      * @param encrypted If {@code true}, created encrypted cache.
      * @return CacheConfiguration of the created cache.
      */
-    private CacheConfiguration<?, ?> addCache(boolean encrypted) throws InterruptedException {
+    private CacheConfiguration<?, ?> addCache(boolean encrypted) throws IgniteCheckedException {
         CacheConfiguration<?, ?> cacheCfg = new CacheConfiguration<>(dfltCacheCfg).setName(CACHE2).
             setEncryptionEnabled(encrypted);
 
@@ -277,22 +481,39 @@ public class EncryptedSnapshotTest extends AbstractSnapshotSelfTest {
 
         streamer.flush();
 
-        awaitPartitionMapExchange();
+        forceCheckpoint();
 
         return cacheCfg;
     }
 
     /**
+     * Starts 2 nodes, creates encrypted and plain caches, creates snapshot, destroes the caches. Ensures caches absent.
+     */
+    private void start2GridsWithEncryptesAndPlainCachesSnapshot() throws Exception {
+        startGridsWithCache(2, CACHE_KEYS_RANGE, valueBuilder(), dfltCacheCfg);
+
+        CacheConfiguration<?, ?> ccfg = addCache(false);
+
+        createAndCheckSnapshot(grid(1), SNAPSHOT_NAME, null, TIMEOUT);
+
+        grid(1).cache(DEFAULT_CACHE_NAME).destroy();
+        grid(1).cache(CACHE2).destroy();
+
+        ensureCacheAbsent(dfltCacheCfg);
+        ensureCacheAbsent(ccfg);
+    }
+
+    /**
      * @return Cache group key change action.
      */
-    private IgniteFuture<?> chageCacheKey(int gridNum) {
-        return grid(gridNum).encryption().changeCacheGroupKey(Collections.singletonList(dfltCacheCfg.getName()));
+    private IgniteFuture<?> changeCacheKey(int gridNum) {
+        return grid(gridNum).encryption().changeCacheGroupKey(Collections.singletonList(CACHE2));
     }
 
     /**
      * @return Master key change action.
      */
-    private IgniteFuture<?> chageMasterKey(int gridNum) {
+    private IgniteFuture<?> changeMasterKey(int gridNum) {
         return grid(gridNum).encryption().changeMasterKey(AbstractEncryptionTest.MASTER_KEY_NAME_2);
     }
 }

@@ -22,6 +22,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
@@ -30,7 +31,6 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.TimeUnit;
-import java.util.stream.Collectors;
 import javax.cache.CacheException;
 import org.apache.ignite.IgniteCheckedException;
 import org.apache.ignite.IgniteException;
@@ -41,13 +41,14 @@ import org.apache.ignite.cache.query.SqlFieldsQuery;
 import org.apache.ignite.cluster.ClusterNode;
 import org.apache.ignite.events.CacheQueryExecutedEvent;
 import org.apache.ignite.events.DiscoveryEvent;
+import org.apache.ignite.indexing.IndexingQueryEngineConfiguration;
 import org.apache.ignite.internal.GridKernalContext;
 import org.apache.ignite.internal.GridTopic;
 import org.apache.ignite.internal.metric.IoStatisticsHolder;
 import org.apache.ignite.internal.metric.IoStatisticsQueryHelper;
 import org.apache.ignite.internal.processors.affinity.AffinityTopologyVersion;
 import org.apache.ignite.internal.processors.cache.GridCacheContext;
-import org.apache.ignite.internal.processors.cache.mvcc.MvccSnapshot;
+import org.apache.ignite.internal.processors.cache.distributed.dht.topology.PartitionReservation;
 import org.apache.ignite.internal.processors.cache.query.CacheQueryType;
 import org.apache.ignite.internal.processors.cache.query.GridCacheQueryType;
 import org.apache.ignite.internal.processors.cache.query.GridCacheSqlQuery;
@@ -69,11 +70,7 @@ import org.apache.ignite.internal.processors.query.h2.twostep.messages.GridQuery
 import org.apache.ignite.internal.processors.query.h2.twostep.msg.GridH2DmlRequest;
 import org.apache.ignite.internal.processors.query.h2.twostep.msg.GridH2DmlResponse;
 import org.apache.ignite.internal.processors.query.h2.twostep.msg.GridH2QueryRequest;
-import org.apache.ignite.internal.processors.tracing.MTC;
-import org.apache.ignite.internal.processors.tracing.MTC.TraceSurroundings;
-import org.apache.ignite.internal.processors.tracing.Span;
-import org.apache.ignite.internal.processors.tracing.SpanType;
-import org.apache.ignite.internal.util.lang.GridPlainCallable;
+import org.apache.ignite.internal.processors.query.running.RunningQueryManager;
 import org.apache.ignite.internal.util.typedef.F;
 import org.apache.ignite.internal.util.typedef.X;
 import org.apache.ignite.internal.util.typedef.internal.CU;
@@ -83,20 +80,11 @@ import org.h2.api.ErrorCode;
 import org.h2.jdbc.JdbcResultSet;
 import org.h2.value.Value;
 import org.jetbrains.annotations.NotNull;
-import org.jetbrains.annotations.Nullable;
 
 import static org.apache.ignite.events.EventType.EVT_CACHE_QUERY_EXECUTED;
 import static org.apache.ignite.internal.cache.query.index.sorted.inline.InlineIndexImpl.calculateSegment;
 import static org.apache.ignite.internal.managers.communication.GridIoPolicy.QUERY_POOL;
-import static org.apache.ignite.internal.processors.query.h2.twostep.msg.GridH2QueryRequest.isDataPageScanEnabled;
 import static org.apache.ignite.internal.processors.query.h2.twostep.msg.GridH2ValueMessageFactory.toMessages;
-import static org.apache.ignite.internal.processors.tracing.SpanTags.ERROR;
-import static org.apache.ignite.internal.processors.tracing.SpanTags.SQL_PAGE_ROWS;
-import static org.apache.ignite.internal.processors.tracing.SpanTags.SQL_QRY_TEXT;
-import static org.apache.ignite.internal.processors.tracing.SpanType.SQL_NEXT_PAGE_REQ;
-import static org.apache.ignite.internal.processors.tracing.SpanType.SQL_PAGE_PREPARE;
-import static org.apache.ignite.internal.processors.tracing.SpanType.SQL_QRY_CANCEL_REQ;
-import static org.apache.ignite.internal.processors.tracing.SpanType.SQL_QRY_EXEC_REQ;
 
 /**
  * Map query executor.
@@ -162,21 +150,19 @@ public class GridMapQueryExecutor {
      * @param msg Message.
      */
     public void onCancel(ClusterNode node, GridQueryCancelRequest msg) {
-        try (TraceSurroundings ignored = MTC.support(ctx.tracing().create(SQL_QRY_CANCEL_REQ, MTC.span()))) {
-            long qryReqId = msg.queryRequestId();
+        long qryReqId = msg.queryRequestId();
 
-            MapNodeResults nodeRess = resultsForNode(node.id());
+        MapNodeResults nodeRess = resultsForNode(node.id());
 
-            boolean clear = qryCtxRegistry.clearShared(node.id(), qryReqId);
+        boolean clear = qryCtxRegistry.clearShared(node.id(), qryReqId);
 
-            if (!clear) {
-                nodeRess.onCancel(qryReqId);
+        if (!clear) {
+            nodeRess.onCancel(qryReqId);
 
-                qryCtxRegistry.clearShared(node.id(), qryReqId);
-            }
-
-            nodeRess.cancelRequest(qryReqId);
+            qryCtxRegistry.clearShared(node.id(), qryReqId);
         }
+
+        nodeRess.cancelRequest(qryReqId);
     }
 
     /**
@@ -217,37 +203,43 @@ public class GridMapQueryExecutor {
         final boolean lazy = req.isFlagSet(GridH2QueryRequest.FLAG_LAZY);
         boolean treatReplicatedAsPartitioned = req.isFlagSet(GridH2QueryRequest.FLAG_REPLICATED_AS_PARTITIONED);
 
-        Boolean dataPageScanEnabled = req.isDataPageScanEnabled();
+        try {
+            final List<Integer> cacheIds = req.caches();
 
-        final List<Integer> cacheIds = req.caches();
+            final int parallelism = explain || replicated || F.isEmpty(cacheIds) ? 1 :
+                CU.firstPartitioned(ctx.cache().context(), cacheIds).config().getQueryParallelism();
 
-        final boolean singlePart = parts != null && parts.length == 1;
-        final int parallelism = explain || replicated || F.isEmpty(cacheIds) ? 1 :
-            CU.firstPartitioned(ctx.cache().context(), cacheIds).config().getQueryParallelism();
+            BitSet segments = new BitSet(parallelism);
 
-        final int segments = explain || replicated || singlePart ? 1 : parallelism;
-        final int singleSegment = singlePart ? calculateSegment(parallelism, parts[0]) : 0;
+            if (parts != null) {
+                for (int i = 0; i < parts.length; i++)
+                    segments.set(calculateSegment(parallelism, parts[i]));
+            }
+            else
+                segments.set(0, parallelism);
 
-        final Object[] params = req.parameters();
+            final Object[] params = req.parameters();
 
-        final int timeout = req.timeout() > 0 || req.explicitTimeout()
-            ? req.timeout()
-            : (int)h2.distributedConfiguration().defaultQueryTimeout();
+            final int timeout = req.timeout() > 0 || req.explicitTimeout()
+                ? req.timeout()
+                : (int)h2.distributedConfiguration().defaultQueryTimeout();
 
-        for (int i = 1; i < segments; i++) {
-            assert !F.isEmpty(cacheIds);
+            int firstSegment = segments.nextSetBit(0);
+            int segment = firstSegment;
+            while ((segment = segments.nextSetBit(segment + 1)) != -1) {
+                assert !F.isEmpty(cacheIds);
 
-            final int segment = i;
+                final int segment0 = segment;
 
-            Span span = MTC.span();
-
-            ctx.closure().callLocal(
-                (GridPlainCallable<Void>)() -> {
-                    try (TraceSurroundings ignored = MTC.supportContinual(span)) {
+                ctx.closure().runLocal(
+                    () -> {
+                        try {
                             onQueryRequest0(node,
+                                req.queryId(),
                                 req.requestId(),
-                                segment,
+                                segment0,
                                 req.schemaName(),
+                                req.queryInitiatorId(),
                                 req.queries(),
                                 cacheIds,
                                 req.topologyVersion(),
@@ -260,44 +252,49 @@ public class GridMapQueryExecutor {
                                 timeout,
                                 params,
                                 lazy,
-                                req.mvccSnapshot(),
-                                dataPageScanEnabled,
                                 treatReplicatedAsPartitioned
                             );
-
-                            return null;
+                        }
+                        catch (Throwable e) {
+                            sendError(node, req.requestId(), e);
                         }
                     },
-                QUERY_POOL);
-        }
+                    QUERY_POOL);
+            }
 
-        onQueryRequest0(node,
-            req.requestId(),
-            singleSegment,
-            req.schemaName(),
-            req.queries(),
-            cacheIds,
-            req.topologyVersion(),
-            partsMap,
-            parts,
-            req.pageSize(),
-            distributedJoins,
-            enforceJoinOrder,
-            replicated,
-            timeout,
-            params,
-            lazy,
-            req.mvccSnapshot(),
-            dataPageScanEnabled,
-            treatReplicatedAsPartitioned
-        );
+            onQueryRequest0(node,
+                req.queryId(),
+                req.requestId(),
+                firstSegment,
+                req.schemaName(),
+                req.queryInitiatorId(),
+                req.queries(),
+                cacheIds,
+                req.topologyVersion(),
+                partsMap,
+                parts,
+                req.pageSize(),
+                distributedJoins,
+                enforceJoinOrder,
+                replicated,
+                timeout,
+                params,
+                lazy,
+                treatReplicatedAsPartitioned
+            );
+        }
+        catch (Throwable e) {
+            sendError(node, req.requestId(), e);
+        }
     }
 
     /**
      * @param node Node authored request.
+     * @param qryId Query ID.
      * @param reqId Request ID.
      * @param segmentId index segment ID.
      * @param schemaName Schema name.
+     * @param qryInitiatorId Query initiator ID.
      * @param qrys Queries to execute.
      * @param cacheIds Caches which will be affected by these queries.
      * @param topVer Topology version.
@@ -310,14 +307,15 @@ public class GridMapQueryExecutor {
      * @param timeout Query timeout.
      * @param params Query parameters.
      * @param lazy Streaming flag.
-     * @param mvccSnapshot MVCC snapshot.
-     * @param dataPageScanEnabled If data page scan is enabled.
+     * @param treatReplicatedAsPartitioned Treat replicated as partitioned flag.
      */
     private void onQueryRequest0(
         final ClusterNode node,
+        final long qryId,
         final long reqId,
         final int segmentId,
         final String schemaName,
+        final String qryInitiatorId,
         final Collection<GridCacheSqlQuery> qrys,
         final List<Integer> cacheIds,
         final AffinityTopologyVersion topVer,
@@ -330,8 +328,6 @@ public class GridMapQueryExecutor {
         final int timeout,
         final Object[] params,
         boolean lazy,
-        @Nullable final MvccSnapshot mvccSnapshot,
-        Boolean dataPageScanEnabled,
         boolean treatReplicatedAsPartitioned
     ) {
         boolean performanceStatsEnabled = ctx.performanceStatistics().enabled();
@@ -340,7 +336,8 @@ public class GridMapQueryExecutor {
             IoStatisticsQueryHelper.startGatheringQueryStatistics();
 
         // Prepare to run queries.
-        GridCacheContext<?, ?> mainCctx = mainCacheContext(cacheIds);
+        GridCacheContext<?, ?> mainCctx = !F.isEmpty(cacheIds) ? ctx.cache().context().cacheContext(cacheIds.get(0))
+            : null;
 
         MapNodeResults nodeRess = resultsForNode(node.id());
 
@@ -349,12 +346,6 @@ public class GridMapQueryExecutor {
         PartitionReservation reserved = null;
 
         QueryContext qctx = null;
-
-        // We don't use try with resources on purpose - the catch block must also be executed in the context of this span.
-        TraceSurroundings trace = MTC.support(ctx.tracing()
-            .create(SQL_QRY_EXEC_REQ, MTC.span())
-            .addTag(SQL_QRY_TEXT, () ->
-                qrys.stream().map(GridCacheSqlQuery::query).collect(Collectors.joining("; "))));
 
         try {
             if (topVer != null) {
@@ -392,7 +383,6 @@ public class GridMapQueryExecutor {
                 segmentId,
                 h2.backupFilter(topVer, parts, treatReplicatedAsPartitioned),
                 distributedJoinCtx,
-                mvccSnapshot,
                 reserved,
                 true);
 
@@ -435,30 +425,83 @@ public class GridMapQueryExecutor {
 
                 qryResults.addResult(qryIdx, res);
 
+                MapH2QueryInfo qryInfo = null;
+
+                long runningQryId = RunningQueryManager.UNDEFINED_QUERY_ID;
+
                 try {
                     res.lock();
 
                     // Ensure we are on the target node for this replicated query.
                     if (qry.node() == null || (segmentId == 0 && qry.node().equals(ctx.localNodeId()))) {
                         String sql = qry.query();
-                        Collection<Object> params0 = F.asList(qry.parameters(params));
+                        Object[] params0 = qry.parameters(params);
 
                         PreparedStatement stmt = conn.prepareStatement(sql, H2StatementCache.queryFlags(
                             distributedJoins,
                             enforceJoinOrder));
 
-                        H2Utils.bindParameters(stmt, params0);
+                        H2Utils.bindParameters(stmt, F.asList(params0));
 
-                        MapH2QueryInfo qryInfo = new MapH2QueryInfo(stmt, qry.query(), node, reqId, segmentId);
+                        GridQueryCancel qryCancel = qryResults.queryCancel(qryIdx);
 
-                        ResultSet rs = h2.executeSqlQueryWithTimer(
-                            stmt,
-                            conn,
+                        runningQryId = h2.runningQueryManager().registerMapQuery(
                             sql,
-                            timeout,
-                            qryResults.queryCancel(qryIdx),
-                            dataPageScanEnabled,
-                            qryInfo);
+                            schemaName,
+                            qryCancel,
+                            qryInitiatorId,
+                            node.id(),
+                            enforceJoinOrder,
+                            distributedJoins
+                        );
+
+                        qryInfo = new MapH2QueryInfo(
+                            stmt,
+                            qry.query(),
+                            node.id(),
+                            qryId,
+                            runningQryId,
+                            qryInitiatorId,
+                            params0,
+                            reqId,
+                            segmentId
+                        );
+
+                        h2.heavyQueriesTracker().startTracking(qryInfo);
+
+                        if (performanceStatsEnabled) {
+                            ctx.performanceStatistics().queryProperty(
+                                GridCacheQueryType.SQL_FIELDS,
+                                qryInfo.nodeId(),
+                                qryInfo.queryId(),
+                                "Map phase plan",
+                                qryInfo.plan()
+                            );
+                        }
+
+                        ResultSet rs = h2.executeWithResumableTimeTracking(
+                            () -> h2.executeSqlQueryWithTimer(
+                                stmt,
+                                conn,
+                                sql,
+                                timeout,
+                                qryCancel,
+                                null
+                            ),
+                            qryInfo
+                        );
+
+                        if (h2.runningQueryManager().planHistoryTracker().enabled()) {
+                            MapH2QueryInfo qryInfo0 = qryInfo;
+
+                            ctx.pools().getSystemExecutorService().submit(() ->
+                                h2.runningQueryManager().planHistoryTracker().addPlan(
+                                    qryInfo0.plan(),
+                                    qryInfo0.sql(),
+                                    qryInfo0.schema(),
+                                    false,
+                                    IndexingQueryEngineConfiguration.ENGINE_NAME));
+                        }
 
                         if (evt) {
                             ctx.event().record(new CacheQueryExecutedEvent<>(
@@ -486,14 +529,20 @@ public class GridMapQueryExecutor {
 
                         res.openResult(rs, qryInfo);
 
-                        final GridQueryNextPageResponse msg = prepareNextPage(
-                            nodeRess,
-                            node,
-                            qryResults,
-                            qryIdx,
-                            segmentId,
-                            pageSize,
-                            dataPageScanEnabled
+                        MapQueryResults qryResults0 = qryResults;
+
+                        int qryIdx0 = qryIdx;
+
+                        final GridQueryNextPageResponse msg = h2.executeWithResumableTimeTracking(
+                            () -> prepareNextPage(
+                                nodeRess,
+                                node,
+                                qryResults0,
+                                qryIdx0,
+                                segmentId,
+                                pageSize
+                            ),
+                            qryInfo
                         );
 
                         if (msg != null)
@@ -506,6 +555,14 @@ public class GridMapQueryExecutor {
                     }
 
                     qryIdx++;
+                }
+                catch (Throwable e) {
+                    if (qryInfo != null)
+                        h2.heavyQueriesTracker().stopTracking(qryInfo, e);
+
+                    h2.runningQueryManager().unregister(runningQryId, e);
+
+                    throw e;
                 }
                 finally {
                     try {
@@ -557,12 +614,15 @@ public class GridMapQueryExecutor {
                         if (qryRetryErr != null)
                             sendError(node, reqId, qryRetryErr);
                         else {
-                            U.error(log, "Failed to execute local query.", e);
+                            if (e instanceof Error) {
+                                U.error(log, "Failed to execute local query.", e);
+
+                                throw (Error)e;
+                            }
+
+                            U.warn(log, "Failed to execute local query.", e);
 
                             sendError(node, reqId, e);
-
-                            if (e instanceof Error)
-                                throw (Error)e;
                         }
                     }
                 }
@@ -572,9 +632,6 @@ public class GridMapQueryExecutor {
             if (reserved != null)
                 reserved.release();
 
-            if (trace != null)
-                trace.close();
-
             if (performanceStatsEnabled) {
                 IoStatisticsHolder stat = IoStatisticsQueryHelper.finishGatheringQueryStatistics();
 
@@ -582,20 +639,12 @@ public class GridMapQueryExecutor {
                     ctx.performanceStatistics().queryReads(
                         GridCacheQueryType.SQL_FIELDS,
                         node.id(),
-                        reqId,
+                        qryId,
                         stat.logicalReads(),
                         stat.physicalReads());
                 }
             }
         }
-    }
-
-    /**
-     * @param cacheIds Cache ids.
-     * @return Id of the first cache in list, or {@code null} if list is empty.
-     */
-    private GridCacheContext mainCacheContext(List<Integer> cacheIds) {
-        return !F.isEmpty(cacheIds) ? ctx.cache().context().cacheContext(cacheIds.get(0)) : null;
     }
 
     /**
@@ -627,10 +676,7 @@ public class GridMapQueryExecutor {
 
         MapNodeResults nodeResults = resultsForNode(node.id());
 
-        // We don't use try with resources on purpose - the catch block must also be executed in the context of this span.
-        TraceSurroundings trace = MTC.support(ctx.tracing()
-            .create(SpanType.SQL_DML_QRY_EXEC_REQ, MTC.span())
-            .addTag(SQL_QRY_TEXT, req::query));
+        long runningQryId = RunningQueryManager.UNDEFINED_QUERY_ID;
 
         try {
             reserved = h2.partitionReservationManager().reservePartitions(
@@ -663,12 +709,13 @@ public class GridMapQueryExecutor {
 
             fldsQry.setEnforceJoinOrder(req.isFlagSet(GridH2QueryRequest.FLAG_ENFORCE_JOIN_ORDER));
             fldsQry.setPageSize(req.pageSize());
+            fldsQry.setQueryInitiatorId(req.queryInitiatorId());
             fldsQry.setLocal(true);
 
             if (req.timeout() > 0 || req.explicitTimeout())
                 fldsQry.setTimeout(req.timeout(), TimeUnit.MILLISECONDS);
 
-            boolean local = true;
+            boolean loc = true;
 
             final boolean replicated = req.isFlagSet(GridH2QueryRequest.FLAG_REPLICATED);
 
@@ -676,15 +723,25 @@ public class GridMapQueryExecutor {
                 CU.firstPartitioned(ctx.cache().context(), cacheIds).config().getQueryParallelism() > 1) {
                 fldsQry.setDistributedJoins(true);
 
-                local = false;
+                loc = false;
             }
 
-            UpdateResult updRes = h2.executeUpdateOnDataNode(req.schemaName(), fldsQry, filter, cancel, local);
+            runningQryId = h2.runningQueryManager().registerMapQuery(
+                req.query(),
+                req.schemaName(),
+                cancel,
+                req.queryInitiatorId(),
+                node.id(),
+                req.isFlagSet(GridH2QueryRequest.FLAG_ENFORCE_JOIN_ORDER),
+                fldsQry.isDistributedJoins()
+            );
+
+            UpdateResult updRes = h2.executeUpdateOnDataNode(req.schemaName(), fldsQry, filter, cancel, loc);
 
             GridCacheContext<?, ?> mainCctx =
                 !F.isEmpty(cacheIds) ? ctx.cache().context().cacheContext(cacheIds.get(0)) : null;
 
-            boolean evt = local && mainCctx != null && mainCctx.events().isRecordable(EVT_CACHE_QUERY_EXECUTED);
+            boolean evt = loc && mainCctx != null && mainCctx.events().isRecordable(EVT_CACHE_QUERY_EXECUTED);
 
             if (evt) {
                 ctx.event().record(new CacheQueryExecutedEvent<>(
@@ -703,12 +760,14 @@ public class GridMapQueryExecutor {
             }
 
             sendUpdateResponse(node, reqId, updRes, null);
+
+            h2.runningQueryManager().unregister(runningQryId, null);
         }
         catch (Exception e) {
-            MTC.span().addTag(ERROR, e::getMessage);
-
             U.error(log, "Error processing dml request. [localNodeId=" + ctx.localNodeId() +
                 ", nodeId=" + node.id() + ", req=" + req + ']', e);
+
+            h2.runningQueryManager().unregister(runningQryId, e);
 
             sendUpdateResponse(node, reqId, null, e.getMessage());
         }
@@ -717,9 +776,6 @@ public class GridMapQueryExecutor {
                 reserved.release();
 
             nodeResults.removeUpdate(reqId);
-
-            if (trace != null)
-                trace.close();
         }
     }
 
@@ -738,8 +794,6 @@ public class GridMapQueryExecutor {
      */
     private void sendError(ClusterNode node, long qryReqId, Throwable err) {
         try {
-            MTC.span().addTag(ERROR, err::getMessage);
-
             GridQueryFailResponse msg = new GridQueryFailResponse(qryReqId, err);
 
             if (node.isLocal()) {
@@ -763,7 +817,14 @@ public class GridMapQueryExecutor {
         catch (Exception e) {
             e.addSuppressed(err);
 
-            U.error(log, "Failed to send error message.", e);
+            String msgForLog = "Failed to send error message";
+
+            if (node.isClient()) {
+                if (log.isDebugEnabled())
+                    log.debug(msgForLog + U.nl() + X.getFullStackTrace(e));
+            }
+            else
+                U.error(log, msgForLog, e);
         }
     }
 
@@ -787,7 +848,7 @@ public class GridMapQueryExecutor {
             if (node.isLocal())
                 h2.reduceQueryExecutor().onDmlResponse(node, rsp);
             else {
-                rsp.marshall(ctx.config().getMarshaller());
+                rsp.marshall(ctx.marshaller());
 
                 ctx.io().sendToGridTopic(node, GridTopic.TOPIC_QUERY, rsp, QUERY_POOL);
             }
@@ -802,80 +863,84 @@ public class GridMapQueryExecutor {
      * @param req Request.
      */
     public void onNextPageRequest(final ClusterNode node, final GridQueryNextPageRequest req) {
-        try (TraceSurroundings ignored = MTC.support(ctx.tracing().create(SQL_NEXT_PAGE_REQ, MTC.span()))) {
-            long reqId = req.queryRequestId();
+        long reqId = req.queryRequestId();
 
-            final MapNodeResults nodeRess = qryRess.get(node.id());
+        final MapNodeResults nodeRess = qryRess.get(node.id());
 
-            if (nodeRess == null) {
-                sendError(node, reqId, new CacheException("No node result found for request: " + req));
+        if (nodeRess == null) {
+            sendError(node, reqId, new CacheException("No node result found for request: " + req));
 
-                return;
-            }
-            else if (nodeRess.cancelled(reqId)) {
-                sendQueryCancel(node, reqId);
+            return;
+        }
+        else if (nodeRess.cancelled(reqId)) {
+            sendQueryCancel(node, reqId);
 
-                return;
-            }
+            return;
+        }
 
-            final MapQueryResults qryResults = nodeRess.get(reqId, req.segmentId());
+        final MapQueryResults qryResults = nodeRess.get(reqId, req.segmentId());
 
-            if (qryResults == null)
-                sendError(node, reqId, new CacheException("No query result found for request: " + req));
-            else if (qryResults.cancelled())
-                sendQueryCancel(node, reqId);
-            else {
+        MapQueryResult res = null;
+
+        if (qryResults == null)
+            sendError(node, reqId, new CacheException("No query result found for request: " + req));
+        else if (qryResults.cancelled())
+            sendQueryCancel(node, reqId);
+        else {
+            try {
+                res = qryResults.result(req.query());
+
+                assert res != null;
+
                 try {
-                    MapQueryResult res = qryResults.result(req.query());
+                    // Session isn't set for lazy=false queries.
+                    // Also session == null when result already closed.
+                    res.lock();
+                    res.lockTables();
+                    res.checkTablesVersions();
 
-                    assert res != null;
-
-                    try {
-                        // Session isn't set for lazy=false queries.
-                        // Also session == null when result already closed.
-                        res.lock();
-                        res.lockTables();
-                        res.checkTablesVersions();
-
-                        Boolean dataPageScanEnabled = isDataPageScanEnabled(req.getFlags());
-
-                        GridQueryNextPageResponse msg = prepareNextPage(
+                    GridQueryNextPageResponse msg = h2.executeWithResumableTimeTracking(
+                        () -> prepareNextPage(
                             nodeRess,
                             node,
                             qryResults,
                             req.query(),
                             req.segmentId(),
-                            req.pageSize(),
-                            dataPageScanEnabled);
+                            req.pageSize()
+                        ),
+                        res.qryInfo()
+                    );
 
-                        if (msg != null)
-                            sendNextPage(node, msg);
+                    if (msg != null)
+                        sendNextPage(node, msg);
+                }
+                finally {
+                    try {
+                        res.unlockTables();
                     }
                     finally {
-                        try {
-                            res.unlockTables();
-                        }
-                        finally {
-                            res.unlock();
-                        }
+                        res.unlock();
                     }
                 }
-                catch (Exception e) {
-                    QueryRetryException retryEx = X.cause(e, QueryRetryException.class);
+            }
+            catch (Exception e) {
+                if (res.qryInfo() != null)
+                    h2.heavyQueriesTracker().stopTracking(res.qryInfo(), e);
 
-                    if (retryEx != null)
-                        sendError(node, reqId, retryEx);
-                    else {
-                        SQLException sqlEx = X.cause(e, SQLException.class);
+                QueryRetryException retryEx = X.cause(e, QueryRetryException.class);
 
-                        if (sqlEx != null && sqlEx.getErrorCode() == ErrorCode.STATEMENT_WAS_CANCELED)
-                            sendQueryCancel(node, reqId);
-                        else
-                            sendError(node, reqId, e);
-                    }
+                if (retryEx != null)
+                    sendError(node, reqId, retryEx);
+                else {
+                    SQLException sqlEx = X.cause(e, SQLException.class);
 
-                    qryResults.cancel();
+                    if (sqlEx != null && sqlEx.getErrorCode() == ErrorCode.STATEMENT_WAS_CANCELED)
+                        sendQueryCancel(node, reqId);
+                    else
+                        sendError(node, reqId, e);
                 }
+
+                qryResults.cancel();
             }
         }
     }
@@ -887,7 +952,6 @@ public class GridMapQueryExecutor {
      * @param qry Query.
      * @param segmentId Index segment ID.
      * @param pageSize Page size.
-     * @param dataPageScanEnabled If data page scan is enabled.
      * @return Next page.
      * @throws IgniteCheckedException If failed.
      */
@@ -897,47 +961,42 @@ public class GridMapQueryExecutor {
         MapQueryResults qr,
         int qry,
         int segmentId,
-        int pageSize,
-        Boolean dataPageScanEnabled) throws IgniteCheckedException {
-        try (TraceSurroundings ignored = MTC.support(ctx.tracing().create(SQL_PAGE_PREPARE, MTC.span()))) {
-            MapQueryResult res = qr.result(qry);
+        int pageSize) throws IgniteCheckedException {
+        MapQueryResult res = qr.result(qry);
 
-            assert res != null;
+        assert res != null;
 
-            if (res.closed())
-                return null;
+        if (res.closed())
+            return null;
 
-            int page = res.page();
+        int page = res.page();
 
-            List<Value[]> rows = new ArrayList<>(Math.min(64, pageSize));
+        List<Value[]> rows = new ArrayList<>(Math.min(64, pageSize));
 
-            boolean last = res.fetchNextPage(rows, pageSize, dataPageScanEnabled);
+        boolean last = res.fetchNextPage(rows, pageSize);
 
-            if (last) {
-                qr.closeResult(qry);
+        if (last) {
+            qr.closeResult(qry);
 
-                if (qr.isAllClosed()) {
-                    nodeRess.remove(qr.queryRequestId(), segmentId, qr);
+            if (qr.isAllClosed()) {
+                nodeRess.remove(qr.queryRequestId(), segmentId, qr);
 
-                    // Clear context, release reservations
-                    if (qr.isLazy())
-                        qr.releaseQueryContext();
-                }
+                // Clear context, release reservations
+                if (qr.isLazy())
+                    qr.releaseQueryContext();
             }
-
-            boolean loc = node.isLocal();
-
-            GridQueryNextPageResponse msg = new GridQueryNextPageResponse(qr.queryRequestId(), segmentId, qry, page,
-                page == 0 ? res.rowCount() : -1,
-                res.columnCount(),
-                loc ? null : toMessages(rows, new ArrayList<>(res.columnCount()), res.columnCount()),
-                loc ? rows : null,
-                last);
-
-            MTC.span().addTag(SQL_PAGE_ROWS, () -> String.valueOf(rows.size()));
-
-            return msg;
         }
+
+        boolean loc = node.isLocal();
+
+        GridQueryNextPageResponse msg = new GridQueryNextPageResponse(qr.queryRequestId(), segmentId, qry, page,
+            page == 0 ? res.rowCount() : -1,
+            res.columnCount(),
+            loc ? null : toMessages(rows, res.columnCount()),
+            loc ? rows : null,
+            last);
+
+        return msg;
     }
 
     /**

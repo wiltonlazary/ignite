@@ -40,8 +40,6 @@ import org.apache.ignite.internal.processors.cache.distributed.GridDistributedTx
 import org.apache.ignite.internal.processors.cache.distributed.dht.GridDhtTxMapping;
 import org.apache.ignite.internal.processors.cache.transactions.IgniteInternalTx;
 import org.apache.ignite.internal.processors.cache.transactions.IgniteTxEntry;
-import org.apache.ignite.internal.processors.cache.version.GridCacheVersion;
-import org.apache.ignite.internal.processors.tracing.MTC;
 import org.apache.ignite.internal.transactions.IgniteTxOptimisticCheckedException;
 import org.apache.ignite.internal.transactions.IgniteTxRollbackCheckedException;
 import org.apache.ignite.internal.util.future.GridCompoundFuture;
@@ -59,9 +57,7 @@ import org.apache.ignite.internal.util.typedef.internal.U;
 import org.apache.ignite.lang.IgniteBiInClosure;
 import org.apache.ignite.lang.IgniteReducer;
 import org.jetbrains.annotations.Nullable;
-
 import static org.apache.ignite.internal.processors.cache.GridCacheOperation.TRANSFORM;
-import static org.apache.ignite.internal.processors.tracing.MTC.TraceSurroundings;
 import static org.apache.ignite.transactions.TransactionState.PREPARED;
 import static org.apache.ignite.transactions.TransactionState.PREPARING;
 
@@ -97,42 +93,10 @@ public class GridNearOptimisticSerializableTxPrepareFuture extends GridNearOptim
         if (log.isDebugEnabled())
             log.debug("Transaction future received owner changed callback: " + entry);
 
-        if ((entry.context().isNear() || entry.context().isLocal()) && owner != null) {
+        if (entry.context().isNear() && owner != null) {
             IgniteTxEntry txEntry = tx.entry(entry.txKey());
 
             if (txEntry != null) {
-                if (entry.context().isLocal()) {
-                    GridCacheVersion serReadVer = txEntry.entryReadVersion();
-
-                    if (serReadVer != null) {
-                        GridCacheContext ctx = entry.context();
-
-                        while (true) {
-                            try {
-                                if (!entry.checkSerializableReadVersion(serReadVer)) {
-                                    Object key = entry.key().value(ctx.cacheObjectContext(), false);
-
-                                    IgniteTxOptimisticCheckedException err0 =
-                                        new IgniteTxOptimisticCheckedException(S.toString(
-                                            "Failed to prepare transaction, read/write conflict",
-                                            "key", key, true,
-                                            "cache", ctx.name(), false));
-
-                                    ERR_UPD.compareAndSet(this, null, err0);
-                                }
-
-                                break;
-                            }
-                            catch (GridCacheEntryRemovedException ignored) {
-                                entry = ctx.cache().entryEx(entry.key(), tx.topologyVersion());
-
-                                txEntry.cached(entry);
-                            }
-                        }
-
-                    }
-                }
-
                 if (keyLockFut != null)
                     keyLockFut.onKeyLocked(entry.txKey());
 
@@ -149,7 +113,7 @@ public class GridNearOptimisticSerializableTxPrepareFuture extends GridNearOptim
 
         for (IgniteInternalFuture<?> fut : futures()) {
             if (isMini(fut)) {
-                MiniFuture f = (MiniFuture) fut;
+                MiniFuture f = (MiniFuture)fut;
 
                 if (f.primary().id().equals(nodeId)) {
                     ClusterTopologyCheckedException e = new ClusterTopologyCheckedException("Remote node left grid: " +
@@ -172,24 +136,22 @@ public class GridNearOptimisticSerializableTxPrepareFuture extends GridNearOptim
      * @param e Error.
      */
     private void onError(@Nullable GridDistributedTxMapping m, Throwable e) {
-        try (TraceSurroundings ignored = MTC.support(span)) {
-            if (X.hasCause(e, ClusterTopologyCheckedException.class) || X.hasCause(e, ClusterTopologyException.class)) {
-                if (tx.onePhaseCommit()) {
-                    tx.markForBackupCheck();
+        if (X.hasCause(e, ClusterTopologyCheckedException.class) || X.hasCause(e, ClusterTopologyException.class)) {
+            if (tx.onePhaseCommit()) {
+                tx.markForBackupCheck();
 
-                    onComplete();
+                onComplete();
 
-                    return;
-                }
+                return;
             }
-
-            if (e instanceof IgniteTxOptimisticCheckedException) {
-                if (m != null)
-                    tx.removeMapping(m.primary().id());
-            }
-
-            prepareError(e);
         }
+
+        if (e instanceof IgniteTxOptimisticCheckedException) {
+            if (m != null)
+                tx.removeMapping(m.primary().id());
+        }
+
+        prepareError(e);
     }
 
     /**
@@ -214,19 +176,17 @@ public class GridNearOptimisticSerializableTxPrepareFuture extends GridNearOptim
 
     /** {@inheritDoc} */
     @Override public boolean onDone(IgniteInternalTx t, Throwable err) {
-        try (TraceSurroundings ignored = MTC.support(span)) {
-            if (isDone())
-                return false;
+        if (isDone())
+            return false;
 
-            if (err != null) {
-                ERR_UPD.compareAndSet(this, null, err);
+        if (err != null) {
+            ERR_UPD.compareAndSet(this, null, err);
 
-                if (keyLockFut != null)
-                    keyLockFut.onDone(err);
-            }
-
-            return onComplete();
+            if (keyLockFut != null)
+                keyLockFut.onDone(err);
         }
+
+        return onComplete();
     }
 
     /**
@@ -305,7 +265,7 @@ public class GridNearOptimisticSerializableTxPrepareFuture extends GridNearOptim
      * @param remap Remap flag.
      */
     @Override protected void prepare0(boolean remap, boolean topLocked) {
-        boolean txStateCheck = remap ? tx.state() == PREPARING : tx.state(PREPARING);
+        boolean txStateCheck = remap ? tx.state() == PREPARING || tx.state() == PREPARED : tx.state(PREPARING);
 
         if (!txStateCheck) {
             if (tx.isRollbackOnly() || tx.setRollbackOnly()) {
@@ -518,7 +478,7 @@ public class GridNearOptimisticSerializableTxPrepareFuture extends GridNearOptim
                     m.reads(),
                     m.writes());
 
-                cctx.io().send(primary, req, tx.ioPolicy());
+                cctx.tm().sendTransactionMessage(primary, req, tx, tx.ioPolicy());
             }
             catch (ClusterTopologyCheckedException e) {
                 e.retryReadyFuture(cctx.nextAffinityReadyFuture(tx.topologyVersion()));
@@ -550,32 +510,24 @@ public class GridNearOptimisticSerializableTxPrepareFuture extends GridNearOptim
         MiniFuture fut,
         long timeout,
         Collection<IgniteTxEntry> reads,
-        Collection<IgniteTxEntry> writes) {
+        Collection<IgniteTxEntry> writes
+    ) {
         GridDistributedTxMapping m = fut.mapping();
 
-        GridNearTxPrepareRequest req = new GridNearTxPrepareRequest(
-            futId,
-            tx.topologyVersion(),
-            tx,
-            timeout,
+        GridNearTxPrepareRequest req = createNearPrepareRequest(
+            txNodes,
+            m,
             reads,
             writes,
-            m.hasNearCacheEntries(),
-            txNodes,
+            timeout,
             m.last(),
-            tx.onePhaseCommit(),
-            tx.needReturnValue() && tx.implicit(),
-            tx.implicitSingle(),
-            m.explicitLock(),
-            tx.taskNameHash(),
             m.clientFirst(),
-            txNodes.size() == 1,
-            tx.activeCachesDeploymentEnabled(),
-            tx.txState().recovery());
+            txNodes.size() == 1
+        );
 
         for (IgniteTxEntry txEntry : writes) {
             if (txEntry.op() == TRANSFORM)
-                req.addDhtVersion(txEntry.txKey(), null);
+                req.addDhtVersionKey(txEntry.txKey());
         }
 
         req.miniId(fut.futureId());
@@ -625,9 +577,7 @@ public class GridNearOptimisticSerializableTxPrepareFuture extends GridNearOptim
     ) {
         GridCacheContext cacheCtx = entry.context();
 
-        List<ClusterNode> nodes = cacheCtx.isLocal() ?
-            cacheCtx.affinity().nodesByKey(entry.key(), topVer) :
-            cacheCtx.topology().nodes(cacheCtx.affinity().partition(entry.key()), topVer);
+        List<ClusterNode> nodes = cacheCtx.topology().nodes(cacheCtx.affinity().partition(entry.key()), topVer);
 
         if (F.isEmpty(nodes)) {
             onDone(new ClusterTopologyServerNotFoundException("Failed to map keys to nodes " +
@@ -652,12 +602,10 @@ public class GridNearOptimisticSerializableTxPrepareFuture extends GridNearOptim
         // Must re-initialize cached entry while holding topology lock.
         if (cacheCtx.isNear())
             entry.cached(cacheCtx.nearTx().entryExx(entry.key(), topVer));
-        else if (!cacheCtx.isLocal())
-            entry.cached(cacheCtx.colocated().entryExx(entry.key(), topVer, true));
         else
-            entry.cached(cacheCtx.local().entryEx(entry.key(), topVer));
+            entry.cached(cacheCtx.colocated().entryExx(entry.key(), topVer, true));
 
-        if (!remap && (cacheCtx.isNear() || cacheCtx.isLocal())) {
+        if (!remap && cacheCtx.isNear()) {
             if (entry.explicitVersion() == null) {
                 if (keyLockFut == null) {
                     keyLockFut = new KeyLockFuture();

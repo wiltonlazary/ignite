@@ -28,7 +28,6 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.function.Function;
 import java.util.stream.Collectors;
-
 import org.apache.ignite.internal.processors.query.stat.StatisticsKey;
 import org.apache.ignite.internal.util.tostring.GridToStringInclude;
 import org.apache.ignite.internal.util.typedef.F;
@@ -71,6 +70,15 @@ public class StatisticsObjectConfiguration implements Serializable, Comparable<S
         this.key = key;
         this.cols = cols.stream().collect(Collectors.toMap(StatisticsColumnConfiguration::name, Function.identity()));
         this.maxPartitionObsolescencePercent = maxPartitionObsolescencePercent;
+    }
+
+    /**
+     * Constructor.
+     *
+     * @param key Statistics key.
+     */
+    public StatisticsObjectConfiguration(StatisticsKey key) {
+        this(key, Collections.emptyList(), DEFAULT_OBSOLESCENCE_MAX_PERCENT);
     }
 
     /**
@@ -236,7 +244,7 @@ public class StatisticsObjectConfiguration implements Serializable, Comparable<S
     /**
      * Compare only configuration from the same branch. I.e. can't correctly compare
      * Cfg(A=v1,B=v3) vs Cfg(A=v2,B=v1)
-     * Cfg(A=v1,B=v3) vs Cfg(A=v1m C=v2)
+     * Cfg(A=v1,B=v3) vs Cfg(A=v1,C=v2)
      * because there is no changes chain to get one from another.
      *
      * @param o Other configuration to compare.

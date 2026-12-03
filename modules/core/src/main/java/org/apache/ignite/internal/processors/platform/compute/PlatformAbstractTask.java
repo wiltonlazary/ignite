@@ -24,7 +24,7 @@ import org.apache.ignite.IgniteException;
 import org.apache.ignite.compute.ComputeJobResult;
 import org.apache.ignite.compute.ComputeJobResultPolicy;
 import org.apache.ignite.compute.ComputeTask;
-import org.apache.ignite.internal.binary.BinaryRawWriterEx;
+import org.apache.ignite.internal.binary.BinaryWriterEx;
 import org.apache.ignite.internal.processors.platform.PlatformContext;
 import org.apache.ignite.internal.processors.platform.PlatformNativeException;
 import org.apache.ignite.internal.processors.platform.memory.PlatformMemory;
@@ -37,6 +37,9 @@ import org.jetbrains.annotations.Nullable;
  * Base class for all interop tasks.
  */
 public abstract class PlatformAbstractTask implements ComputeTask<Object, Void> {
+    /** The value equal to computed by JVM for 2.18.0. Keep it to provide compatibility. */
+    private static final long serialVersionUID = 3575695119849215655L;
+
     /** Platform context. */
     protected final PlatformContext ctx;
 
@@ -49,6 +52,9 @@ public abstract class PlatformAbstractTask implements ComputeTask<Object, Void> 
     /** Done flag. */
     protected boolean done;
 
+    /** Platform task name. */
+    protected String taskName;
+
     /**
      * Constructor.
      *
@@ -58,6 +64,11 @@ public abstract class PlatformAbstractTask implements ComputeTask<Object, Void> 
     protected PlatformAbstractTask(PlatformContext ctx, long taskPtr) {
         this.ctx = ctx;
         this.taskPtr = taskPtr;
+    }
+
+    /** @return Task name. */
+    public String taskName() {
+        return taskName;
     }
 
     /** {@inheritDoc} */
@@ -85,7 +96,7 @@ public abstract class PlatformAbstractTask implements ComputeTask<Object, Void> 
                 try (PlatformMemory mem = ctx.memory().allocate()) {
                     PlatformOutputStream out = mem.output();
 
-                    BinaryRawWriterEx writer = ctx.writer(out);
+                    BinaryWriterEx writer = ctx.writer(out);
 
                     writer.writeLong(taskPtr);
                     writer.writeLong(job.pointer());
@@ -103,7 +114,7 @@ public abstract class PlatformAbstractTask implements ComputeTask<Object, Void> 
                 }
             }
 
-            ComputeJobResultPolicy plc0 = ComputeJobResultPolicy.fromOrdinal((byte) plc);
+            ComputeJobResultPolicy plc0 = ComputeJobResultPolicy.fromOrdinal((byte)plc);
 
             assert plc0 != null : plc;
 
@@ -152,7 +163,7 @@ public abstract class PlatformAbstractTask implements ComputeTask<Object, Void> 
                 try (PlatformMemory mem = ctx.memory().allocate()) {
                     PlatformOutputStream out = mem.output();
 
-                    BinaryRawWriterEx writer = ctx.writer(out);
+                    BinaryWriterEx writer = ctx.writer(out);
 
                     if (e0 == null) {
                         writer.writeBoolean(false);

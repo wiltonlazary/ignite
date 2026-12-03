@@ -20,6 +20,7 @@ package org.apache.ignite.internal.processors.cache.query.continuous;
 import java.net.MalformedURLException;
 import java.net.URL;
 import java.net.URLClassLoader;
+import java.util.Map;
 import javax.cache.configuration.Factory;
 import javax.cache.event.CacheEntryEvent;
 import javax.cache.event.CacheEntryEventFilter;
@@ -27,7 +28,6 @@ import javax.cache.event.CacheEntryListenerException;
 import javax.cache.event.CacheEntryUpdatedListener;
 import org.apache.ignite.Ignite;
 import org.apache.ignite.IgniteCache;
-import org.apache.ignite.IgniteCheckedException;
 import org.apache.ignite.IgniteLogger;
 import org.apache.ignite.cache.CacheEntryEventSerializableFilter;
 import org.apache.ignite.cache.CacheMode;
@@ -35,14 +35,14 @@ import org.apache.ignite.cache.query.ContinuousQuery;
 import org.apache.ignite.configuration.CacheConfiguration;
 import org.apache.ignite.configuration.IgniteConfiguration;
 import org.apache.ignite.internal.util.typedef.X;
-import org.apache.ignite.internal.util.typedef.internal.U;
 import org.apache.ignite.testframework.GridStringLogger;
-import org.apache.ignite.testframework.GridTestUtils;
 import org.apache.ignite.testframework.ListeningTestLogger;
 import org.apache.ignite.testframework.LogListener;
 import org.apache.ignite.testframework.config.GridTestProperties;
 import org.apache.ignite.testframework.junits.common.GridCommonAbstractTest;
 import org.junit.Test;
+
+import static org.apache.ignite.testframework.GridTestUtils.assertThrowsWithCause;
 
 /**
  *
@@ -101,7 +101,7 @@ public class ContinuousQueryRemoteFilterMissingInClassPathSelfTest extends GridC
             cfg.setGridLogger(log);
 
         if (setFilterAttr)
-            cfg.setUserAttributes(U.map("filter", 1));
+            cfg.setUserAttributes(Map.of("filter", 1));
 
         return cfg;
     }
@@ -110,21 +110,8 @@ public class ContinuousQueryRemoteFilterMissingInClassPathSelfTest extends GridC
      * @throws Exception If fail.
      */
     @Test
-    public void testClientJoinsMissingClassWarning() throws Exception {
-        setExternalLoader = true;
-        Ignite ignite0 = startGrid(1);
-
-        executeContinuousQuery(ignite0.cache(DEFAULT_CACHE_NAME));
-
-        log = new GridStringLogger();
-        setExternalLoader = false;
-
-        startClientGrid(2);
-
-        String logStr = log.toString();
-
-        assertTrue(logStr.contains("Failed to unmarshal continuous query remote filter on client node. " +
-            "Can be ignored.") || logStr.contains("Failed to unmarshal continuous routine handler"));
+    public void testClientJoinsMissingClass() throws Exception {
+        doTestNodeJoinsWithNoClassLoaderForContinuousQuery(false);
     }
 
     /**
@@ -151,28 +138,44 @@ public class ContinuousQueryRemoteFilterMissingInClassPathSelfTest extends GridC
      */
     @Test
     public void testServerJoinsMissingClassException() throws Exception {
+        doTestNodeJoinsWithNoClassLoaderForContinuousQuery(true);
+    }
+
+    /** */
+    private void doTestNodeJoinsWithNoClassLoaderForContinuousQuery(boolean server) throws Exception {
         setExternalLoader = true;
         Ignite ignite0 = startGrid(1);
 
         executeContinuousQuery(ignite0.cache(DEFAULT_CACHE_NAME));
 
-        ListeningTestLogger listeningLogger = new ListeningTestLogger();
+        ListeningTestLogger listeningLog = new ListeningTestLogger();
 
-        log = listeningLogger;
+        log = listeningLog;
 
-        LogListener lsnr = LogListener.matches(logStr ->
-            logStr.contains("class org.apache.ignite.IgniteCheckedException: " +
-                "Failed to find class with given class loader for unmarshalling")
-                || logStr.contains("Failed to unmarshal continuous routine handler"
-            )).build();
+        LogListener lsnr1 = LogListener.matches("Failed to initialize a continuous query").build();
+        LogListener lsnr2 = LogListener.matches("ClassNotFoundException: " + EXT_FILTER_CLASS).build();
 
-        listeningLogger.registerListener(lsnr);
+        listeningLog.registerListener(lsnr1);
+        listeningLog.registerListener(lsnr2);
 
         setExternalLoader = false;
 
-        GridTestUtils.assertThrows(log, () -> startGrid(2), IgniteCheckedException.class, "Failed to start");
+        if (server) {
+            assertThrowsWithCause(() -> startGrid(2), ClassNotFoundException.class);
 
-        assertTrue(lsnr.check());
+            assertTrue(lsnr1.check());
+            assertTrue(lsnr2.check());
+        }
+        else {
+            startClientGrid(2);
+
+            /**
+             * Client successfuly starts because continous query isn't actually deployed on a client. It is filtered out
+             * by {@link AttributeNodeFilter} with {@link IgniteNodeAttributes#ATTR_CLIENT_MODE}.
+             **/
+            assertFalse(lsnr1.check());
+            assertFalse(lsnr2.check());
+        }
     }
 
     /**
@@ -259,10 +262,10 @@ public class ContinuousQueryRemoteFilterMissingInClassPathSelfTest extends GridC
 
         qry.setLocalListener(
             new CacheEntryUpdatedListener<Integer, String>() {
-                @Override public void onUpdated(Iterable<CacheEntryEvent<? extends Integer, ? extends String>> events)
+                @Override public void onUpdated(Iterable<CacheEntryEvent<? extends Integer, ? extends String>> evts)
                     throws CacheEntryListenerException {
-                    for (CacheEntryEvent<? extends Integer, ? extends String> event : events)
-                        System.out.println("Key = " + event.getKey() + ", Value = " + event.getValue());
+                    for (CacheEntryEvent<? extends Integer, ? extends String> evt : evts)
+                        System.out.println("Key = " + evt.getKey() + ", Value = " + evt.getValue());
                 }
             }
         );

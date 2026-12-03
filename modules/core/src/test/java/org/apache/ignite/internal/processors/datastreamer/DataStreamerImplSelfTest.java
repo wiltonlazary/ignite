@@ -20,9 +20,12 @@ package org.apache.ignite.internal.processors.datastreamer;
 import java.io.StringWriter;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
@@ -32,14 +35,18 @@ import java.util.concurrent.atomic.AtomicReference;
 import javax.cache.CacheException;
 import org.apache.ignite.Ignite;
 import org.apache.ignite.IgniteCache;
+import org.apache.ignite.IgniteCheckedException;
 import org.apache.ignite.IgniteDataStreamer;
 import org.apache.ignite.IgniteException;
+import org.apache.ignite.IgniteLogger;
 import org.apache.ignite.cache.CacheServerNotFoundException;
 import org.apache.ignite.cluster.ClusterNode;
 import org.apache.ignite.configuration.CacheConfiguration;
 import org.apache.ignite.configuration.IgniteConfiguration;
+import org.apache.ignite.internal.GridTopicMessage;
 import org.apache.ignite.internal.IgniteEx;
 import org.apache.ignite.internal.IgniteInternalFuture;
+import org.apache.ignite.internal.managers.communication.CommunicationMarshalling;
 import org.apache.ignite.internal.managers.communication.GridIoMessage;
 import org.apache.ignite.internal.processors.affinity.AffinityTopologyVersion;
 import org.apache.ignite.internal.util.typedef.F;
@@ -50,17 +57,20 @@ import org.apache.ignite.lang.IgniteFuture;
 import org.apache.ignite.lang.IgniteInClosure;
 import org.apache.ignite.plugin.extensions.communication.Message;
 import org.apache.ignite.spi.communication.tcp.TcpCommunicationSpi;
+import org.apache.ignite.stream.StreamReceiver;
 import org.apache.ignite.testframework.GridTestUtils;
+import org.apache.ignite.testframework.ListeningTestLogger;
+import org.apache.ignite.testframework.LogListener;
 import org.apache.ignite.testframework.junits.common.GridCommonAbstractTest;
-import org.apache.log4j.Appender;
-import org.apache.log4j.Logger;
-import org.apache.log4j.SimpleLayout;
-import org.apache.log4j.WriterAppender;
+import org.apache.logging.log4j.core.appender.WriterAppender;
 import org.junit.Ignore;
 import org.junit.Test;
 
 import static org.apache.ignite.cache.CacheMode.PARTITIONED;
 import static org.apache.ignite.cache.CacheWriteSynchronizationMode.FULL_SYNC;
+import static org.apache.ignite.testframework.junits.logger.GridTestLog4jLogger.addRootLoggerAppender;
+import static org.apache.ignite.testframework.junits.logger.GridTestLog4jLogger.removeRootLoggerAppender;
+import static org.apache.logging.log4j.Level.ALL;
 
 /**
  * Tests for {@code IgniteDataStreamerImpl}.
@@ -81,11 +91,18 @@ public class DataStreamerImplSelfTest extends GridCommonAbstractTest {
     /** Indicates whether we need to make the topology stale */
     private static boolean needStaleTop = false;
 
+    /** Distinct updaters sent since the current test started: the serialized bytes, or the built-in constant. */
+    private static final Set<Object> SENT_UPDATERS = Collections.synchronizedSet(new HashSet<>());
+
     /** {@inheritDoc} */
     @Override protected void afterTest() throws Exception {
         super.afterTest();
 
         stopAllGrids();
+
+        // Unbinds the log listeners from single static log instance.
+        U.<AtomicReference<IgniteLogger>>field(DataStreamerImpl.class, "logRef").set(null);
+        GridTestUtils.setFieldValue(null, DataStreamerImpl.class, "log", null);
     }
 
     /** {@inheritDoc} */
@@ -129,6 +146,160 @@ public class DataStreamerImplSelfTest extends GridCommonAbstractTest {
 
         for (IgniteFuture fut : futures)
             assertTrue(fut.isDone());
+    }
+
+    /**
+     * The receiver does not change between batches, so it is marshalled once: every request carries the very bytes
+     * produced for the first one.
+     *
+     * @throws Exception If failed.
+     */
+    @Test
+    public void testReceiverMarshalledOncePerStreamer() throws Exception {
+        startGridsAndStream(new TestReceiver());
+
+        assertEquals("The receiver was marshalled more than once", 1, SENT_UPDATERS.size());
+
+        assertTrue("A custom receiver must be sent, not named", F.first(SENT_UPDATERS) instanceof byte[]);
+    }
+
+    /**
+     * Every built-in updater is sent as a name rather than as a copy, and the data still lands.
+     *
+     * @throws Exception If failed.
+     */
+    @Test
+    public void testBuiltInUpdaterIsNotSent() throws Exception {
+        for (DataStreamerBuiltInUpdater builtIn : DataStreamerBuiltInUpdater.values()) {
+            startGridsAndStream(builtIn.updater());
+
+            assertEquals("Expected " + builtIn + " to be sent as a name", Collections.singleton(builtIn),
+                SENT_UPDATERS);
+
+            IgniteCache<Object, Object> cache = grid(1).cache(DEFAULT_CACHE_NAME);
+
+            for (int i = 0; i < KEYS_COUNT; i++)
+                assertEquals(i, cache.get(i));
+
+            stopAllGrids();
+        }
+    }
+
+    /**
+     * Starts two nodes and streams {@link #KEYS_COUNT} entries from the first one, a request per entry, collecting
+     * the updaters they carry, custom or built-in. Waits for the partition map first: until it is ready every
+     * partition is primary here, and a streamer that overwrites sends nothing to the remote node.
+     *
+     * @param rcvr Receiver to stream with.
+     * @throws Exception If failed.
+     */
+    @SuppressWarnings("unchecked")
+    private void startGridsAndStream(StreamReceiver<?, ?> rcvr) throws Exception {
+        cnt = 0;
+
+        startGrids(2);
+
+        awaitPartitionMapExchange();
+
+        SENT_UPDATERS.clear();
+
+        try (IgniteDataStreamer<Object, Object> ldr = grid(0).dataStreamer(DEFAULT_CACHE_NAME)) {
+            ldr.receiver((StreamReceiver<Object, Object>)rcvr);
+
+            ldr.perNodeBufferSize(1);
+
+            for (int i = 0; i < KEYS_COUNT; i++)
+                ldr.addData(i, i);
+        }
+    }
+
+    /**
+     * Test inconsistency log warning of the streamer. Default receiver goes first and is set again after a consistent
+     * receiver. The warning must appear only once.
+     *
+     * @throws Exception If failed.
+     */
+    @Test
+    public void testInconsistencyWarningDefaultReceiverFirst() throws Exception {
+        doTestInconsistencyWarning(true, null, DataStreamerCacheUpdaters.batched(), null);
+    }
+
+    /**
+     * Test inconsistency log warning of the streamer when default receiver that is set after a consistent receiver. The
+     * warning must appear only once.
+     *
+     * @throws Exception If failed.
+     */
+    @Test
+    public void testInconsistencyWarningDefaultReceiverFollows() throws Exception {
+        doTestInconsistencyWarning(true, DataStreamerCacheUpdaters.batched(), null,
+            DataStreamerCacheUpdaters.individual(), null);
+    }
+
+    /**
+     * Test inconsistency log warning of the streamer. Must not appear with consistent receivers.
+     *
+     * @throws Exception If failed.
+     */
+    @Test
+    public void testInconsistencyWarningOtherReceivers() throws Exception {
+        doTestInconsistencyWarning(false, DataStreamerCacheUpdaters.batched(),
+            DataStreamerCacheUpdaters.individual(), DataStreamerCacheUpdaters.batchedSorted());
+    }
+
+    /**
+     * Test inconsistency log warning of the streamer.
+     *
+     * @param mustWarn  {@code True}, if just one warning expected. {@code False} if no warning expected at all.
+     * @param receivers The streamer receivers to load with the same streamer instance. Must not be empty. {@code Null}
+     *        for the default receiver.
+     * @throws Exception If failed.
+     */
+    private void doTestInconsistencyWarning(boolean mustWarn,
+        StreamReceiver<Integer, Integer>... receivers) throws Exception {
+        assert receivers.length > 0;
+
+        LogListener lsnr = LogListener.matches(DataStreamerImpl.WRN_INCONSISTENT_UPDATES)
+            .times(mustWarn ? 1 : 0).build();
+
+        startGrids(2);
+
+        IgniteConfiguration cfg = getConfiguration(getTestIgniteInstanceName(G.allGrids().size()));
+
+        ListeningTestLogger log = new ListeningTestLogger(cfg.getGridLogger());
+        log.registerListener(lsnr);
+        cfg.setGridLogger(log);
+
+        IgniteEx ldr = startClientGrid(cfg);
+
+        CacheConfiguration<?, ?> ccfg = defaultCacheConfiguration();
+        ldr.getOrCreateCache(ccfg);
+
+        try (IgniteDataStreamer<Integer, Integer> ds = ldr.dataStreamer(ccfg.getName())) {
+            for (StreamReceiver<Integer, Integer> rcvr : receivers) {
+                // Resets default receiver.
+                if (rcvr == null)
+                    ds.allowOverwrite(false);
+                else
+                    ds.receiver(rcvr);
+
+                // Put some amount of data.
+                AtomicInteger loadCnt = new AtomicInteger(KEYS_COUNT);
+
+                GridTestUtils.runMultiThreaded(() -> {
+                    int v;
+
+                    while (loadCnt.get() > 0) {
+                        v = loadCnt.getAndDecrement();
+
+                        if (v >= 0)
+                            ds.addData(v, v);
+                    }
+                }, 3, "testDsLoader");
+            }
+        }
+
+        assertTrue(lsnr.check());
     }
 
     /**
@@ -334,10 +505,10 @@ public class DataStreamerImplSelfTest extends GridCommonAbstractTest {
 
         if (e != null) {
             if (e instanceof Error)
-                throw (Error) e;
+                throw (Error)e;
 
             if (e instanceof RuntimeException)
-                throw (RuntimeException) e;
+                throw (RuntimeException)e;
 
             throw new RuntimeException(e);
         }
@@ -409,10 +580,10 @@ public class DataStreamerImplSelfTest extends GridCommonAbstractTest {
 
         if (e != null) {
             if (e instanceof Error)
-                throw (Error) e;
+                throw (Error)e;
 
             if (e instanceof RuntimeException)
-                throw (RuntimeException) e;
+                throw (RuntimeException)e;
 
             throw new RuntimeException(e);
         }
@@ -437,9 +608,12 @@ public class DataStreamerImplSelfTest extends GridCommonAbstractTest {
         cnt = 0;
 
         StringWriter logWriter = new StringWriter();
-        Appender logAppender = new WriterAppender(new SimpleLayout(), logWriter);
+        String appName = "test-string-writer";
 
-        Logger.getRootLogger().addAppender(logAppender);
+        addRootLoggerAppender(ALL, WriterAppender.newBuilder()
+            .setName(appName)
+            .setTarget(logWriter)
+            .build());
 
         startGrids(MAX_CACHE_COUNT - 1); // cache-enabled nodes
 
@@ -449,14 +623,13 @@ public class DataStreamerImplSelfTest extends GridCommonAbstractTest {
             needStaleTop = true; // simulate stale topology for the next action
 
             streamer.addData(KEY, VAL);
-        } finally {
+        }
+        finally {
             needStaleTop = false;
 
             logWriter.flush();
 
-            Logger.getRootLogger().removeAppender(logAppender);
-
-            logAppender.close();
+            removeRootLoggerAppender(appName);
         }
 
         assertFalse(logWriter.toString().contains("DataStreamer will retry data transfer at stable topology"));
@@ -562,12 +735,33 @@ public class DataStreamerImplSelfTest extends GridCommonAbstractTest {
         return cacheCfg;
     }
 
+    /** A custom receiver: unlike the built-in ones, it is sent with the requests. */
+    private static class TestReceiver implements StreamReceiver<Object, Object> {
+        /** */
+        private static final long serialVersionUID = 0L;
+
+        /** {@inheritDoc} */
+        @Override public void receive(IgniteCache<Object, Object> cache, Collection<Map.Entry<Object, Object>> entries) {
+            for (Map.Entry<Object, Object> e : entries)
+                cache.put(e.getKey(), e.getValue());
+        }
+    }
+
     /**
      * Simulate stale (not up-to-date) topology
      */
     private static class StaleTopologyCommunicationSpi extends TcpCommunicationSpi {
         /** {@inheritDoc} */
         @Override public void sendMessage(ClusterNode node, Message msg, IgniteInClosure<IgniteException> ackC) {
+            Message sentMsg = msg instanceof GridIoMessage ? ((GridIoMessage)msg).message() : null;
+
+            // Already marshalled at this point.
+            if (sentMsg instanceof DataStreamerRequest) {
+                DataStreamerReceiverMessage updaterMsg = ((DataStreamerRequest)sentMsg).updaterMsg;
+
+                SENT_UPDATERS.add(updaterMsg.customUpdater() ? updaterMsg.rcvrBytes : updaterMsg.builtIn);
+            }
+
             // Send stale topology only in the first request to avoid indefinitely getting failures.
             if (needStaleTop) {
                 if (msg instanceof GridIoMessage) {
@@ -588,31 +782,35 @@ public class DataStreamerImplSelfTest extends GridCommonAbstractTest {
 
                         appMsg = new DataStreamerRequest(
                             req.requestId(),
-                            req.responseTopicBytes(),
+                            req.resTopicId,
                             req.cacheName(),
-                            req.updaterBytes(),
+                            req.updaterMsg,
                             req.entries(),
                             req.ignoreDeploymentOwnership(),
                             req.skipStore(),
                             req.keepBinary(),
-                            req.deploymentMode(),
+                            req.deploymentInfo(),
                             req.sampleClassName(),
-                            req.userVersion(),
-                            req.participants(),
-                            req.classLoaderId(),
                             req.forceLocalDeployment(),
                             staleTop,
                             -1);
 
                         msg = new GridIoMessage(
                             GridTestUtils.<Byte>getFieldValue(ioMsg, "plc"),
-                            GridTestUtils.getFieldValue(ioMsg, "topic"),
-                            GridTestUtils.<Integer>getFieldValue(ioMsg, "topicOrd"),
+                            GridTopicMessage.topic(GridTestUtils.getFieldValue(ioMsg, "topicMsg")),
                             appMsg,
                             GridTestUtils.<Boolean>getFieldValue(ioMsg, "ordered"),
                             ioMsg.timeout(),
-                            ioMsg.skipOnTimeout()
+                            ioMsg.skipOnTimeout(),
+                            null
                         );
+
+                        try {
+                            CommunicationMarshalling.marshal(msg, ((IgniteEx)ignite).context(), null);
+                        }
+                        catch (IgniteCheckedException e) {
+                            throw new RuntimeException(e);
+                        }
 
                         needStaleTop = false;
                     }

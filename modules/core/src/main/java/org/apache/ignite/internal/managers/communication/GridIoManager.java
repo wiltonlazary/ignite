@@ -31,10 +31,8 @@ import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.nio.channels.Channel;
 import java.nio.channels.FileChannel;
-import java.nio.channels.ReadableByteChannel;
 import java.nio.channels.SocketChannel;
 import java.nio.channels.WritableByteChannel;
-import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -42,28 +40,21 @@ import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
-import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
+import java.util.Objects;
 import java.util.Queue;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.BrokenBarrierException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ConcurrentMap;
-import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.atomic.AtomicReference;
-import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantLock;
@@ -77,12 +68,11 @@ import org.apache.ignite.cluster.ClusterNode;
 import org.apache.ignite.configuration.IgniteConfiguration;
 import org.apache.ignite.events.DiscoveryEvent;
 import org.apache.ignite.events.Event;
+import org.apache.ignite.internal.DeferredUnmarshalMessage;
 import org.apache.ignite.internal.GridKernalContext;
 import org.apache.ignite.internal.GridTopic;
 import org.apache.ignite.internal.IgniteClientDisconnectedCheckedException;
-import org.apache.ignite.internal.IgniteComponentType;
 import org.apache.ignite.internal.IgniteDeploymentCheckedException;
-import org.apache.ignite.internal.IgniteFeatures;
 import org.apache.ignite.internal.IgniteInternalFuture;
 import org.apache.ignite.internal.IgniteKernal;
 import org.apache.ignite.internal.NodeStoppingException;
@@ -94,26 +84,16 @@ import org.apache.ignite.internal.managers.deployment.GridDeployment;
 import org.apache.ignite.internal.managers.discovery.CustomEventListener;
 import org.apache.ignite.internal.managers.eventstorage.GridEventStorageManager;
 import org.apache.ignite.internal.managers.eventstorage.GridLocalEventListener;
-import org.apache.ignite.internal.processors.cache.mvcc.msg.MvccMessage;
 import org.apache.ignite.internal.processors.cache.persistence.file.FileIO;
 import org.apache.ignite.internal.processors.cache.persistence.file.FileIOFactory;
 import org.apache.ignite.internal.processors.cache.persistence.file.RandomAccessFileIO;
 import org.apache.ignite.internal.processors.cache.persistence.file.RandomAccessFileIOFactory;
-import org.apache.ignite.internal.processors.metric.MetricRegistry;
 import org.apache.ignite.internal.processors.platform.message.PlatformMessageFilter;
 import org.apache.ignite.internal.processors.pool.PoolProcessor;
-import org.apache.ignite.internal.processors.security.OperationSecurityContext;
 import org.apache.ignite.internal.processors.timeout.GridTimeoutObject;
-import org.apache.ignite.internal.processors.tracing.MTC;
-import org.apache.ignite.internal.processors.tracing.MTC.TraceSurroundings;
-import org.apache.ignite.internal.processors.tracing.Span;
-import org.apache.ignite.internal.processors.tracing.SpanTags;
+import org.apache.ignite.internal.thread.context.Scope;
 import org.apache.ignite.internal.util.GridBoundedConcurrentLinkedHashSet;
-import org.apache.ignite.internal.util.IgniteUtils;
 import org.apache.ignite.internal.util.StripedCompositeReadWriteLock;
-import org.apache.ignite.internal.util.future.GridFinishedFuture;
-import org.apache.ignite.internal.util.future.GridFutureAdapter;
-import org.apache.ignite.internal.util.lang.IgnitePair;
 import org.apache.ignite.internal.util.tostring.GridToStringExclude;
 import org.apache.ignite.internal.util.tostring.GridToStringInclude;
 import org.apache.ignite.internal.util.typedef.F;
@@ -128,6 +108,7 @@ import org.apache.ignite.lang.IgniteInClosure;
 import org.apache.ignite.lang.IgniteRunnable;
 import org.apache.ignite.lang.IgniteUuid;
 import org.apache.ignite.marshaller.Marshaller;
+import org.apache.ignite.metric.MetricRegistry;
 import org.apache.ignite.plugin.extensions.communication.Message;
 import org.apache.ignite.plugin.extensions.communication.MessageFactory;
 import org.apache.ignite.plugin.extensions.communication.MessageFormatter;
@@ -141,20 +122,17 @@ import org.apache.ignite.spi.communication.tcp.internal.CommunicationListenerEx;
 import org.apache.ignite.spi.communication.tcp.internal.ConnectionRequestor;
 import org.apache.ignite.spi.communication.tcp.internal.TcpConnectionRequestDiscoveryMessage;
 import org.apache.ignite.spi.communication.tcp.internal.TcpInverseConnectionResponseMessage;
-import org.apache.ignite.thread.IgniteThreadFactory;
-import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 import static org.apache.ignite.events.EventType.EVT_NODE_FAILED;
 import static org.apache.ignite.events.EventType.EVT_NODE_JOINED;
 import static org.apache.ignite.events.EventType.EVT_NODE_LEFT;
-import static org.apache.ignite.internal.GridTopic.TOPIC_CACHE_COORDINATOR;
 import static org.apache.ignite.internal.GridTopic.TOPIC_COMM_SYSTEM;
 import static org.apache.ignite.internal.GridTopic.TOPIC_COMM_USER;
 import static org.apache.ignite.internal.GridTopic.TOPIC_IO_TEST;
-import static org.apache.ignite.internal.IgniteFeatures.CHANNEL_COMMUNICATION;
-import static org.apache.ignite.internal.IgniteFeatures.nodeSupports;
+import static org.apache.ignite.internal.StripedMessage.NO_STRIPE;
 import static org.apache.ignite.internal.managers.communication.GridIoPolicy.AFFINITY_POOL;
+import static org.apache.ignite.internal.managers.communication.GridIoPolicy.CALLER_THREAD;
 import static org.apache.ignite.internal.managers.communication.GridIoPolicy.DATA_STREAMER_POOL;
 import static org.apache.ignite.internal.managers.communication.GridIoPolicy.IDX_POOL;
 import static org.apache.ignite.internal.managers.communication.GridIoPolicy.MANAGEMENT_POOL;
@@ -167,10 +145,9 @@ import static org.apache.ignite.internal.managers.communication.GridIoPolicy.SYS
 import static org.apache.ignite.internal.managers.communication.GridIoPolicy.UTILITY_CACHE_POOL;
 import static org.apache.ignite.internal.managers.communication.GridIoPolicy.isReservedGridIoPolicy;
 import static org.apache.ignite.internal.processors.metric.impl.MetricUtils.metricName;
-import static org.apache.ignite.internal.processors.tracing.MTC.support;
-import static org.apache.ignite.internal.processors.tracing.SpanType.COMMUNICATION_ORDERED_PROCESS;
-import static org.apache.ignite.internal.processors.tracing.SpanType.COMMUNICATION_REGULAR_PROCESS;
-import static org.apache.ignite.internal.processors.tracing.messages.TraceableMessagesTable.traceName;
+import static org.apache.ignite.internal.thread.pool.IgniteThreadPoolExecutor.newCachedThreadPool;
+import static org.apache.ignite.internal.util.lang.ClusterNodeFunc.localNode;
+import static org.apache.ignite.internal.util.lang.ClusterNodeFunc.remoteNodes;
 import static org.apache.ignite.internal.util.nio.GridNioBackPressureControl.threadProcessingMessage;
 import static org.apache.ignite.spi.communication.tcp.TcpCommunicationSpi.ATTR_PAIRED_CONN;
 import static org.jsr166.ConcurrentLinkedHashMap.QueuePolicy.PER_SEGMENT_Q_OPTIMIZED_RMV;
@@ -212,10 +189,7 @@ import static org.jsr166.ConcurrentLinkedHashMap.QueuePolicy.PER_SEGMENT_Q_OPTIM
  * <h3>File-based communication</h3>
  * <p>
  * Sending or receiving binary data (represented by a <em>File</em>) over a <em>SocketChannel</em> is only
- * possible when the build-in {@link TcpCommunicationSpi} implementation of Communication SPI is used and
- * both local and remote nodes are {@link IgniteFeatures#CHANNEL_COMMUNICATION CHANNEL_COMMUNICATION} feature
- * support. To ensue that the remote node satisfies all conditions the {@link #fileTransmissionSupported(ClusterNode)}
- * method must be called prior to data sending.
+ * possible when the build-in {@link TcpCommunicationSpi} implementation of Communication SPI is used.
  * <p>
  * It is possible to receive a set of files on a particular topic (any of {@link GridTopic}) on the remote node.
  * A transmission handler for desired topic must be registered prior to opening transmission sender to it.
@@ -239,7 +213,7 @@ import static org.jsr166.ConcurrentLinkedHashMap.QueuePolicy.PER_SEGMENT_Q_OPTIM
  * @see IgniteMessaging
  * @see TransmissionHandler
  */
-public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializable>> {
+public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Object>> {
     /** Io communication metrics registry name. */
     public static final String COMM_METRICS = metricName("io", "communication");
 
@@ -258,17 +232,8 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
     /** Received bytes count metric name. */
     public static final String RCVD_BYTES_CNT = "ReceivedBytesCount";
 
-    /** Empty array of message factories. */
-    public static final MessageFactory[] EMPTY = {};
-
     /** Max closed topics to store. */
     public static final int MAX_CLOSED_TOPICS = 10240;
-
-    /** Direct protocol version attribute name. */
-    public static final String DIRECT_PROTO_VER_ATTR = "comm.direct.proto.ver";
-
-    /** Direct protocol version. */
-    public static final byte DIRECT_PROTO_VER = 3;
 
     /** Current IO policy. */
     private static final ThreadLocal<Byte> CUR_PLC = new ThreadLocal<>();
@@ -341,7 +306,7 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
     private final ConcurrentMap<UUID, Deque<DelayedMessage>> waitMap = new ConcurrentHashMap<>();
 
     /** Communication message listener. */
-    private CommunicationListenerEx<Serializable> commLsnr;
+    private CommunicationListenerEx<Object> commLsnr;
 
     /** Grid marshaller. */
     private final Marshaller marsh;
@@ -362,19 +327,10 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
             PER_SEGMENT_Q_OPTIMIZED_RMV);
 
     /** */
-    private MessageFactory msgFactory;
-
-    /** */
     private MessageFormatter formatter;
 
     /** Stopping flag. */
     private volatile boolean stopping;
-
-    /** */
-    private final AtomicReference<ConcurrentHashMap<Long, IoTestFuture>> ioTestMap = new AtomicReference<>();
-
-    /** */
-    private final AtomicLong ioTestId = new AtomicLong();
 
     /** */
     private final TcpCommunicationInverseConnectionHandler invConnHandler = new TcpCommunicationInverseConnectionHandler();
@@ -382,10 +338,12 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
     /** No-op runnable. */
     private static final IgniteRunnable NOOP = () -> {};
 
+    /** */
+    private IoTestHandler ioTestHnd;
+
     /**
      * @param ctx Grid kernal context.
      */
-    @SuppressWarnings("deprecation")
     public GridIoManager(GridKernalContext ctx) {
         super(ctx, ctx.config().getCommunicationSpi());
 
@@ -395,7 +353,7 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
 
         locNodeId = ctx.localNodeId();
 
-        marsh = ctx.config().getMarshaller();
+        marsh = ctx.marshaller();
 
         synchronized (sysLsnrsMux) {
             sysLsnrs = new GridMessageListener[GridTopic.values().length];
@@ -409,9 +367,9 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
      * @return Message factory.
      */
     public MessageFactory messageFactory() {
-        assert msgFactory != null;
+        assert ctx.messageFactory() != null;
 
-        return msgFactory;
+        return ctx.messageFactory();
     }
 
     /**
@@ -432,8 +390,6 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
 
     /** {@inheritDoc} */
     @Override public void start() throws IgniteCheckedException {
-        ctx.addNodeAttribute(DIRECT_PROTO_VER_ATTR, DIRECT_PROTO_VER);
-
         MessageFormatter[] formatterExt = ctx.plugins().extensions(MessageFormatter.class);
 
         if (formatterExt != null && formatterExt.length > 0) {
@@ -445,43 +401,17 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
         }
         else {
             formatter = new MessageFormatter() {
-                @Override public MessageWriter writer(UUID rmtNodeId) throws IgniteCheckedException {
-                    assert rmtNodeId != null;
-
-                    return new DirectMessageWriter(U.directProtocolVersion(ctx, rmtNodeId));
+                @Override public MessageWriter writer(MessageFactory msgFactory) {
+                    return new DirectMessageWriter(msgFactory, ctx.config().getNetworkCompressionLevel());
                 }
 
-                @Override public MessageReader reader(UUID rmtNodeId, MessageFactory msgFactory)
-                    throws IgniteCheckedException {
-
-                    return new DirectMessageReader(msgFactory,
-                        rmtNodeId != null ? U.directProtocolVersion(ctx, rmtNodeId) : DIRECT_PROTO_VER);
+                @Override public MessageReader reader(MessageFactory msgFactory) {
+                    return new DirectMessageReader(msgFactory, ctx.cacheObjects());
                 }
             };
         }
 
-        MessageFactory[] msgs = ctx.plugins().extensions(MessageFactory.class);
-
-        if (msgs == null)
-            msgs = EMPTY;
-
-        List<MessageFactory> compMsgs = new ArrayList<>();
-
-        compMsgs.add(new GridIoMessageFactory());
-
-        for (IgniteComponentType compType : IgniteComponentType.values()) {
-            MessageFactory f = compType.messageFactory();
-
-            if (f != null)
-                compMsgs.add(f);
-        }
-
-        if (!compMsgs.isEmpty())
-            msgs = F.concat(msgs, compMsgs.toArray(new MessageFactory[compMsgs.size()]));
-
-        msgFactory = new IgniteMessageFactoryImpl(msgs);
-
-        CommunicationSpi<Serializable> spi = getSpi();
+        CommunicationSpi<Object> spi = getSpi();
 
         if ((CommunicationSpi<?>)spi instanceof TcpCommunicationSpi)
             getTcpCommunicationSpi().setConnectionRequestor(invConnHandler);
@@ -502,10 +432,14 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
 
         ioMetric.register(RCVD_BYTES_CNT, spi::getReceivedBytesCount, "Received bytes count.");
 
-        getSpi().setListener(commLsnr = new CommunicationListenerEx<Serializable>() {
-            @Override public void onMessage(UUID nodeId, Serializable msg, IgniteRunnable msgC) {
+        getSpi().setListener(commLsnr = new CommunicationListenerEx<>() {
+            @Override public void onMessage(UUID nodeId, Object msg, IgniteRunnable msgC) {
                 try {
-                    onMessage0(nodeId, (GridIoMessage)msg, msgC);
+                    GridIoMessage msg0 = (GridIoMessage)msg;
+
+                    try (Scope ignored = ctx.distributedOperationContext().restoreSnapshot(msg0.opCtxSnp)) {
+                        onMessage0(nodeId, msg0, msgC);
+                    }
                 }
                 catch (ClassCastException ignored) {
                     U.error(log, "Communication manager received message of unknown type (will ignore): " +
@@ -519,7 +453,7 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
                     lsnr.onNodeDisconnected(nodeId);
             }
 
-            @Override public void onChannelOpened(UUID rmtNodeId, Serializable initMsg, Channel channel) {
+            @Override public void onChannelOpened(UUID rmtNodeId, Object initMsg, Channel channel) {
                 try {
                     onChannelOpened0(rmtNodeId, (GridIoMessage)initMsg, channel);
                 }
@@ -534,44 +468,7 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
         if (log.isDebugEnabled())
             log.debug(startInfo());
 
-        addMessageListener(GridTopic.TOPIC_IO_TEST, new GridMessageListener() {
-            @Override public void onMessage(UUID nodeId, Object msg, byte plc) {
-                ClusterNode node = ctx.discovery().node(nodeId);
-
-                if (node == null)
-                    return;
-
-                IgniteIoTestMessage msg0 = (IgniteIoTestMessage)msg;
-
-                msg0.senderNodeId(nodeId);
-
-                if (msg0.request()) {
-                    IgniteIoTestMessage res = new IgniteIoTestMessage(msg0.id(), false, null);
-
-                    res.flags(msg0.flags());
-                    res.onRequestProcessed();
-
-                    res.copyDataFromRequest(msg0);
-
-                    try {
-                        sendToGridTopic(node, GridTopic.TOPIC_IO_TEST, res, GridIoPolicy.SYSTEM_POOL);
-                    }
-                    catch (IgniteCheckedException e) {
-                        U.error(log, "Failed to send IO test response [msg=" + msg0 + "]", e);
-                    }
-                }
-                else {
-                    IoTestFuture fut = ioTestMap().get(msg0.id());
-
-                    msg0.onResponseProcessed();
-
-                    if (fut == null)
-                        U.warn(log, "Failed to find IO test future [msg=" + msg0 + ']');
-                    else
-                        fut.onResponse(msg0);
-                }
-            }
-        });
+        ioTestHnd = new IoTestHandler(ctx);
     }
 
     /** {@inheritDoc} */
@@ -581,359 +478,7 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
         return super.onReconnected(clusterRestarted);
     }
 
-    /**
-     * @param nodes Nodes.
-     * @param payload Payload.
-     * @param procFromNioThread If {@code true} message is processed from NIO thread.
-     * @return Response future.
-     */
-    public IgniteInternalFuture sendIoTest(List<ClusterNode> nodes, byte[] payload, boolean procFromNioThread) {
-        long id = ioTestId.getAndIncrement();
-
-        IoTestFuture fut = new IoTestFuture(id, nodes.size());
-
-        IgniteIoTestMessage msg = new IgniteIoTestMessage(id, true, payload);
-
-        msg.processFromNioThread(procFromNioThread);
-
-        ioTestMap().put(id, fut);
-
-        for (int i = 0; i < nodes.size(); i++) {
-            ClusterNode node = nodes.get(i);
-
-            try {
-                sendToGridTopic(node, GridTopic.TOPIC_IO_TEST, msg, GridIoPolicy.SYSTEM_POOL);
-            }
-            catch (IgniteCheckedException e) {
-                ioTestMap().remove(msg.id());
-
-                return new GridFinishedFuture(e);
-            }
-        }
-
-        return fut;
-    }
-
-    /**
-     * @param node Node.
-     * @param payload Payload.
-     * @param procFromNioThread If {@code true} message is processed from NIO thread.
-     * @return Response future.
-     */
-    public IgniteInternalFuture<List<IgniteIoTestMessage>> sendIoTest(
-        ClusterNode node,
-        byte[] payload,
-        boolean procFromNioThread
-    ) {
-        long id = ioTestId.getAndIncrement();
-
-        IoTestFuture fut = new IoTestFuture(id, 1);
-
-        IgniteIoTestMessage msg = new IgniteIoTestMessage(id, true, payload);
-
-        msg.processFromNioThread(procFromNioThread);
-
-        ioTestMap().put(id, fut);
-
-        try {
-            sendToGridTopic(node, GridTopic.TOPIC_IO_TEST, msg, GridIoPolicy.SYSTEM_POOL);
-        }
-        catch (IgniteCheckedException e) {
-            ioTestMap().remove(msg.id());
-
-            return new GridFinishedFuture(e);
-        }
-
-        return fut;
-    }
-
-    /**
-     * @return IO test futures map.
-     */
-    private ConcurrentHashMap<Long, IoTestFuture> ioTestMap() {
-        ConcurrentHashMap<Long, IoTestFuture> map = ioTestMap.get();
-
-        if (map == null) {
-            if (!ioTestMap.compareAndSet(null, map = new ConcurrentHashMap<>()))
-                map = ioTestMap.get();
-        }
-
-        return map;
-    }
-
-    /**
-     * @param warmup Warmup duration in milliseconds.
-     * @param duration Test duration in milliseconds.
-     * @param threads Thread count.
-     * @param latencyLimit Max latency in nanoseconds.
-     * @param rangesCnt Ranges count in resulting histogram.
-     * @param payLoadSize Payload size in bytes.
-     * @param procFromNioThread {@code True} to process requests in NIO threads.
-     * @param nodes Nodes participating in test.
-     */
-    public void runIoTest(
-        final long warmup,
-        final long duration,
-        final int threads,
-        final long latencyLimit,
-        final int rangesCnt,
-        final int payLoadSize,
-        final boolean procFromNioThread,
-        final List<ClusterNode> nodes
-    ) {
-        ExecutorService svc = Executors.newFixedThreadPool(threads + 1);
-
-        final AtomicBoolean warmupFinished = new AtomicBoolean();
-        final AtomicBoolean done = new AtomicBoolean();
-        final CyclicBarrier bar = new CyclicBarrier(threads + 1);
-        final LongAdder cnt = new LongAdder();
-        final long sleepDuration = 5000;
-        final byte[] payLoad = new byte[payLoadSize];
-        final Map<UUID, IoTestThreadLocalNodeResults>[] res = new Map[threads];
-
-        boolean failed = true;
-
-        try {
-            svc.execute(new Runnable() {
-                @Override public void run() {
-                    boolean failed = true;
-
-                    try {
-                        bar.await();
-
-                        long start = System.currentTimeMillis();
-
-                        if (log.isInfoEnabled())
-                            log.info("IO test started " +
-                                "[warmup=" + warmup +
-                                ", duration=" + duration +
-                                ", threads=" + threads +
-                                ", latencyLimit=" + latencyLimit +
-                                ", rangesCnt=" + rangesCnt +
-                                ", payLoadSize=" + payLoadSize +
-                                ", procFromNioThreads=" + procFromNioThread + ']'
-                            );
-
-                        for (;;) {
-                            if (!warmupFinished.get() && System.currentTimeMillis() - start > warmup) {
-                                if (log.isInfoEnabled())
-                                    log.info("IO test warmup finished.");
-
-                                warmupFinished.set(true);
-
-                                start = System.currentTimeMillis();
-                            }
-
-                            if (warmupFinished.get() && System.currentTimeMillis() - start > duration) {
-                                if (log.isInfoEnabled())
-                                    log.info("IO test finished, will wait for all threads to finish.");
-
-                                done.set(true);
-
-                                bar.await();
-
-                                failed = false;
-
-                                break;
-                            }
-
-                            if (log.isInfoEnabled())
-                                log.info("IO test [opsCnt/sec=" + (cnt.sumThenReset() * 1000 / sleepDuration) +
-                                    ", warmup=" + !warmupFinished.get() +
-                                    ", elapsed=" + (System.currentTimeMillis() - start) + ']');
-
-                            Thread.sleep(sleepDuration);
-                        }
-
-                        // At this point all threads have finished the test and
-                        // stored data to the resulting array of maps.
-                        // Need to iterate it over and sum values for all threads.
-                        printIoTestResults(res);
-                    }
-                    catch (InterruptedException | BrokenBarrierException e) {
-                        U.error(log, "IO test failed.", e);
-                    }
-                    finally {
-                        if (failed)
-                            bar.reset();
-                    }
-                }
-            });
-
-            for (int i = 0; i < threads; i++) {
-                final int i0 = i;
-
-                res[i] = U.newHashMap(nodes.size());
-
-                svc.execute(new Runnable() {
-                    @Override public void run() {
-                        boolean failed = true;
-                        ThreadLocalRandom rnd = ThreadLocalRandom.current();
-                        int size = nodes.size();
-                        Map<UUID, IoTestThreadLocalNodeResults> res0 = res[i0];
-
-                        try {
-                            boolean warmupFinished0 = false;
-
-                            bar.await();
-
-                            for (;;) {
-                                if (done.get())
-                                    break;
-
-                                if (!warmupFinished0)
-                                    warmupFinished0 = warmupFinished.get();
-
-                                ClusterNode node = nodes.get(rnd.nextInt(size));
-
-                                List<IgniteIoTestMessage> msgs = sendIoTest(node, payLoad, procFromNioThread).get();
-
-                                cnt.increment();
-
-                                for (IgniteIoTestMessage msg : msgs) {
-                                    UUID nodeId = msg.senderNodeId();
-
-                                    assert nodeId != null;
-
-                                    IoTestThreadLocalNodeResults nodeRes = res0.get(nodeId);
-
-                                    if (nodeRes == null)
-                                        res0.put(nodeId,
-                                            nodeRes = new IoTestThreadLocalNodeResults(rangesCnt, latencyLimit));
-
-                                    nodeRes.onResult(msg);
-                                }
-                            }
-
-                            bar.await();
-
-                            failed = false;
-                        }
-                        catch (Exception e) {
-                            U.error(log, "IO test worker thread failed.", e);
-                        }
-                        finally {
-                            if (failed)
-                                bar.reset();
-                        }
-                    }
-                });
-            }
-
-            failed = false;
-        }
-        finally {
-            if (failed)
-                U.shutdownNow(GridIoManager.class, svc, log);
-        }
-    }
-
-    /**
-     * @param rawRes Resulting map.
-     */
-    private void printIoTestResults(
-        Map<UUID, IoTestThreadLocalNodeResults>[] rawRes
-    ) {
-        Map<UUID, IoTestNodeResults> res = new HashMap<>();
-
-        for (Map<UUID, IoTestThreadLocalNodeResults> r : rawRes) {
-            for (Entry<UUID, IoTestThreadLocalNodeResults> e : r.entrySet()) {
-                IoTestNodeResults r0 = res.get(e.getKey());
-
-                if (r0 == null)
-                    res.put(e.getKey(), r0 = new IoTestNodeResults());
-
-                r0.add(e.getValue());
-            }
-        }
-
-        StringBuilder b = new StringBuilder(U.nl())
-            .append("IO test results (round-trip count per each latency bin).")
-            .append(U.nl());
-
-        for (Entry<UUID, IoTestNodeResults> e : res.entrySet()) {
-            ClusterNode node = ctx.discovery().node(e.getKey());
-
-            long binLatencyMcs = e.getValue().binLatencyMcs();
-
-            b.append("Node ID: ").append(e.getKey()).append(" (addrs=")
-                .append(node != null ? node.addresses().toString() : "n/a")
-                .append(", binLatency=").append(binLatencyMcs).append("mcs")
-                .append(')').append(U.nl());
-
-            b.append("Latency bin, mcs | Count exclusive | Percentage exclusive | " +
-                "Count inclusive | Percentage inclusive ").append(U.nl());
-
-            long[] nodeRes = e.getValue().resLatency;
-
-            long sum = 0;
-
-            for (int i = 0; i < nodeRes.length; i++)
-                sum += nodeRes[i];
-
-            long curSum = 0;
-
-            for (int i = 0; i < nodeRes.length; i++) {
-                curSum += nodeRes[i];
-
-                if (i < nodeRes.length - 1)
-                    b.append(String.format("<%11d mcs | %15d | %19.6f%% | %15d | %19.6f%%\n",
-                        (i + 1) * binLatencyMcs,
-                        nodeRes[i], (100.0 * nodeRes[i]) / sum,
-                        curSum, (100.0 * curSum) / sum));
-                else
-                    b.append(String.format(">%11d mcs | %15d | %19.6f%% | %15d | %19.6f%%\n",
-                        i * binLatencyMcs,
-                        nodeRes[i], (100.0 * nodeRes[i]) / sum,
-                        curSum, (100.0 * curSum) / sum));
-            }
-
-            b.append(U.nl()).append("Total latency (ns): ").append(U.nl())
-                .append(String.format("%15d", e.getValue().totalLatency)).append(U.nl());
-
-            b.append(U.nl()).append("Max latencies (ns):").append(U.nl());
-            format(b, e.getValue().maxLatency);
-
-            b.append(U.nl()).append("Max request send queue times (ns):").append(U.nl());
-            format(b, e.getValue().maxReqSendQueueTime);
-
-            b.append(U.nl()).append("Max request receive queue times (ns):").append(U.nl());
-            format(b, e.getValue().maxReqRcvQueueTime);
-
-            b.append(U.nl()).append("Max response send queue times (ns):").append(U.nl());
-            format(b, e.getValue().maxResSendQueueTime);
-
-            b.append(U.nl()).append("Max response receive queue times (ns):").append(U.nl());
-            format(b, e.getValue().maxResRcvQueueTime);
-
-            b.append(U.nl()).append("Max request wire times (millis):").append(U.nl());
-            format(b, e.getValue().maxReqWireTimeMillis);
-
-            b.append(U.nl()).append("Max response wire times (millis):").append(U.nl());
-            format(b, e.getValue().maxResWireTimeMillis);
-
-            b.append(U.nl());
-        }
-
-        if (log.isInfoEnabled())
-            log.info(b.toString());
-    }
-
-    /**
-     * @param b Builder.
-     * @param pairs Pairs to format.
-     */
-    private static void format(StringBuilder b, Collection<IgnitePair<Long>> pairs) {
-        for (IgnitePair<Long> p : pairs) {
-            b.append(String.format("%15d", p.get1()))
-                .append(" ")
-                .append(IgniteUtils.DEBUG_DATE_FMT.format(Instant.ofEpochMilli(p.get2())))
-                .append(U.nl());
-        }
-    }
-
     /** {@inheritDoc} */
-    @SuppressWarnings({"SynchronizationOnLocalVariableOrMethodParameter"})
     @Override public void onKernalStart0() throws IgniteCheckedException {
         discoLsnr = new GridLocalEventListener() {
             @Override public void onEvent(Event evt) {
@@ -970,7 +515,7 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
                                     if (nodeId.equals(e.getValue().rmtNodeId)) {
                                         it.remove();
 
-                                        interruptRecevier(e.getValue(),
+                                        interruptReceiver(e.getValue(),
                                             new ClusterTopologyCheckedException("Remote node left the grid. " +
                                                 "Receiver has been stopped : " + nodeId));
                                     }
@@ -1137,6 +682,9 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
     /** {@inheritDoc} */
     @SuppressWarnings("BusyWait")
     @Override public void onKernalStop0(boolean cancel) {
+        if (ioTestHnd != null)
+            ioTestHnd.stop();
+
         // No more communication messages.
         getSpi().setListener(null);
 
@@ -1179,7 +727,7 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
             }
 
             for (ReceiverContext rctx : rcvs) {
-                interruptRecevier(rctx, new NodeStoppingException("Local node io manager requested to be stopped: "
+                interruptReceiver(rctx, new NodeStoppingException("Local node io manager requested to be stopped: "
                     + ctx.localNodeId()));
             }
         }
@@ -1218,19 +766,24 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
                 return;
             }
 
-            if (initMsg.topic() == null) {
-                int topicOrd = initMsg.topicOrdinal();
-
-                initMsg.topic(topicOrd >= 0 ? GridTopic.fromOrdinal(topicOrd) :
-                    U.unmarshal(marsh, initMsg.topicBytes(), U.resolveClassLoader(ctx.config())));
-            }
-
             byte plc = initMsg.policy();
+
+            // Not a double unmarshal: the @NioField routing header is restored here on the NIO thread, its full
+            // payload below on a pool thread — disjoint fields.
+            CommunicationMarshalling.unmarshalNio(initMsg, ctx);
 
             pools.poolForPolicy(plc).execute(new Runnable() {
                 @Override public void run() {
-                    processOpenedChannel(initMsg.topic(), rmtNodeId, (SessionChannelMessage)initMsg.message(),
-                        (SocketChannel)channel);
+                    try {
+                        CommunicationMarshalling.unmarshal(initMsg, ctx);
+
+                        processOpenedChannel(initMsg.topic(), rmtNodeId, (SessionChannelMessage)initMsg.message(),
+                            (SocketChannel)channel);
+                    }
+                    catch (IgniteCheckedException e) {
+                        U.error(log, "Failed to process channel creation event due to exception " +
+                            "[rmtNodeId=" + rmtNodeId + ", initMsg=" + initMsg + ']', e);
+                    }
                 }
             });
         }
@@ -1265,13 +818,6 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
                 return;
             }
 
-            if (msg.topic() == null) {
-                int topicOrd = msg.topicOrdinal();
-
-                msg.topic(topicOrd >= 0 ? GridTopic.fromOrdinal(topicOrd) :
-                    U.unmarshal(marsh, msg.topicBytes(), U.resolveClassLoader(ctx.config())));
-            }
-
             if (!started) {
                 lock.readLock().lock();
 
@@ -1300,6 +846,10 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
                 }
             }
 
+            // After the delayed-message gate: a replayed message re-enters this method, so its NIO-thread header
+            // unmarshal is kept here to run exactly once.
+            CommunicationMarshalling.unmarshalNio(msg, ctx);
+
             // If message is P2P, then process in P2P service.
             // This is done to avoid extra waiting and potential deadlocks
             // as thread pool may not have any available threads to give.
@@ -1322,14 +872,13 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
                 case QUERY_POOL:
                 case SCHEMA_POOL:
                 case SERVICE_POOL:
-                {
+                case CALLER_THREAD:
                     if (msg.isOrdered())
                         processOrderedMessage(nodeId, msg, plc, msgC);
                     else
                         processRegularMessage(nodeId, msg, plc, msgC);
 
                     break;
-                }
 
                 default:
                     assert plc >= 0 : "Negative policy [plc=" + plc + ", msg=" + msg + ']';
@@ -1367,16 +916,7 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
                 try {
                     threadProcessingMessage(true, msgC);
 
-                    GridMessageListener lsnr = listenerGet0(msg.topic());
-
-                    if (lsnr == null)
-                        return;
-
-                    Object obj = msg.message();
-
-                    assert obj != null;
-
-                    invokeListener(msg.policy(), lsnr, nodeId, obj, secSubjId(msg));
+                    processRegularMessage0(msg, nodeId);
                 }
                 finally {
                     threadProcessingMessage(false, null);
@@ -1411,11 +951,9 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
         final byte plc,
         final IgniteRunnable msgC
     ) throws IgniteCheckedException {
-        Runnable c = new TraceRunnable(ctx.tracing(), COMMUNICATION_REGULAR_PROCESS) {
-            @Override public void execute() {
+        Runnable c = new Runnable() {
+            @Override public void run() {
                 try {
-                    MTC.span().addTag(SpanTags.MESSAGE, () -> traceName(msg));
-
                     threadProcessingMessage(true, msgC);
 
                     processRegularMessage0(msg, nodeId);
@@ -1432,40 +970,16 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
             }
         };
 
-        MTC.span().addLog(() -> "Regular process queued");
+        final int stripeIdx = msg.stripeIdx(); // Store to avoid possible recalculation.
 
-        if (msg.topicOrdinal() == TOPIC_IO_TEST.ordinal()) {
-            IgniteIoTestMessage msg0 = (IgniteIoTestMessage)msg.message();
-
-            if (msg0.processFromNioThread())
-                c.run();
-            else
-                ctx.pools().getStripedExecutorService().execute(-1, c);
-
-            return;
-        }
-        if (msg.topicOrdinal() == TOPIC_CACHE_COORDINATOR.ordinal()) {
-            MvccMessage msg0 = (MvccMessage)msg.message();
-
-            // see IGNITE-8609
-            /*if (msg0.processedFromNioThread())
-                c.run();
-            else*/
-                ctx.pools().getStripedExecutorService().execute(-1, c);
+        if (plc == GridIoPolicy.SYSTEM_POOL && stripeIdx != NO_STRIPE) {
+            ctx.pools().getStripedExecutorService().execute(stripeIdx, c);
 
             return;
         }
 
-        final int part = msg.partition(); // Store partition to avoid possible recalculation.
-
-        if (plc == GridIoPolicy.SYSTEM_POOL && part != GridIoMessage.STRIPE_DISABLED_PART) {
-            ctx.pools().getStripedExecutorService().execute(part, c);
-
-            return;
-        }
-
-        if (plc == GridIoPolicy.DATA_STREAMER_POOL && part != GridIoMessage.STRIPE_DISABLED_PART) {
-            ctx.pools().getDataStreamerExecutorService().execute(part, c);
+        if (plc == GridIoPolicy.DATA_STREAMER_POOL && stripeIdx != NO_STRIPE) {
+            ctx.pools().getDataStreamerExecutorService().execute(stripeIdx, c);
 
             return;
         }
@@ -1473,7 +987,7 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
         if (msg.topicOrdinal() == TOPIC_IO_TEST.ordinal()) {
             IgniteIoTestMessage msg0 = (IgniteIoTestMessage)msg.message();
 
-            if (msg0.processFromNioThread()) {
+            if (msg0.processInNioThread()) {
                 c.run();
 
                 return;
@@ -1521,11 +1035,23 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
         if (lsnr == null)
             return;
 
-        Object obj = msg.message();
+        unmarshalPayload(msg);
 
-        assert obj != null;
+        invokeListener(msg.policy(), lsnr, nodeId, msg.message());
+    }
 
-        invokeListener(msg.policy(), lsnr, nodeId, obj, secSubjId(msg));
+    /** */
+    // TODO IGNITE-28950: the regular path drops the message without a trace, unlike the ordered one.
+    private void unmarshalPayload(GridIoMessage msg) {
+        if (msg.message() instanceof DeferredUnmarshalMessage)
+            return;
+
+        try {
+            CommunicationMarshalling.unmarshal(msg.message(), ctx);
+        }
+        catch (IgniteCheckedException e) {
+            throw new IgniteException("Failed to unmarshal message payload", e);
+        }
     }
 
     /**
@@ -1835,8 +1361,6 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
         };
 
         try {
-            MTC.span().addLog(() -> "Ordered process queued");
-
             pools.poolForPolicy(plc).execute(c);
         }
         catch (RejectedExecutionException e) {
@@ -1889,27 +1413,35 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
      * @param lsnr Listener.
      * @param nodeId Node ID.
      * @param msg Message.
-     * @param secSubjId Security subject that will be used to open a security session.
      */
-    private void invokeListener(Byte plc, GridMessageListener lsnr, UUID nodeId, Object msg, UUID secSubjId) {
-        MTC.span().addLog(() -> "Invoke listener");
-
+    private void invokeListener(Byte plc, GridMessageListener lsnr, UUID nodeId, Object msg) {
         Byte oldPlc = CUR_PLC.get();
 
-        boolean change = !F.eq(oldPlc, plc);
+        boolean change = !Objects.equals(oldPlc, plc);
 
         if (change)
             CUR_PLC.set(plc);
 
-        UUID newSecSubjId = secSubjId != null ? secSubjId : nodeId;
-
-        try (OperationSecurityContext s = ctx.security().withContext(newSecSubjId)) {
+        try (Scope ignored = withRemoteSecurityContext(nodeId)) {
             lsnr.onMessage(nodeId, msg, plc);
         }
         finally {
             if (change)
                 CUR_PLC.set(oldPlc);
         }
+    }
+
+    /** */
+    private Scope withRemoteSecurityContext(UUID nodeId) {
+        // No remote Security Context has been attached to the message processing thread so far.
+        // This means that the message was sent as part of an operation initiated by the sender node.
+        if (ctx.security().isDefaultContext())
+            return ctx.security().withContext(nodeId);
+
+        // Verify that the Security Context currently attached to the thread is valid.
+        ctx.security().securityContext();
+
+        return Scope.NOOP_SCOPE;
     }
 
     /**
@@ -1926,9 +1458,11 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
      * @return {@code True} if node left.
      * @throws IgniteClientDisconnectedCheckedException If ping failed.
      */
-    public boolean checkNodeLeft(UUID nodeId, IgniteCheckedException sndErr, boolean ping)
-        throws IgniteClientDisconnectedCheckedException
-    {
+    public boolean checkNodeLeft(
+        UUID nodeId,
+        IgniteCheckedException sndErr,
+        boolean ping
+    ) throws IgniteClientDisconnectedCheckedException {
         return sndErr instanceof ClusterTopologyCheckedException ||
             ctx.discovery().node(nodeId) == null ||
             (ping && !ctx.discovery().pingNode(nodeId));
@@ -1965,22 +1499,9 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
             rcvCtx0 = rcvCtxs.remove(topic);
         }
 
-        interruptRecevier(rcvCtx0,
+        interruptReceiver(rcvCtx0,
             new IgniteCheckedException("Receiver has been closed due to removing corresponding transmission handler " +
                 "on local node [nodeId=" + ctx.localNodeId() + ']'));
-    }
-
-    /**
-     * This method must be used prior to opening a {@link TransmissionSender} by calling
-     * {@link #openTransmissionSender(UUID, Object)} to ensure that remote and local nodes
-     * are fully support direct {@link SocketChannel} connection to transfer data.
-     *
-     * @param node Remote node to check.
-     * @return {@code true} if a file can be sent over socket channel directly.
-     */
-    public boolean fileTransmissionSupported(ClusterNode node) {
-        return ((CommunicationSpi)getSpi() instanceof TcpCommunicationSpi) &&
-            nodeSupports(node, CHANNEL_COMMUNICATION);
     }
 
     /**
@@ -2006,10 +1527,7 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
         if (node == null)
             throw new ClusterTopologyCheckedException("Failed to open a new channel to remote node (node left): " + nodeId);
 
-        int topicOrd = topic instanceof GridTopic ? ((Enum<GridTopic>)topic).ordinal() : -1;
-
         GridIoMessage ioMsg = createGridIoMessage(topic,
-            topicOrd,
             initMsg,
             PUBLIC_POOL,
             false,
@@ -2017,10 +1535,9 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
             false
         );
 
-        try {
-            if (topicOrd < 0)
-                ioMsg.topicBytes(U.marshal(marsh, topic));
+        marshal(ioMsg);
 
+        try {
             return ((TcpCommunicationSpi)(CommunicationSpi)getSpi()).openChannel(node, ioMsg);
         }
         catch (IgniteSpiException e) {
@@ -2039,7 +1556,6 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
     /**
      * @param node Destination node.
      * @param topic Topic to send the message to.
-     * @param topicOrd GridTopic enumeration ordinal.
      * @param msg Message to send.
      * @param plc Type of processing.
      * @param ordered Ordered flag.
@@ -2052,7 +1568,6 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
     private void send(
         ClusterNode node,
         Object topic,
-        int topicOrd,
         Message msg,
         byte plc,
         boolean ordered,
@@ -2065,86 +1580,193 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
         assert topic != null;
         assert msg != null;
         assert !async || msg instanceof GridIoUserMessage : msg; // Async execution was added only for IgniteMessaging.
-        assert topicOrd >= 0 || !(topic instanceof GridTopic) : msg;
 
-        try (TraceSurroundings ignored = support(null)) {
-            MTC.span().addLog(() -> "Create communication msg - " + traceName(msg));
+        GridIoMessage ioMsg = createGridIoMessage(topic, msg, plc, ordered, timeout, skipOnTimeout);
 
-            GridIoMessage ioMsg = createGridIoMessage(topic, topicOrd, msg, plc, ordered, timeout, skipOnTimeout);
+        if (locNodeId.equals(node.id())) {
 
-            if (locNodeId.equals(node.id())) {
+            assert plc != P2P_POOL;
 
-                assert plc != P2P_POOL;
+            CommunicationListener commLsnr = this.commLsnr;
 
-                CommunicationListener commLsnr = this.commLsnr;
+            if (commLsnr == null)
+                throw new IgniteCheckedException("Trying to send message when grid is not fully started.");
 
-                if (commLsnr == null)
-                    throw new IgniteCheckedException("Trying to send message when grid is not fully started.");
+            if (ordered)
+                processOrderedMessage(locNodeId, ioMsg, plc, null);
+            else if (async)
+                processRegularMessage(locNodeId, ioMsg, plc, NOOP);
+            else
+                processRegularMessage0(ioMsg, locNodeId);
 
-                if (ordered)
-                    processOrderedMessage(locNodeId, ioMsg, plc, null);
-                else if (async)
-                    processRegularMessage(locNodeId, ioMsg, plc, NOOP);
-                else
-                    processRegularMessage0(ioMsg, locNodeId);
+            if (ackC != null)
+                ackC.apply(null);
+        }
+        else {
+            marshal(ioMsg);
 
-                if (ackC != null)
-                    ackC.apply(null);
-            }
-            else {
-                if (topicOrd < 0)
-                    ioMsg.topicBytes(U.marshal(marsh, topic));
-
-                try {
-                    if ((CommunicationSpi<?>)getSpi() instanceof TcpCommunicationSpi)
-                        getTcpCommunicationSpi().sendMessage(node, ioMsg, ackC);
-                    else
-                        getSpi().sendMessage(node, ioMsg);
-                }
-                catch (IgniteSpiException e) {
-                    if (e.getCause() instanceof ClusterTopologyCheckedException)
-                        throw (ClusterTopologyCheckedException)e.getCause();
-
-                    if (!ctx.discovery().alive(node))
-                        throw new ClusterTopologyCheckedException("Failed to send message, node left: " + node.id(), e);
-
-                    throw new IgniteCheckedException("Failed to send message (node may have left the grid or " +
-                        "TCP connection cannot be established due to firewall issues) " +
-                        "[node=" + node + ", topic=" + topic +
-                        ", msg=" + msg + ", policy=" + plc + ']', e);
-                }
-            }
+            sendMarshalled(node, ioMsg, ackC);
         }
     }
 
-    /** */
-    private long getInverseConnectionWaitTimeout() {
-        return ctx.config().getFailureDetectionTimeout();
+    /**
+     * Wraps {@code msg} into a marshalled {@link GridIoMessage} without sending it. Message marshalling is not
+     * idempotent (see {@code MessageMarshalOnceTest}), so {@link #sendWithRetry} prepares the message once and
+     * re-sends it via {@link #sendPrepared} on each attempt.
+     */
+    private GridIoMessage prepare(Object topic, Message msg, byte plc, boolean ordered, long timeout,
+        boolean skipOnTimeout) throws IgniteCheckedException {
+        assert !ordered || timeout > 0 || skipOnTimeout;
+
+        GridIoMessage ioMsg = createGridIoMessage(topic, msg, plc, ordered, timeout, skipOnTimeout);
+
+        marshal(ioMsg);
+
+        return ioMsg;
     }
 
     /**
-     * @return One of two message wrappers. The first is {@link GridIoMessage}, the second is secured version {@link
-     * GridIoSecurityAwareMessage}.
+     * Marshals {@code ioMsg} enforcing the marshal-once contract: a wrap is marshalled exactly once before
+     * transmission (marshalling is not idempotent, see {@code MessageMarshalOnceTest}).
      */
-    private @NotNull GridIoMessage createGridIoMessage(
+    private void marshal(GridIoMessage ioMsg) throws IgniteCheckedException {
+        assert !ioMsg.marshalled() : "GridIoMessage is marshalled twice: " + ioMsg;
+
+        CommunicationMarshalling.marshal(ioMsg, ctx, null);
+
+        ioMsg.markMarshalled();
+    }
+
+    /**
+     * Sends a message created by {@link #prepare} to a remote node. Sending does not mutate the message,
+     * so it can be safely retried.
+     */
+    public void sendPrepared(ClusterNode node, GridIoMessage ioMsg) throws IgniteCheckedException {
+        assert !locNodeId.equals(node.id()) : node;
+        assert ioMsg.marshalled() : "Message must be prepared via prepare() before sendPrepared(): " + ioMsg;
+
+        sendMarshalled(node, ioMsg, null);
+    }
+
+    /**
+     * Sends a message to a remote node, marshalling it once and retrying only the transmission: repeat failed
+     * attempts reuse the prepared message. Waits {@code IgniteConfiguration#getNetworkSendRetryDelay()} between
+     * attempts; {@code retryPlc} decides whether an attempt failure is retried.
+     *
+     * @param node Destination node.
+     * @param topic Topic to send the message to.
+     * @param msg Message to send.
+     * @param plc Type of processing.
+     * @param ordered Ordered flag.
+     * @param timeout Timeout to keep a message on receiving queue.
+     * @param skipOnTimeout Whether message can be skipped on timeout.
+     * @param retryPlc Failure policy.
+     */
+    public void sendWithRetry(ClusterNode node, Object topic, Message msg, byte plc, boolean ordered, long timeout,
+        boolean skipOnTimeout, SendRetryPolicy retryPlc) throws IgniteCheckedException {
+        GridIoMessage ioMsg = prepare(topic, msg, plc, ordered, timeout, skipOnTimeout);
+
+        for (int attempt = 1;; attempt++) {
+            try {
+                sendPrepared(node, ioMsg);
+
+                return;
+            }
+            catch (ClusterTopologyCheckedException e) {
+                throw e;
+            }
+            catch (IgniteCheckedException e) {
+                if (!retryPlc.onFailure(node, e, attempt))
+                    throw e;
+            }
+
+            U.sleep(ctx.config().getNetworkSendRetryDelay());
+        }
+    }
+
+    /** Failure policy for {@link #sendWithRetry}: decides whether a failed transmission attempt is retried. */
+    @FunctionalInterface public interface SendRetryPolicy {
+        /**
+         * @param node Destination node of the failed attempt.
+         * @param e Transmission failure.
+         * @param attempt Failed attempt number, starting with {@code 1}.
+         * @return {@code true} to retry, {@code false} to rethrow {@code e}.
+         * @throws IgniteCheckedException To replace {@code e} with a more specific failure.
+         */
+        public boolean onFailure(ClusterNode node, IgniteCheckedException e, int attempt) throws IgniteCheckedException;
+    }
+
+    /**
+     * Sends an already-marshalled message to a remote node. Marshalling is the caller's job, so one {@code ioMsg} can
+     * be prepared once and delivered to many nodes (see {@link #sendToMany}).
+     */
+    private void sendMarshalled(ClusterNode node, GridIoMessage ioMsg, IgniteInClosure<IgniteException> ackC)
+        throws IgniteCheckedException {
+        assert ioMsg.marshalled() : "GridIoMessage is transmitted unmarshalled: " + ioMsg;
+
+        try {
+            if ((CommunicationSpi<?>)getSpi() instanceof TcpCommunicationSpi)
+                getTcpCommunicationSpi().sendMessage(node, ioMsg, ackC);
+            else
+                getSpi().sendMessage(node, ioMsg);
+        }
+        catch (IgniteSpiException e) {
+            if (e.getCause() instanceof ClusterTopologyCheckedException)
+                throw (ClusterTopologyCheckedException)e.getCause();
+
+            if (!ctx.discovery().alive(node))
+                throw new ClusterTopologyCheckedException("Failed to send message, node left: " + node.id(), e);
+
+            throw new IgniteCheckedException("Failed to send message (node may have left the grid or " +
+                "TCP connection cannot be established due to firewall issues) " +
+                "[node=" + node + ", topic=" + ioMsg.topic() +
+                ", msg=" + ioMsg.message() + ", policy=" + ioMsg.policy() + ']', e);
+        }
+    }
+
+    /**
+     * Marshals {@code msg} once and delivers it to every node, instead of re-marshalling per destination. The local
+     * node, if present, goes through the regular per-node path, unmarshalled.
+     */
+    private void sendToMany(Collection<? extends ClusterNode> nodes, Object topic, Message msg, byte plc,
+        boolean ordered, long timeout, boolean skipOnTimeout) throws IgniteCheckedException {
+        GridIoMessage ioMsg = null;
+
+        IgniteCheckedException err = null;
+
+        for (ClusterNode node : nodes) {
+            try {
+                if (locNodeId.equals(node.id()))
+                    send(node, topic, msg, plc, ordered, timeout, skipOnTimeout, null, false);
+                else {
+                    if (ioMsg == null)
+                        ioMsg = prepare(topic, msg, plc, ordered, timeout, skipOnTimeout);
+
+                    sendMarshalled(node, ioMsg, null);
+                }
+            }
+            catch (IgniteCheckedException e) {
+                if (err == null)
+                    err = e;
+                else
+                    err.addSuppressed(e);
+            }
+        }
+
+        if (err != null)
+            throw err;
+    }
+
+    /** @return A {@link GridIoMessage} wrapper for {@code msg}. */
+    public GridIoMessage createGridIoMessage(
         Object topic,
-        int topicOrd,
         Message msg,
         byte plc,
         boolean ordered,
         long timeout,
         boolean skipOnTimeout
     ) {
-        if (ctx.security().enabled()) {
-            UUID secSubjId = null;
-
-            if (!ctx.security().isDefaultContext())
-                secSubjId = ctx.security().securityContext().subject().id();
-
-            return new GridIoSecurityAwareMessage(secSubjId, plc, topic, topicOrd, msg, ordered, timeout, skipOnTimeout);
-        }
-
-        return new GridIoMessage(plc, topic, topicOrd, msg, ordered, timeout, skipOnTimeout);
+        return new GridIoMessage(plc, topic, msg, ordered, timeout, skipOnTimeout, ctx.distributedOperationContext().createSnapshot());
     }
 
     /**
@@ -2178,7 +1800,7 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
         if (node == null)
             throw new ClusterTopologyCheckedException("Failed to send message to node (has node left grid?): " + nodeId);
 
-        send(node, topic, topic.ordinal(), msg, plc, false, 0, false, null, false);
+        send(node, topic, msg, plc, false, 0, false, null, false);
     }
 
     /**
@@ -2190,7 +1812,7 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
      */
     public void sendToGridTopic(ClusterNode node, GridTopic topic, Message msg, byte plc)
         throws IgniteCheckedException {
-        send(node, topic, topic.ordinal(), msg, plc, false, 0, false, null, false);
+        send(node, topic, msg, plc, false, 0, false, null, false);
     }
 
     /**
@@ -2202,33 +1824,19 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
      */
     public void sendToCustomTopic(ClusterNode node, Object topic, Message msg, byte plc)
         throws IgniteCheckedException {
-        send(node, topic, -1, msg, plc, false, 0, false, null, false);
+        send(node, topic, msg, plc, false, 0, false, null, false);
     }
 
     /**
      * @param node Destination node.
      * @param topic Topic to send the message to.
-     * @param msg Message to send.
-     * @param plc Type of processing.
-     * @param span Current span for tracing.
-     * @throws IgniteCheckedException Thrown in case of any errors.
-     */
-    public void sendToGridTopic(ClusterNode node, GridTopic topic, Message msg, byte plc, Span span)
-        throws IgniteCheckedException {
-        send(node, topic, topic.ordinal(), msg, plc, false, 0, false, null, false);
-    }
-
-    /**
-     * @param node Destination node.
-     * @param topic Topic to send the message to.
-     * @param topicOrd GridTopic enumeration ordinal.
      * @param msg Message to send.
      * @param plc Type of processing.     *
      * @throws IgniteCheckedException Thrown in case of any errors.
      */
-    public void sendGeneric(ClusterNode node, Object topic, int topicOrd, Message msg, byte plc)
+    public void sendGeneric(ClusterNode node, Object topic, Message msg, byte plc)
         throws IgniteCheckedException {
-        send(node, topic, topicOrd, msg, plc, false, 0, false, null, false);
+        send(node, topic, msg, plc, false, 0, false, null, false);
     }
 
     /**
@@ -2250,7 +1858,7 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
     ) throws IgniteCheckedException {
         assert timeout > 0 || skipOnTimeout;
 
-        send(node, topic, (byte)-1, msg, plc, true, timeout, skipOnTimeout, null, false);
+        send(node, topic, msg, plc, true, timeout, skipOnTimeout, null, false);
     }
 
     /**
@@ -2265,9 +1873,9 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
         GridTopic topic,
         Message msg,
         byte plc,
-        IgniteInClosure<IgniteException> ackC) throws IgniteCheckedException
-    {
-        send(node, topic, topic.ordinal(), msg, plc, false, 0, false, ackC, false);
+        IgniteInClosure<IgniteException> ackC
+    ) throws IgniteCheckedException {
+        send(node, topic, msg, plc, false, 0, false, ackC, false);
     }
 
     /**
@@ -2290,22 +1898,7 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
         throws IgniteCheckedException {
         assert timeout > 0 || skipOnTimeout;
 
-        IgniteCheckedException err = null;
-
-        for (ClusterNode node : nodes) {
-            try {
-                send(node, topic, topic.ordinal(), msg, plc, true, timeout, skipOnTimeout, null, false);
-            }
-            catch (IgniteCheckedException e) {
-                if (err == null)
-                    err = e;
-                else
-                    err.addSuppressed(e);
-            }
-        }
-
-        if (err != null)
-            throw err;
+        sendToMany(nodes, topic, msg, plc, true, timeout, skipOnTimeout);
     }
 
     /**
@@ -2321,22 +1914,7 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
         Message msg,
         byte plc
     ) throws IgniteCheckedException {
-        IgniteCheckedException err = null;
-
-        for (ClusterNode node : nodes) {
-            try {
-                send(node, topic, topic.ordinal(), msg, plc, false, 0, false, null, false);
-            }
-            catch (IgniteCheckedException e) {
-                if (err == null)
-                    err = e;
-                else
-                    err.addSuppressed(e);
-            }
-        }
-
-        if (err != null)
-            throw err;
+        sendToMany(nodes, topic, msg, plc, false, 0, false);
     }
 
     /**
@@ -2360,7 +1938,7 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
     ) throws IgniteCheckedException {
         assert timeout > 0 || skipOnTimeout;
 
-        send(node, topic, (byte)-1, msg, plc, true, timeout, skipOnTimeout, ackC, false);
+        send(node, topic, msg, plc, true, timeout, skipOnTimeout, ackC, false);
     }
 
     /**
@@ -2380,8 +1958,8 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
         @Nullable Object topic,
         boolean ordered,
         long timeout,
-        boolean async) throws IgniteCheckedException
-    {
+        boolean async
+    ) throws IgniteCheckedException {
         boolean loc = nodes.size() == 1 && F.first(nodes).id().equals(locNodeId);
 
         byte[] serMsg = null;
@@ -2418,17 +1996,13 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
             depClsName,
             topic,
             serTopic,
-            dep != null ? dep.classLoaderId() : null,
-            dep != null ? dep.deployMode() : null,
-            dep != null ? dep.userVersion() : null,
-            dep != null ? dep.participants() : null);
+            dep);
 
         if (ordered)
             sendOrderedMessageToGridTopic(nodes, TOPIC_COMM_USER, ioMsg, PUBLIC_POOL, timeout, true);
         else if (loc) {
             send(F.first(nodes),
                 TOPIC_COMM_USER,
-                TOPIC_COMM_USER.ordinal(),
                 ioMsg,
                 PUBLIC_POOL,
                 false,
@@ -2439,9 +2013,9 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
             );
         }
         else {
-            ClusterNode locNode = F.find(nodes, null, F.localNode(locNodeId));
+            ClusterNode locNode = F.find(nodes, null, localNode(locNodeId));
 
-            Collection<? extends ClusterNode> rmtNodes = F.view(nodes, F.remoteNodes(locNodeId));
+            Collection<? extends ClusterNode> rmtNodes = F.view(nodes, remoteNodes(locNodeId));
 
             if (!rmtNodes.isEmpty())
                 sendToGridTopic(rmtNodes, TOPIC_COMM_USER, ioMsg, PUBLIC_POOL);
@@ -2452,7 +2026,6 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
             if (locNode != null) {
                 send(locNode,
                     TOPIC_COMM_USER,
-                    TOPIC_COMM_USER.ordinal(),
                     ioMsg,
                     PUBLIC_POOL,
                     false,
@@ -2787,7 +2360,7 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
      * @param rctx Receiver context to use.
      * @param ex Exception to close receiver with.
      */
-    private void interruptRecevier(ReceiverContext rctx, Exception ex) {
+    private void interruptReceiver(@Nullable ReceiverContext rctx, Exception ex) {
         if (rctx == null)
             return;
 
@@ -2800,9 +2373,14 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
             rctx.lastState = rctx.lastState == null ?
                 new TransmissionMeta(ex) : rctx.lastState.error(ex);
 
-            rctx.hnd.onException(rctx.rmtNodeId, ex);
+            if (X.hasCause(ex, TransmissionCancelledException.class)) {
+                if (log.isInfoEnabled())
+                    log.info("Transmission receiver has been cancelled [rctx=" + rctx + ']');
+            }
+            else
+                U.error(log, "Receiver has been interrupted due to an exception occurred [rctx=" + rctx + ']', ex);
 
-            U.error(log, "Receiver has been interrupted due to an exception occurred [ctx=" + rctx + ']', ex);
+            rctx.hnd.onException(rctx.rmtNodeId, ex);
         }
     }
 
@@ -2856,7 +2434,8 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
                     "It's not allowed to process different sessions over the same topic simultaneously. " +
                     "Channel will be closed [initMsg=" + initMsg + ", channel=" + ch + ", nodeId=" + rmtNodeId + ']');
 
-                U.error(log, err);
+                U.error(log, "Error has been sent back to remote node. Receiver holds the local topic " +
+                    "[topic=" + topic + ", rmtNodeId=" + rmtNodeId + ", ctx=" + rcvCtx + ']', err);
 
                 out.writeObject(new TransmissionMeta(err));
 
@@ -2881,17 +2460,15 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
                 if (rcvCtx.lastState == null || rcvCtx.lastState.error() == null)
                     receiveFromChannel(topic, rcvCtx, in, out, ch);
                 else
-                    interruptRecevier(rcvCtxs.remove(topic), rcvCtx.lastState.error());
+                    interruptReceiver(rcvCtxs.remove(topic), rcvCtx.lastState.error());
             }
             finally {
                 rcvCtx.lock.unlock();
             }
         }
         catch (Throwable t) {
-            U.error(log, "Download session cannot be finished due to an unexpected error [ctx=" + rcvCtx + ']', t);
-
             // Do not remove receiver context here, since sender will recconect to get this error.
-            interruptRecevier(rcvCtx, new IgniteCheckedException("Channel processing error [nodeId=" + rmtNodeId + ']', t));
+            interruptReceiver(rcvCtx, new IgniteCheckedException("Channel processing error [nodeId=" + rmtNodeId + ']', t));
         }
         finally {
             U.closeQuiet(in);
@@ -2911,7 +2488,7 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
         ReceiverContext rcvCtx,
         ObjectInputStream in,
         ObjectOutputStream out,
-        ReadableByteChannel ch
+        SocketChannel ch
     ) throws NodeStoppingException, InterruptedException {
         try {
             while (true) {
@@ -2958,9 +2535,11 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
                     rcvCtx.rcv.close();
 
                     U.log(log, "File has been received " +
-                        "[name=" + rcvCtx.rcv.state().name() + ", transferred=" + rcvCtx.rcv.transferred() +
+                        "[name=" + rcvCtx.rcv.state().name() +
+                        ", transferred=" + rcvCtx.rcv.transferred() +
                         ", time=" + (double)((U.currentTimeMillis() - startTime) / 1000) + " sec" +
-                        ", rmtId=" + rcvCtx.rmtNodeId + ']');
+                        ", rmtId=" + rcvCtx.rmtNodeId +
+                        ", rmtAddr=" + ch.getRemoteAddress() + ']');
 
                     rcvCtx.rcv = null;
                 }
@@ -2991,7 +2570,7 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
                 }
 
                 @Override public void onTimeout() {
-                    interruptRecevier(rcvCtxs.remove(topic), new IgniteCheckedException("Receiver is closed due to " +
+                    interruptReceiver(rcvCtxs.remove(topic), new IgniteCheckedException("Receiver is closed due to " +
                         "waiting for the reconnect has been timeouted"));
                 }
             });
@@ -3087,6 +2666,11 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
         X.println(">>>  msgSetMapSize: " + msgSetMap.size());
         X.println(">>>  closedTopicsSize: " + closedTopics.sizex());
         X.println(">>>  discoWaitMapSize: " + waitMap.size());
+    }
+
+    /** @return IO test handler. */
+    public IoTestHandler ioTest() {
+        return ioTestHnd;
     }
 
     /**
@@ -3212,7 +2796,7 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
         private T2<UUID, IgniteUuid> sesKey;
 
         /** Instance of opened writable channel to work with. */
-        private WritableByteChannel channel;
+        private SocketChannel channel;
 
         /** Decorated with data operations socket of output channel. */
         private ObjectOutput out;
@@ -3246,7 +2830,7 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
 
             configureChannel(channel, netTimeoutMs);
 
-            this.channel = (WritableByteChannel)channel;
+            this.channel = channel;
             out = new ObjectOutputStream(channel.socket().getOutputStream());
             in = new ObjectInputStream(channel.socket().getInputStream());
 
@@ -3375,8 +2959,8 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
 
                 U.log(log, "File has been sent to remote node [name=" + file.getName() +
                     ", uploadTime=" + (double)((U.currentTimeMillis() - startTime) / 1000) + " sec, retries=" + retries +
-                    ", transferred=" + snd.transferred() + ", rmtId=" + rmtId + ']');
-
+                    ", transferred=" + snd.transferred() + ", rmtId=" + rmtId +
+                    ", rmtAddr=" + channel.getRemoteAddress() + ']');
             }
             catch (InterruptedException e) {
                 closeChannelQuiet();
@@ -3583,8 +3167,7 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
         }
 
         /** {@inheritDoc} */
-        @SuppressWarnings({"ConstantConditions"
-        })
+        @SuppressWarnings({"ConstantConditions"})
         @Override public void onMessage(UUID nodeId, Object msg, byte plc) {
             if (!(msg instanceof GridIoUserMessage)) {
                 U.error(log, "Received unknown message (potentially fatal problem): " + msg);
@@ -3628,21 +3211,15 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
 
                     if (dep == null && ctx.config().isPeerClassLoadingEnabled() &&
                         ioMsg.deploymentClassName() != null) {
-                        dep = ctx.deploy().getGlobalDeployment(
-                            ioMsg.deploymentMode(),
-                            ioMsg.deploymentClassName(),
-                            ioMsg.deploymentClassName(),
-                            ioMsg.userVersion(),
-                            nodeId,
-                            ioMsg.classLoaderId(),
-                            ioMsg.loaderParticipants(),
-                            null);
+                        dep = ctx.deploy().globalDeployment(ioMsg.deploymentInfo(), ioMsg.deploymentClassName(),
+                            ioMsg.deploymentClassName(), nodeId);
 
-                        if (dep == null)
+                        if (dep == null) {
                             throw new IgniteDeploymentCheckedException(
                                 "Failed to obtain deployment information for user message. " +
                                     "If you are using custom message or topic class, try implementing " +
                                     "GridPeerDeployAware interface. [msg=" + ioMsg + ']');
+                        }
 
                         ioMsg.deployment(dep); // Cache deployment.
                     }
@@ -3655,7 +3232,7 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
                         ioMsg.topic(msgTopic); // Save topic to avoid future unmarshallings.
                     }
 
-                    if (!F.eq(topic, msgTopic))
+                    if (!Objects.equals(topic, msgTopic))
                         return;
 
                     if (msgBody == null) {
@@ -3676,7 +3253,7 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
 
                 if (msgBody != null) {
                     if (predLsnr != null) {
-                        try (OperationSecurityContext s = ctx.security().withContext(initNodeId)) {
+                        try (Scope ignored = ctx.security().withContext(initNodeId)) {
                             if (!predLsnr.apply(nodeId, msgBody))
                                 removeMessageListener(TOPIC_COMM_USER, this);
                         }
@@ -3698,7 +3275,7 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
 
             GridUserMessageListener l = (GridUserMessageListener)o;
 
-            return F.eq(predLsnr, l.predLsnr) && F.eq(topic, l.topic);
+            return Objects.equals(predLsnr, l.predLsnr) && Objects.equals(topic, l.topic);
         }
 
         /** {@inheritDoc} */
@@ -3786,7 +3363,7 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
 
             lastTs = U.currentTimeMillis();
 
-            msgs.add(new OrderedMessageContainer(msg, lastTs, msgC, MTC.span()));
+            msgs.add(new OrderedMessageContainer(msg, msgC));
         }
 
         /** {@inheritDoc} */
@@ -3800,7 +3377,6 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
         }
 
         /** {@inheritDoc} */
-        @SuppressWarnings("SynchronizationOnLocalVariableOrMethodParameter")
         @Override public void onTimeout() {
             GridMessageListener lsnr = listenerGet0(topic);
 
@@ -3905,14 +3481,21 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
             assert reserved.get();
 
             for (OrderedMessageContainer mc = msgs.poll(); mc != null; mc = msgs.poll()) {
-                try (TraceSurroundings ignore = support(ctx.tracing().create(
-                    COMMUNICATION_ORDERED_PROCESS, mc.parentSpan))) {
+                try (Scope ignored0 = ctx.distributedOperationContext().restoreSnapshot(mc.message.opCtxSnp)) {
                     try {
-                        OrderedMessageContainer fmc = mc;
+                        try {
+                            unmarshalPayload(mc.message);
+                        }
+                        catch (IgniteException e) {
+                            // Skip the failed message: rethrowing would abandon the rest of the set until
+                            // the next message arrives on this topic.
+                            U.error(log, "Failed to unmarshal ordered message (will skip) [nodeId=" + nodeId +
+                                ", msg=" + mc.message + ']', e);
 
-                        MTC.span().addTag(SpanTags.MESSAGE, () -> traceName(fmc.message));
+                            continue;
+                        }
 
-                        invokeListener(plc, lsnr, nodeId, mc.message.message(), secSubjId(mc.message));
+                        invokeListener(plc, lsnr, nodeId, mc.message.message());
                     }
                     finally {
                         if (mc.closure != null)
@@ -3930,7 +3513,7 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
             GridIoMessage msg,
             @Nullable IgniteRunnable msgC
         ) {
-            msgs.add(new OrderedMessageContainer(msg, U.currentTimeMillis(), msgC, MTC.span()));
+            msgs.add(new OrderedMessageContainer(msg, msgC));
         }
 
         /**
@@ -3970,26 +3553,15 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
         GridIoMessage message;
 
         /** */
-        long addedTime;
-
-        /** */
         IgniteRunnable closure;
 
-        /** */
-        Span parentSpan;
-
         /**
-         *
          * @param msg Received message.
-         * @param addedTime Time of added to queue.
          * @param c Message closure.
-         * @param parentSpan Span of process which added this message.
          */
-        private OrderedMessageContainer(GridIoMessage msg, Long addedTime, IgniteRunnable c, Span parentSpan) {
+        private OrderedMessageContainer(GridIoMessage msg, IgniteRunnable c) {
             this.message = msg;
-            this.addedTime = addedTime;
             this.closure = c;
-            this.parentSpan = parentSpan;
         }
     }
 
@@ -4077,284 +3649,6 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
     }
 
     /**
-     *
-     */
-    private class IoTestFuture extends GridFutureAdapter<List<IgniteIoTestMessage>> {
-        /** */
-        private final long id;
-
-        /** */
-        private final int cntr;
-
-        /** */
-        private final List<IgniteIoTestMessage> ress;
-
-        /**
-         * @param id ID.
-         * @param cntr Counter.
-         */
-        IoTestFuture(long id, int cntr) {
-            assert cntr > 0 : cntr;
-
-            this.id = id;
-            this.cntr = cntr;
-
-            ress = new ArrayList<>(cntr);
-        }
-
-        /**
-         *
-         */
-        void onResponse(IgniteIoTestMessage res) {
-            boolean complete;
-
-            synchronized (this) {
-                ress.add(res);
-
-                complete = cntr == ress.size();
-            }
-
-            if (complete)
-                onDone(ress);
-        }
-
-        /** {@inheritDoc} */
-        @Override public boolean onDone(List<IgniteIoTestMessage> res, @Nullable Throwable err) {
-            if (super.onDone(res, err)) {
-                ioTestMap().remove(id);
-
-                return true;
-            }
-
-            return false;
-        }
-
-        /** {@inheritDoc} */
-        @Override public String toString() {
-            return S.toString(IoTestFuture.class, this);
-        }
-    }
-
-    /**
-     *
-     */
-    private static class IoTestThreadLocalNodeResults {
-        /** */
-        private final long[] resLatency;
-
-        /** */
-        private final int rangesCnt;
-
-        /** */
-        private long totalLatency;
-
-        /** */
-        private long maxLatency;
-
-        /** */
-        private long maxLatencyTs;
-
-        /** */
-        private long maxReqSendQueueTime;
-
-        /** */
-        private long maxReqSendQueueTimeTs;
-
-        /** */
-        private long maxReqRcvQueueTime;
-
-        /** */
-        private long maxReqRcvQueueTimeTs;
-
-        /** */
-        private long maxResSendQueueTime;
-
-        /** */
-        private long maxResSendQueueTimeTs;
-
-        /** */
-        private long maxResRcvQueueTime;
-
-        /** */
-        private long maxResRcvQueueTimeTs;
-
-        /** */
-        private long maxReqWireTimeMillis;
-
-        /** */
-        private long maxReqWireTimeTs;
-
-        /** */
-        private long maxResWireTimeMillis;
-
-        /** */
-        private long maxResWireTimeTs;
-
-        /** */
-        private final long latencyLimit;
-
-        /**
-         * @param rangesCnt Ranges count.
-         * @param latencyLimit
-         */
-        public IoTestThreadLocalNodeResults(int rangesCnt, long latencyLimit) {
-            this.rangesCnt = rangesCnt;
-            this.latencyLimit = latencyLimit;
-
-            resLatency = new long[rangesCnt + 1];
-        }
-
-        /**
-         * @param msg
-         */
-        public void onResult(IgniteIoTestMessage msg) {
-            long now = System.currentTimeMillis();
-
-            long latency = msg.responseProcessedTs() - msg.requestCreateTs();
-
-            int idx = latency >= latencyLimit ?
-                rangesCnt /* Timed out. */ :
-                (int)Math.floor((1.0 * latency) / ((1.0 * latencyLimit) / rangesCnt));
-
-            resLatency[idx]++;
-
-            totalLatency += latency;
-
-            if (maxLatency < latency) {
-                maxLatency = latency;
-                maxLatencyTs = now;
-            }
-
-            long reqSndQueueTime = msg.requestSendTs() - msg.requestCreateTs();
-
-            if (maxReqSendQueueTime < reqSndQueueTime) {
-                maxReqSendQueueTime = reqSndQueueTime;
-                maxReqSendQueueTimeTs = now;
-            }
-
-            long reqRcvQueueTime = msg.requestProcessTs() - msg.requestReceiveTs();
-
-            if (maxReqRcvQueueTime < reqRcvQueueTime) {
-                maxReqRcvQueueTime = reqRcvQueueTime;
-                maxReqRcvQueueTimeTs = now;
-            }
-
-            long resSndQueueTime = msg.responseSendTs() - msg.requestProcessTs();
-
-            if (maxResSendQueueTime < resSndQueueTime) {
-                maxResSendQueueTime = resSndQueueTime;
-                maxResSendQueueTimeTs = now;
-            }
-
-            long resRcvQueueTime = msg.responseProcessedTs() - msg.responseReceiveTs();
-
-            if (maxResRcvQueueTime < resRcvQueueTime) {
-                maxResRcvQueueTime = resRcvQueueTime;
-                maxResRcvQueueTimeTs = now;
-            }
-
-            long reqWireTimeMillis = msg.requestReceivedTsMillis() - msg.requestSendTsMillis();
-
-            if (maxReqWireTimeMillis < reqWireTimeMillis) {
-                maxReqWireTimeMillis = reqWireTimeMillis;
-                maxReqWireTimeTs = now;
-            }
-
-            long resWireTimeMillis = msg.responseReceivedTsMillis() - msg.requestSendTsMillis();
-
-            if (maxResWireTimeMillis < resWireTimeMillis) {
-                maxResWireTimeMillis = resWireTimeMillis;
-                maxResWireTimeTs = now;
-            }
-        }
-    }
-
-    /**
-     *
-     */
-    private static class IoTestNodeResults {
-        /** */
-        private long latencyLimit;
-
-        /** */
-        private long[] resLatency;
-
-        /** */
-        private long totalLatency;
-
-        /** */
-        private Collection<IgnitePair<Long>> maxLatency = new ArrayList<>();
-
-        /** */
-        private Collection<IgnitePair<Long>> maxReqSendQueueTime = new ArrayList<>();
-
-        /** */
-        private Collection<IgnitePair<Long>> maxReqRcvQueueTime = new ArrayList<>();
-
-        /** */
-        private Collection<IgnitePair<Long>> maxResSendQueueTime = new ArrayList<>();
-
-        /** */
-        private Collection<IgnitePair<Long>> maxResRcvQueueTime = new ArrayList<>();
-
-        /** */
-        private Collection<IgnitePair<Long>> maxReqWireTimeMillis = new ArrayList<>();
-
-        /** */
-        private Collection<IgnitePair<Long>> maxResWireTimeMillis = new ArrayList<>();
-
-        /**
-         * @param res Node results to add.
-         */
-        public void add(IoTestThreadLocalNodeResults res) {
-            if (resLatency == null) {
-                resLatency = res.resLatency.clone();
-                latencyLimit = res.latencyLimit;
-            }
-            else {
-                assert latencyLimit == res.latencyLimit;
-                assert resLatency.length == res.resLatency.length;
-
-                for (int i = 0; i < resLatency.length; i++)
-                    resLatency[i] += res.resLatency[i];
-            }
-
-            totalLatency += res.totalLatency;
-
-            maxLatency.add(F.pair(res.maxLatency, res.maxLatencyTs));
-            maxReqSendQueueTime.add(F.pair(res.maxReqSendQueueTime, res.maxReqSendQueueTimeTs));
-            maxReqRcvQueueTime.add(F.pair(res.maxReqRcvQueueTime, res.maxReqRcvQueueTimeTs));
-            maxResSendQueueTime.add(F.pair(res.maxResSendQueueTime, res.maxResSendQueueTimeTs));
-            maxResRcvQueueTime.add(F.pair(res.maxResRcvQueueTime, res.maxResRcvQueueTimeTs));
-            maxReqWireTimeMillis.add(F.pair(res.maxReqWireTimeMillis, res.maxReqWireTimeTs));
-            maxResWireTimeMillis.add(F.pair(res.maxResWireTimeMillis, res.maxResWireTimeTs));
-        }
-
-        /**
-         * @return Bin latency in microseconds.
-         */
-        public long binLatencyMcs() {
-            if (resLatency == null)
-                throw new IllegalStateException();
-
-            return latencyLimit / (1000 * (resLatency.length - 1));
-        }
-    }
-
-    /**
-     * @return Security subject id.
-     */
-    private UUID secSubjId(GridIoMessage msg) {
-        if (ctx.security().enabled()) {
-            assert msg instanceof GridIoSecurityAwareMessage;
-
-            return ((GridIoSecurityAwareMessage) msg).secSubjId();
-        }
-
-        return null;
-    }
-
-    /**
      * Responsible for handling network situation where server cannot open connection to client and
      * has to ask client to establish a connection to specific server.
      *
@@ -4378,8 +3672,7 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
         /**
          * Executor service to send special communication message.
          */
-        private ExecutorService responseSendService = Executors
-            .newCachedThreadPool(new IgniteThreadFactory(ctx.igniteInstanceName(), "io-send-service"));
+        private final ExecutorService responseSendService = newCachedThreadPool("io-send-service", ctx.igniteInstanceName());
 
         /**
          * Discovery event listener (works only on client nodes for now) notified when
@@ -4402,7 +3695,6 @@ public class GridIoManager extends GridManagerAdapter<CommunicationSpi<Serializa
                 try {
                     send(snd,
                         TOPIC_COMM_SYSTEM,
-                        TOPIC_COMM_SYSTEM.ordinal(),
                         new TcpInverseConnectionResponseMessage(connIdx),
                         SYSTEM_POOL,
                         false,

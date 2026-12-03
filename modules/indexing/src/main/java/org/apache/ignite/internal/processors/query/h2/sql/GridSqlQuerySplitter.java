@@ -34,23 +34,21 @@ import org.apache.ignite.IgniteCheckedException;
 import org.apache.ignite.IgniteException;
 import org.apache.ignite.IgniteLogger;
 import org.apache.ignite.internal.processors.cache.query.GridCacheSqlQuery;
-import org.apache.ignite.internal.processors.cache.query.GridCacheTwoStepQuery;
 import org.apache.ignite.internal.processors.cache.query.IgniteQueryErrorCode;
-import org.apache.ignite.internal.processors.cache.query.QueryTable;
 import org.apache.ignite.internal.processors.query.IgniteSQLException;
-import org.apache.ignite.internal.processors.query.QueryUtils;
+import org.apache.ignite.internal.processors.query.h2.GridCacheTwoStepQuery;
 import org.apache.ignite.internal.processors.query.h2.H2PooledConnection;
 import org.apache.ignite.internal.processors.query.h2.H2StatementCache;
 import org.apache.ignite.internal.processors.query.h2.H2Utils;
 import org.apache.ignite.internal.processors.query.h2.IgniteH2Indexing;
+import org.apache.ignite.internal.processors.query.h2.QueryTable;
 import org.apache.ignite.internal.processors.query.h2.affinity.PartitionExtractor;
-import org.apache.ignite.internal.processors.query.h2.opt.GridH2Table;
 import org.apache.ignite.internal.processors.query.h2.opt.QueryContext;
 import org.apache.ignite.internal.util.typedef.F;
 import org.apache.ignite.internal.util.typedef.internal.U;
 import org.h2.command.Prepared;
 import org.h2.command.dml.Query;
-import org.h2.table.Column;
+import org.jetbrains.annotations.Nullable;
 
 import static org.apache.ignite.internal.processors.query.h2.opt.join.CollocationModel.isCollocated;
 import static org.apache.ignite.internal.processors.query.h2.sql.GridSqlConst.TRUE;
@@ -318,9 +316,8 @@ public class GridSqlQuerySplitter {
         }
 
         List<Integer> cacheIds = H2Utils.collectCacheIds(idx, null, splitter.tbls);
-        boolean mvccEnabled = H2Utils.collectMvccEnabled(idx, cacheIds);
         boolean replicatedOnly = splitter.mapSqlQrys.stream().noneMatch(GridCacheSqlQuery::isPartitioned);
-        boolean treatReplicatedAsPartitioned = splitter.mapSqlQrys.stream().anyMatch(GridCacheSqlQuery::hasOuterJoinReplicatedPartitioned);
+        boolean treatReplicatedAsPartitioned = splitter.mapSqlQrys.stream().anyMatch(GridCacheSqlQuery::treatReplicatedAsPartitioned);
 
         H2Utils.checkQuery(idx, cacheIds, splitter.tbls);
 
@@ -337,7 +334,6 @@ public class GridSqlQuerySplitter {
             replicatedOnly,
             splitter.extractor.mergeMapQueries(splitter.mapSqlQrys),
             cacheIds,
-            mvccEnabled,
             locSplit,
             treatReplicatedAsPartitioned
         );
@@ -722,7 +718,7 @@ public class GridSqlQuerySplitter {
         pushDownSelectColumns(tblAliases, cols, wrapAlias, select);
 
         // Move all the related WHERE conditions to wrap query.
-        pushDownWhereConditions(tblAliases, cols, wrapAlias, select);
+        pushDownWhereConditions(tblAliases, cols, wrapAlias, select, model, begin, end);
 
         // Push down to a subquery all the JOIN elements and process ON conditions.
         pushDownJoins(tblAliases, cols, model, begin, end, wrapAlias);
@@ -1053,6 +1049,46 @@ public class GridSqlQuerySplitter {
     }
 
     /**
+     * Return table aliases whose WHERE conditions are safe to push down.
+     * For LEFT OUTER JOIN, only aliases from the left branch are safe.
+     */
+    private static Set<GridSqlAlias> tblAliasesToPushdownConditions(
+            SplitterQueryModel model,
+            int begin,
+            int end,
+            Set<GridSqlAlias> tblAliases
+    ) {
+        int leftBranchEnd = -1;
+
+        for (int i = 1; i <= end; i++) {
+            if (model.findJoin(i).isLeftOuter()) {
+                leftBranchEnd = i - 1;
+                break;
+            }
+        }
+
+        if (leftBranchEnd == -1)
+            return tblAliases;
+
+        Set<GridSqlAlias> aliases = U.newIdentityHashSet();
+
+        int safeEnd = Math.min(end, leftBranchEnd);
+
+        if (begin > safeEnd)
+            return aliases;
+
+        for (int i = begin; i <= safeEnd; i++) {
+            GridSqlAlias uniqueTblAlias = model.childModel(i).uniqueAlias();
+
+            assert uniqueTblAlias != null : model.ast().getSQL();
+
+            aliases.add(uniqueTblAlias);
+        }
+
+        return aliases;
+    }
+
+    /**
      * @param tblAliases Table aliases for push down.
      * @param cols Columns with generated aliases.
      * @param wrapAlias Alias of the wrap query.
@@ -1062,10 +1098,16 @@ public class GridSqlQuerySplitter {
         Set<GridSqlAlias> tblAliases,
         Map<String, GridSqlAlias> cols,
         GridSqlAlias wrapAlias,
-        GridSqlSelect select
+        GridSqlSelect select,
+        SplitterQueryModel model,
+        int begin,
+        int end
     ) {
         if (select.where() == null)
             return;
+
+        Set<GridSqlAlias> tblAliasesToPushdownConditions =
+                tblAliasesToPushdownConditions(model, begin, end, tblAliases);
 
         GridSqlSelect wrapSelect = GridSqlAlias.<GridSqlSubquery>unwrap(wrapAlias).subquery();
 
@@ -1077,7 +1119,7 @@ public class GridSqlQuerySplitter {
             SplitterAndCondition c = andConditions.get(i);
             GridSqlAst condition = c.ast();
 
-            if (isAllRelatedToTables(tblAliases, U.newIdentityHashSet(), condition)) {
+            if (isAllRelatedToTables(tblAliasesToPushdownConditions, U.newIdentityHashSet(), condition)) {
                 if (!SplitterUtils.isTrue(condition)) {
                     // Replace the original condition with `true` and move it to the wrap query.
                     c.parent().child(c.childIndex(), TRUE);
@@ -1276,40 +1318,24 @@ public class GridSqlQuerySplitter {
         SqlAstTraverser traverser = new SqlAstTraverser(mapQry, distributedJoins, log);
         traverser.traverse();
 
+        @Nullable SqlAstTraverser.MixedModeCachesJoinIssue mixedJoinIssue = traverser.hasOuterJoinMixedCacheModeIssue();
+
+        if (mixedJoinIssue != null && mixedJoinIssue.error()) {
+            throw new CacheException(mixedJoinIssue.errorMessage());
+        }
+
         map.columns(collectColumns(mapExps));
         map.sortColumns(mapQry.sort());
         map.partitioned(traverser.hasPartitionedTables());
         map.hasSubQueries(traverser.hasSubQueries());
-        map.hasOuterJoinReplicatedPartitioned(traverser.hasOuterJoinReplicatedPartitioned());
+        map.treatReplicatedAsPartitioned(
+            traverser.hasOuterJoinReplicatedPartitioned() || traverser.hasReplicatedWithPartitionedAndSubQuery()
+        );
 
         if (map.isPartitioned() && canExtractPartitions)
             map.derivedPartitions(extractor.extract(mapQry));
 
         mapSqlQrys.add(map);
-    }
-
-    /**
-     * Retrieves _KEY column from SELECT. This column is used for SELECT FOR UPDATE statements.
-     *
-     * @param sel Select statement.
-     * @return Key column alias.
-     */
-    public static GridSqlAlias keyColumn(GridSqlSelect sel) {
-        GridSqlAst from = sel.from();
-
-        GridSqlTable tbl = from instanceof GridSqlTable ? (GridSqlTable)from :
-            ((GridSqlElement)from).child();
-
-        GridH2Table gridTbl = tbl.dataTable();
-
-        Column h2KeyCol = gridTbl.getColumn(QueryUtils.KEY_COL);
-
-        GridSqlColumn keyCol = new GridSqlColumn(h2KeyCol, tbl, h2KeyCol.getName());
-        keyCol.resultType(GridSqlType.fromColumn(h2KeyCol));
-
-        GridSqlAlias al = SplitterUtils.alias(QueryUtils.KEY_FIELD_NAME, keyCol);
-
-        return al;
     }
 
     /**

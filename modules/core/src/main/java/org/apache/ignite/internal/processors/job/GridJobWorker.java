@@ -21,11 +21,13 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.LongSupplier;
 import org.apache.ignite.IgniteCheckedException;
 import org.apache.ignite.IgniteException;
 import org.apache.ignite.IgniteLogger;
@@ -46,16 +48,21 @@ import org.apache.ignite.internal.GridKernalContext;
 import org.apache.ignite.internal.IgniteInterruptedCheckedException;
 import org.apache.ignite.internal.NodeStoppingException;
 import org.apache.ignite.internal.cluster.ClusterTopologyCheckedException;
+import org.apache.ignite.internal.managers.communication.CommunicationMarshalling;
 import org.apache.ignite.internal.managers.deployment.GridDeployment;
 import org.apache.ignite.internal.processors.affinity.AffinityTopologyVersion;
+import org.apache.ignite.internal.processors.cache.GridCacheMvccManager;
 import org.apache.ignite.internal.processors.cache.distributed.dht.GridReservable;
+import org.apache.ignite.internal.processors.cache.version.GridCacheVersion;
 import org.apache.ignite.internal.processors.query.GridQueryProcessor;
-import org.apache.ignite.internal.processors.security.OperationSecurityContext;
 import org.apache.ignite.internal.processors.security.SecurityContext;
 import org.apache.ignite.internal.processors.security.SecurityUtils;
 import org.apache.ignite.internal.processors.service.GridServiceNotFoundException;
 import org.apache.ignite.internal.processors.task.GridInternal;
 import org.apache.ignite.internal.processors.timeout.GridTimeoutObject;
+import org.apache.ignite.internal.thread.context.OperationContext;
+import org.apache.ignite.internal.thread.context.OperationContextSnapshot;
+import org.apache.ignite.internal.thread.context.Scope;
 import org.apache.ignite.internal.util.typedef.F;
 import org.apache.ignite.internal.util.typedef.X;
 import org.apache.ignite.internal.util.typedef.internal.LT;
@@ -63,10 +70,7 @@ import org.apache.ignite.internal.util.typedef.internal.S;
 import org.apache.ignite.internal.util.typedef.internal.U;
 import org.apache.ignite.internal.util.worker.GridWorker;
 import org.apache.ignite.lang.IgniteBiTuple;
-import org.apache.ignite.lang.IgniteRunnable;
 import org.apache.ignite.lang.IgniteUuid;
-import org.apache.ignite.marshaller.Marshaller;
-import org.apache.ignite.marshaller.MarshallerUtils;
 import org.jetbrains.annotations.Nullable;
 
 import static org.apache.ignite.events.EventType.EVT_JOB_CANCELLED;
@@ -80,17 +84,19 @@ import static org.apache.ignite.internal.GridTopic.TOPIC_JOB;
 import static org.apache.ignite.internal.GridTopic.TOPIC_TASK;
 import static org.apache.ignite.internal.managers.communication.GridIoPolicy.MANAGEMENT_POOL;
 import static org.apache.ignite.internal.managers.communication.GridIoPolicy.SYSTEM_POOL;
+import static org.apache.ignite.internal.processors.job.ComputeJobStatusEnum.CANCELLED;
+import static org.apache.ignite.internal.processors.job.ComputeJobStatusEnum.FAILED;
+import static org.apache.ignite.internal.processors.job.ComputeJobStatusEnum.FINISHED;
+import static org.apache.ignite.internal.processors.job.ComputeJobStatusEnum.QUEUED;
+import static org.apache.ignite.internal.processors.job.ComputeJobStatusEnum.RUNNING;
+import static org.apache.ignite.internal.processors.job.ComputeJobStatusEnum.SUSPENDED;
 
 /**
  * Job worker.
  */
 public class GridJobWorker extends GridWorker implements GridTimeoutObject {
     /** Per-thread held flag. */
-    private static final ThreadLocal<Boolean> HOLD = new ThreadLocal<Boolean>() {
-        @Override protected Boolean initialValue() {
-            return false;
-        }
-    };
+    private static final ThreadLocal<Boolean> HOLD = ThreadLocal.withInitial(() -> false);
 
     /** Static logger to avoid re-creation. */
     private static final AtomicReference<IgniteLogger> logRef = new AtomicReference<>();
@@ -113,9 +119,6 @@ public class GridJobWorker extends GridWorker implements GridTimeoutObject {
     /** */
     private final Object taskTopic;
 
-    /** */
-    private byte[] jobBytes;
-
     /** Task originating node. */
     private final ClusterNode taskNode;
 
@@ -124,9 +127,6 @@ public class GridJobWorker extends GridWorker implements GridTimeoutObject {
 
     /** */
     private final IgniteLogger log;
-
-    /** */
-    private final Marshaller marsh;
 
     /** */
     private final GridJobSessionImpl ses;
@@ -147,16 +147,16 @@ public class GridJobWorker extends GridWorker implements GridTimeoutObject {
     private final AtomicBoolean masterLeaveGuard = new AtomicBoolean();
 
     /** */
-    private volatile boolean timedOut;
-
-    /** */
-    private volatile boolean sysCancelled;
-
-    /** */
-    private volatile boolean sysStopping;
-
-    /** */
     private volatile boolean isStarted;
+
+    /** */
+    private volatile boolean isCancelledBySystem;
+
+    /** */
+    private volatile boolean isTimedOut;
+
+    /** */
+    private volatile boolean isNodeStopping;
 
     /** Deployed job. */
     private ComputeJob job;
@@ -176,16 +176,25 @@ public class GridJobWorker extends GridWorker implements GridTimeoutObject {
     /** Request topology version. */
     private final String execName;
 
-    /** Security context. */
-    private final SecurityContext secCtx;
+    /** */
+    private final OperationContextSnapshot opCtxSnp;
+
+    /** Job status. */
+    private volatile ComputeJobStatusEnum status = QUEUED;
 
     /**
+     * Supplier of timeout interrupt {@link GridJobWorker workers} after {@link GridJobWorker#cancel cancel} im mills.
+     */
+    private final LongSupplier jobInterruptTimeoutSupplier;
+
+    /**
+     * Constructor.
+     *
      * @param ctx Kernal context.
      * @param dep Grid deployment.
      * @param createTime Create time.
      * @param ses Grid task session.
      * @param jobCtx Job context.
-     * @param jobBytes Grid job bytes.
      * @param job Job.
      * @param taskNode Grid task node.
      * @param internal Whether or not task was marked with {@link GridInternal}
@@ -194,6 +203,8 @@ public class GridJobWorker extends GridWorker implements GridTimeoutObject {
      * @param partsReservation Reserved partitions (must be released at the job finish).
      * @param reqTopVer Affinity topology version of the job request.
      * @param execName Custom executor name.
+     * @param jobInterruptTimeoutSupplier Supplier of timeout interrupt
+     *      {@link GridJobWorker workers} after {@link GridJobWorker#cancel cancel} im mills.
      */
     GridJobWorker(
         GridKernalContext ctx,
@@ -201,7 +212,6 @@ public class GridJobWorker extends GridWorker implements GridTimeoutObject {
         long createTime,
         GridJobSessionImpl ses,
         GridJobContextImpl jobCtx,
-        byte[] jobBytes,
         ComputeJob job,
         ClusterNode taskNode,
         boolean internal,
@@ -209,10 +219,11 @@ public class GridJobWorker extends GridWorker implements GridTimeoutObject {
         GridJobHoldListener holdLsnr,
         GridReservable partsReservation,
         AffinityTopologyVersion reqTopVer,
-        String execName) {
+        String execName,
+        LongSupplier jobInterruptTimeoutSupplier
+    ) {
         super(ctx.igniteInstanceName(), "grid-job-worker", ctx.log(GridJobWorker.class));
 
-        assert ctx != null;
         assert ses != null;
         assert jobCtx != null;
         assert taskNode != null;
@@ -226,27 +237,23 @@ public class GridJobWorker extends GridWorker implements GridTimeoutObject {
         this.dep = dep;
         this.ses = ses;
         this.jobCtx = jobCtx;
-        this.jobBytes = jobBytes;
         this.taskNode = taskNode;
         this.internal = internal;
         this.holdLsnr = holdLsnr;
         this.partsReservation = partsReservation;
         this.reqTopVer = reqTopVer;
         this.execName = execName;
-
-        if (job != null)
-            this.job = job;
+        this.jobInterruptTimeoutSupplier = jobInterruptTimeoutSupplier;
+        this.job = job;
 
         log = U.logger(ctx, logRef, this);
-
-        marsh = ctx.config().getMarshaller();
 
         UUID locNodeId = ctx.discovery().localNode().id();
 
         jobTopic = TOPIC_JOB.topic(ses.getJobId(), locNodeId);
         taskTopic = TOPIC_TASK.topic(ses.getJobId(), locNodeId);
 
-        secCtx = ctx.security().securityContext();
+        opCtxSnp = OperationContext.createSnapshot();
     }
 
     /**
@@ -263,15 +270,6 @@ public class GridJobWorker extends GridWorker implements GridTimeoutObject {
      */
     public GridDeployment getDeployment() {
         return dep;
-    }
-
-    /**
-     * Returns {@code True} if job was cancelled by the system.
-     *
-     * @return {@code True} if job was cancelled by the system.
-     */
-    boolean isSystemCanceled() {
-        return sysCancelled;
     }
 
     /**
@@ -395,7 +393,7 @@ public class GridJobWorker extends GridWorker implements GridTimeoutObject {
      * @return {@code True} if job is timed out.
      */
     public boolean isTimedOut() {
-        return timedOut;
+        return isTimedOut;
     }
 
     /**
@@ -410,7 +408,7 @@ public class GridJobWorker extends GridWorker implements GridTimeoutObject {
         if (finishing.get())
             return;
 
-        timedOut = true;
+        isTimedOut = true;
 
         U.warn(log, "Job has timed out: " + ses);
 
@@ -423,8 +421,8 @@ public class GridJobWorker extends GridWorker implements GridTimeoutObject {
     /**
      * Callback for whenever grid is stopping.
      */
-    public void onStopping() {
-        sysStopping = true;
+    public void onNodeStopping() {
+        isNodeStopping = true;
     }
 
     /**
@@ -442,8 +440,11 @@ public class GridJobWorker extends GridWorker implements GridTimeoutObject {
 
         boolean res;
 
-        if (res = holdLsnr.onHeld(this))
+        if (res = holdLsnr.onHeld(this)) {
             held.incrementAndGet();
+
+            status = SUSPENDED;
+        }
 
         return res;
     }
@@ -461,22 +462,11 @@ public class GridJobWorker extends GridWorker implements GridTimeoutObject {
         IgniteException ex = null;
 
         try {
-            if (job == null) {
-                MarshallerUtils.jobSenderVersion(taskNode.version());
-
-                try {
-                    job = U.unmarshal(marsh, jobBytes, U.resolveClassLoader(dep.classLoader(), ctx.config()));
-                }
-                finally {
-                    MarshallerUtils.jobSenderVersion(null);
-                }
-
-                // No need to hold reference any more.
-                jobBytes = null;
-            }
-
             // Inject resources.
             ctx.resource().inject(dep, taskCls, job, ses, jobCtx);
+
+            // Event notification.
+            evtLsnr.onJobQueued(this);
 
             if (!internal && ctx.event().isRecordable(EVT_JOB_QUEUED))
                 recordEvent(EVT_JOB_QUEUED, "Job got queued for computation.");
@@ -507,26 +497,32 @@ public class GridJobWorker extends GridWorker implements GridTimeoutObject {
 
     /** {@inheritDoc} */
     @Override protected void body() {
-        assert job != null;
+        try (Scope ignored = OperationContext.restoreSnapshot(opCtxSnp)) {
+            assert job != null;
 
-        startTime = U.currentTimeMillis();
+            startTime = U.currentTimeMillis();
 
-        isStarted = true;
+            isStarted = true;
 
-        // Event notification.
-        evtLsnr.onJobStarted(this);
+            status = RUNNING;
 
-        if (!internal && ctx.event().isRecordable(EVT_JOB_STARTED))
-            recordEvent(EVT_JOB_STARTED, /*no message for success*/null);
+            // Event notification.
+            evtLsnr.onJobStarted(this);
 
-        execute0(true);
+            if (!internal && ctx.event().isRecordable(EVT_JOB_STARTED))
+                recordEvent(EVT_JOB_STARTED, /*no message for success*/null);
+
+            execute0(true);
+        }
     }
 
     /**
      * Executes the job.
      */
     public void execute() {
-        execute0(false);
+        try (Scope ignored = OperationContext.restoreSnapshot(opCtxSnp)) {
+            execute0(false);
+        }
     }
 
     /**
@@ -539,7 +535,7 @@ public class GridJobWorker extends GridWorker implements GridTimeoutObject {
 
         SqlFieldsQuery.setThreadedQueryInitiatorId("task:" + ses.getTaskName() + ":" + getJobId());
 
-        try (OperationSecurityContext ignored = ctx.security().withContext(secCtx)) {
+        try {
             if (partsReservation != null) {
                 try {
                     if (!partsReservation.reserve()) {
@@ -552,7 +548,7 @@ public class GridJobWorker extends GridWorker implements GridTimeoutObject {
                     IgniteException ex = new IgniteException("Failed to lock partitions " +
                         "[jobId=" + ses.getJobId() + ", ses=" + ses + ']', e);
 
-                    U.error(log, "Failed to lock partitions [jobId=" + ses.getJobId() + ", ses=" + ses + ']', e);;
+                    U.error(log, "Failed to lock partitions [jobId=" + ses.getJobId() + ", ses=" + ses + ']', e);
 
                     finishJob(null, ex, true);
 
@@ -560,13 +556,11 @@ public class GridJobWorker extends GridWorker implements GridTimeoutObject {
                 }
             }
 
-            if (isCancelled())
-                // If job was cancelled prior to assigning runner to it?
-                super.cancel();
-
             if (!skipNtf) {
-                if (holdLsnr.onUnheld(this))
-                    held.decrementAndGet();
+                if (holdLsnr.onUnheld(this)) {
+                    if (held.decrementAndGet() == 0)
+                        status = RUNNING;
+                }
                 else {
                     if (log.isDebugEnabled())
                         log.debug("Ignoring job execution (job was not held).");
@@ -594,6 +588,12 @@ public class GridJobWorker extends GridWorker implements GridTimeoutObject {
                 else {
                     res = U.wrapThreadLoader(dep.classLoader(), new Callable<Object>() {
                         @Nullable @Override public Object call() {
+                            // The job can be executed by a thread that already holds explicit locks.
+                            GridCacheMvccManager locksMgr = locksManager();
+
+                            Set<GridCacheVersion> locksBefore = locksMgr == null ? Collections.emptySet() :
+                                locksMgr.explicitLockVersions(Thread.currentThread().getId());
+
                             try {
                                 if (internal && ctx.config().isPeerClassLoadingEnabled())
                                     ctx.job().internal(true);
@@ -603,6 +603,8 @@ public class GridJobWorker extends GridWorker implements GridTimeoutObject {
                             finally {
                                 if (internal && ctx.config().isPeerClassLoadingEnabled())
                                     ctx.job().internal(false);
+
+                                releaseLeftExplicitLocks(locksBefore);
                             }
                         }
                     });
@@ -615,7 +617,7 @@ public class GridJobWorker extends GridWorker implements GridTimeoutObject {
                 }
             }
             catch (IgniteException e) {
-                if (sysStopping && e.hasCause(IgniteInterruptedCheckedException.class, InterruptedException.class)) {
+                if (isNodeStopping && e.hasCause(IgniteInterruptedCheckedException.class, InterruptedException.class)) {
                     ex = handleThrowable(e);
 
                     assert ex != null;
@@ -642,7 +644,8 @@ public class GridJobWorker extends GridWorker implements GridTimeoutObject {
                             U.error(log, msg, e);
 
                             ctx.failure().process(new FailureContext(FailureType.CRITICAL_ERROR, e));
-                        } else if (log.isDebugEnabled())
+                        }
+                        else if (log.isDebugEnabled())
                             U.error(log, msg, e);
                     }
 
@@ -682,6 +685,37 @@ public class GridJobWorker extends GridWorker implements GridTimeoutObject {
         }
     }
 
+    /** @return Locks manager. */
+    private GridCacheMvccManager locksManager() {
+        return ctx.cache().context().mvcc();
+    }
+
+    /**
+     * Releases explicit locks acquired but not released by the job. Locks are bound to the thread, so locks left
+     * unreleased would be inherited by the next job executed by the thread or never released if the thread is
+     * terminated. A held job (see {@link org.apache.ignite.compute.ComputeJobContinuation#holdcc()}) may be continued
+     * by another thread, so locks can't be held across continuation calls either.
+     *
+     * @param locksBefore Versions of explicit locks held by the thread before the job execution.
+     */
+    private void releaseLeftExplicitLocks(Set<GridCacheVersion> locksBefore) {
+        try {
+            GridCacheMvccManager locksMgr = locksManager();
+
+            Collection<GridCacheVersion> released = locksMgr == null ? Collections.emptySet() :
+                locksMgr.releaseExplicitLocks(Thread.currentThread().getId(), locksBefore);
+
+            if (!released.isEmpty()) {
+                U.warn(log, "Job finished without releasing explicit locks, the locks have been released forcibly " +
+                    "[taskName=" + ses.getTaskName() + ", jobId=" + ses.getJobId() + ", lockVers=" + released + ']');
+            }
+        }
+        catch (Exception e) {
+            U.error(log, "Failed to release explicit locks left by job [taskName=" + ses.getTaskName() +
+                ", jobId=" + ses.getJobId() + ']', e);
+        }
+    }
+
     /**
      * Handles {@link Throwable} generic exception for task
      * deployment and execution.
@@ -696,7 +730,7 @@ public class GridJobWorker extends GridWorker implements GridTimeoutObject {
 
         // Special handling for weird interrupted exception which
         // happens due to JDk 1.5 bug.
-        if (e instanceof InterruptedException && !sysStopping) {
+        if (e instanceof InterruptedException && !isNodeStopping) {
             msg = "Failed to execute job due to interrupted exception.";
 
             // Turn interrupted exception into checked exception.
@@ -712,7 +746,7 @@ public class GridJobWorker extends GridWorker implements GridTimeoutObject {
 
             ex = new ComputeUserUndeclaredException(msg, e);
         }
-        else if (sysStopping && X.hasCause(e, InterruptedException.class, IgniteInterruptedCheckedException.class)) {
+        else if (isNodeStopping && X.hasCause(e, InterruptedException.class, IgniteInterruptedCheckedException.class)) {
             msg = "Job got interrupted due to system stop (will attempt failover).";
 
             ex = new ComputeExecutionRejectedException(e);
@@ -743,39 +777,34 @@ public class GridJobWorker extends GridWorker implements GridTimeoutObject {
      * @param sys System flag.
      */
     public void cancel(boolean sys) {
-        try {
+        try (Scope ignored = OperationContext.restoreSnapshot(opCtxSnp)) {
+            if (log.isDebugEnabled())
+                log.debug("Cancelling job: " + ses);
+
+            boolean firstCancel = isCancelled.compareAndSet(false, true);
+
+            isCancelledBySystem = sys;
+
+            status = CANCELLED;
+
             final ComputeJob job0 = job;
 
-            if (sys)
-                sysCancelled = true;
-
-            if (job0 != null) {
-                if (log.isDebugEnabled())
-                    log.debug("Cancelling job: " + ses);
-
-                U.wrapThreadLoader(dep.classLoader(), new IgniteRunnable() {
-                    @Override public void run() {
-                        try (OperationSecurityContext c = ctx.security().withContext(secCtx)) {
-                            job0.cancel();
-                        }
-                    }
-                });
+            try {
+                U.wrapThreadLoader(dep.classLoader(), job0::cancel);
             }
+            catch (Throwable e) { // Catch throwable to protect against bad user code.
+                U.error(log, "Failed to cancel job due to undeclared user exception [jobId=" + ses.getJobId() +
+                    ", ses=" + ses + ']', e);
 
-            // Interrupting only when all 'cancelled' flags are set.
-            // This allows the 'job' to determine it's a cancellation.
-            super.cancel();
+                if (e instanceof Error)
+                    throw e;
+            }
+            finally {
+                onCancel(firstCancel);
 
-            if (!internal && ctx.event().isRecordable(EVT_JOB_CANCELLED))
-                recordEvent(EVT_JOB_CANCELLED, "Job was cancelled: " + job0);
-        }
-        // Catch throwable to protect against bad user code.
-        catch (Throwable e) {
-            U.error(log, "Failed to cancel job due to undeclared user exception [jobId=" + ses.getJobId() +
-                ", ses=" + ses + ']', e);
-
-            if (e instanceof Error)
-                throw e;
+                if (!internal && ctx.event().isRecordable(EVT_JOB_CANCELLED))
+                    recordEvent(EVT_JOB_CANCELLED, "Job was cancelled: " + job0);
+            }
         }
     }
 
@@ -804,6 +833,9 @@ public class GridJobWorker extends GridWorker implements GridTimeoutObject {
         evt.taskSessionId(ses.getId());
         evt.type(evtType);
         evt.taskNode(taskNode);
+
+        SecurityContext secCtx = ses.session().initiatorSecurityContext();
+
         evt.taskSubjectId(secCtx != null ? secCtx.subject().id() : null);
 
         ctx.event().record(evt);
@@ -814,30 +846,45 @@ public class GridJobWorker extends GridWorker implements GridTimeoutObject {
      * @param ex Error.
      * @param sndReply If {@code true}, reply will be sent.
      */
-    void finishJob(@Nullable Object res,
+    void finishJob(
+        @Nullable Object res,
         @Nullable IgniteException ex,
-        boolean sndReply) {
+        boolean sndReply
+    ) {
         finishJob(res, ex, sndReply, false);
     }
 
     /**
-     * @param res Resuilt.
+     * @param res Result.
      * @param ex Exception
      * @param sndReply If {@code true}, reply will be sent.
      * @param retry If {@code true}, retry response will be sent.
      */
-    void finishJob(@Nullable Object res,
+    void finishJob(
+        @Nullable Object res,
         @Nullable IgniteException ex,
         boolean sndReply,
-        boolean retry)
-    {
+        boolean retry
+    ) {
+        try (Scope ignored = OperationContext.restoreSnapshot(opCtxSnp)) {
+            finishJob0(res, ex, sndReply, retry);
+        }
+    }
+
+    /** */
+    private void finishJob0(
+        @Nullable Object res,
+        @Nullable IgniteException ex,
+        boolean sndReply,
+        boolean retry
+    ) {
         // Avoid finishing a job more than once from different threads.
         if (!finishing.compareAndSet(false, true))
             return;
 
         // Do not send reply if job has been cancelled from system.
         if (sndReply)
-            sndReply = !sysCancelled;
+            sndReply = !isCancelledBySystem;
 
         // We should save message ID here since listener callback will reset sequence.
         ClusterNode sndNode = ctx.discovery().node(taskNode.id());
@@ -859,71 +906,21 @@ public class GridJobWorker extends GridWorker implements GridTimeoutObject {
                         U.warn(log, "Failed to reply to sender node because it left grid [nodeId=" + taskNode.id() +
                             ", ses=" + ses + ", jobId=" + ses.getJobId() + ", job=" + job + ']');
 
+                        status = FAILED;
+
                         // Record job reply failure.
                         if (!internal && ctx.event().isRecordable(EVT_JOB_FAILED))
                             evts = addEvent(evts, EVT_JOB_FAILED, "Job reply failed (task node left grid): " + job);
                     }
                     else {
                         try {
-                            byte[] resBytes = null;
-                            byte[] exBytes = null;
-                            byte[] attrBytes = null;
-
                             boolean loc = ctx.localNodeId().equals(sndNode.id()) && !ctx.config().isMarshalLocalJobs();
 
                             Map<Object, Object> attrs = jobCtx.getAttributes();
 
-                            // Try serialize response, and if exception - return to client.
-                            if (!loc) {
-                                try {
-                                    resBytes = U.marshal(marsh, res);
-                                }
-                                catch (IgniteCheckedException e) {
-                                    resBytes = U.marshal(marsh, null);
-
-                                    if (ex != null)
-                                        ex.addSuppressed(e);
-                                    else
-                                        ex = U.convertException(e);
-
-                                    logError("Failed to serialize job response [nodeId=" + taskNode.id() +
-                                        ", ses=" + ses + ", jobId=" + ses.getJobId() + ", job=" + job +
-                                        ", resCls=" + (res == null ? null : res.getClass()) + ']', e);
-                                }
-
-                                try {
-                                    attrBytes = U.marshal(marsh, attrs);
-                                }
-                                catch (IgniteCheckedException e) {
-                                    attrBytes = U.marshal(marsh, Collections.emptyMap());
-
-                                    if (ex != null)
-                                        ex.addSuppressed(e);
-                                    else
-                                        ex = U.convertException(e);
-
-                                    logError("Failed to serialize job attributes [nodeId=" + taskNode.id() +
-                                        ", ses=" + ses + ", jobId=" + ses.getJobId() + ", job=" + job +
-                                        ", attrs=" + attrs + ']', e);
-                                }
-
-                                try {
-                                    exBytes = U.marshal(marsh, ex);
-                                }
-                                catch (IgniteCheckedException e) {
-                                    String msg = "Failed to serialize job exception [nodeId=" + taskNode.id() +
-                                        ", ses=" + ses + ", jobId=" + ses.getJobId() + ", job=" + job +
-                                        ", msg=\"" + e.getMessage() + "\"]";
-
-                                    ex = new IgniteException(msg);
-
-                                    logError(msg, e);
-
-                                    exBytes = U.marshal(marsh, ex);
-                                }
-                            }
-
                             if (ex != null) {
+                                status = FAILED;
+
                                 if (isStarted) {
                                     // Job failed.
                                     if (!internal && ctx.event().isRecordable(EVT_JOB_FAILED))
@@ -934,21 +931,53 @@ public class GridJobWorker extends GridWorker implements GridTimeoutObject {
                                     evts = addEvent(evts, EVT_JOB_REJECTED, "Job has not been started " +
                                         "[ex=" + ex + ", job=" + job + ']');
                             }
-                            else if (!internal && ctx.event().isRecordable(EVT_JOB_FINISHED))
-                                evts = addEvent(evts, EVT_JOB_FINISHED, /*no message for success. */null);
+                            else {
+                                status = FINISHED;
+
+                                if (!internal && ctx.event().isRecordable(EVT_JOB_FINISHED))
+                                    evts = addEvent(evts, EVT_JOB_FINISHED, /*no message for success. */null);
+                            }
 
                             GridJobExecuteResponse jobRes = new GridJobExecuteResponse(
                                 ctx.localNodeId(),
                                 ses.getId(),
                                 ses.getJobId(),
-                                exBytes,
-                                loc ? ex : null,
-                                resBytes,
-                                loc ? res : null,
-                                attrBytes,
-                                loc ? attrs : null,
+                                ex,
+                                res,
+                                attrs,
                                 isCancelled(),
                                 retry ? ctx.cache().context().exchange().readyAffinityVersion() : null);
+
+                            if (!loc) {
+                                try {
+                                    CommunicationMarshalling.marshal(jobRes, ctx, null);
+                                }
+                                catch (IgniteCheckedException e) {
+                                    String ids = "[nodeId=" + sndNode.id() + ", ses=" + ses.getId() +
+                                        ", jobId=" + ses.getJobId() + ']';
+
+                                    logError("Failed to serialize job response " + ids, e);
+
+                                    // Drop the payload, keeping the job exception when there is one.
+                                    jobRes = jobRes.withError(jobRes.exception() != null
+                                        ? jobRes.exception()
+                                        : U.convertException(e));
+
+                                    try {
+                                        CommunicationMarshalling.marshal(jobRes, ctx, null);
+                                    }
+                                    catch (IgniteCheckedException e0) {
+                                        // Then the exception itself is what could not be written.
+                                        String errMsg = "Failed to serialize job exception " + ids;
+
+                                        logError(errMsg, e0);
+
+                                        jobRes = jobRes.withError(new IgniteException(errMsg));
+
+                                        CommunicationMarshalling.marshal(jobRes, ctx, null);
+                                    }
+                                }
+                            }
 
                             long timeout = ses.getEndTime() - U.currentTimeMillis();
 
@@ -970,9 +999,10 @@ public class GridJobWorker extends GridWorker implements GridTimeoutObject {
                             }
                             else if (ctx.localNodeId().equals(sndNode.id()))
                                 ctx.task().processJobExecuteResponse(ctx.localNodeId(), jobRes);
-                            else
+                            else {
                                 // Send response to common topic as unordered message.
                                 ctx.io().sendToGridTopic(sndNode, TOPIC_TASK, jobRes, internal ? MANAGEMENT_POOL : SYSTEM_POOL);
+                            }
                         }
                         catch (IgniteCheckedException e) {
                             // Log and invoke the master-leave callback.
@@ -1006,6 +1036,8 @@ public class GridJobWorker extends GridWorker implements GridTimeoutObject {
                 }
                 else {
                     if (ex != null) {
+                        status = FAILED;
+
                         if (isStarted) {
                             if (!internal && ctx.event().isRecordable(EVT_JOB_FAILED))
                                 evts = addEvent(evts, EVT_JOB_FAILED, "Job failed due to exception [ex=" + ex +
@@ -1015,13 +1047,21 @@ public class GridJobWorker extends GridWorker implements GridTimeoutObject {
                             evts = addEvent(evts, EVT_JOB_REJECTED, "Job has not been started [ex=" + ex +
                                 ", job=" + job + ']');
                     }
-                    else if (!internal && ctx.event().isRecordable(EVT_JOB_FINISHED))
-                        evts = addEvent(evts, EVT_JOB_FINISHED, /*no message for success. */null);
+                    else {
+                        status = FINISHED;
+
+                        if (!internal && ctx.event().isRecordable(EVT_JOB_FINISHED))
+                            evts = addEvent(evts, EVT_JOB_FINISHED, /*no message for success. */null);
+                    }
                 }
             }
-            // Job timed out.
-            else if (!internal && ctx.event().isRecordable(EVT_JOB_FAILED))
-                evts = addEvent(evts, EVT_JOB_FAILED, "Job failed due to timeout: " + job);
+            else {
+                // Job timed out.
+                status = FAILED;
+
+                if (!internal && ctx.event().isRecordable(EVT_JOB_FAILED))
+                    evts = addEvent(evts, EVT_JOB_FAILED, "Job failed due to timeout: " + job);
+            }
         }
         finally {
             if (evts != null) {
@@ -1055,7 +1095,7 @@ public class GridJobWorker extends GridWorker implements GridTimeoutObject {
     boolean onMasterNodeLeft() {
         if (job instanceof ComputeJobMasterLeaveAware) {
             if (masterLeaveGuard.compareAndSet(false, true)) {
-                try {
+                try (Scope ignored = OperationContext.restoreSnapshot(opCtxSnp)) {
                     ((ComputeJobMasterLeaveAware)job).onMasterNodeLeft(ses.session());
 
                     if (log.isDebugEnabled())
@@ -1103,6 +1143,13 @@ public class GridJobWorker extends GridWorker implements GridTimeoutObject {
         return ctx.discovery().node(uid) == null || !ctx.discovery().pingNodeNoError(uid);
     }
 
+    /**
+     * @return Job status.
+     */
+    ComputeJobStatusEnum status() {
+        return status;
+    }
+
     /** {@inheritDoc} */
     @Override public int hashCode() {
         IgniteUuid jobId = ses.getJobId();
@@ -1110,6 +1157,64 @@ public class GridJobWorker extends GridWorker implements GridTimeoutObject {
         assert jobId != null;
 
         return jobId.hashCode();
+    }
+
+    /** {@inheritDoc} */
+    @Override protected void onCancel(boolean firstCancelRequest) {
+        if (firstCancelRequest)
+            handleCancel();
+        else {
+            if (log.isDebugEnabled()) {
+                Thread runner = runner();
+
+                log.debug(String.format(
+                    "Worker cancellation is ignored [jobId=%s, interrupted=%s]",
+                    getJobId(),
+                    runner == null ? "unknown" : runner.isInterrupted()
+                ));
+            }
+        }
+    }
+
+    /** {@inheritDoc} */
+    @Override protected void onCancelledBeforeWorkerScheduled() {
+        // To ensure that the worker does not hang if the cancellation was before the start of its execution.
+        handleCancel();
+    }
+
+    /**
+     * Handles the cancellation of the worker.
+     */
+    private void handleCancel() {
+        long timeout = jobInterruptTimeoutSupplier.getAsLong();
+
+        if (timeout > 0) {
+            ctx.timeout().addTimeoutObject(
+                new JobWorkerInterruptionTimeoutObject(this, U.currentTimeMillis() + timeout)
+            );
+
+            if (log.isDebugEnabled()) {
+                log.debug(String.format(
+                    "Worker will be interrupted later [jobId=%s, timeout=%s]",
+                    getJobId(),
+                    U.humanReadableDuration(timeout)
+                ));
+            }
+        }
+        else {
+            Thread runner = runner();
+
+            if (runner != null)
+                runner.interrupt();
+
+            if (log.isDebugEnabled()) {
+                log.debug(String.format(
+                    "Worker is interrupted on cancel [jobId=%s, interrupted=%s]",
+                    getJobId(),
+                    runner == null ? "unknown" : runner.isInterrupted()
+                ));
+            }
+        }
     }
 
     /** {@inheritDoc} */

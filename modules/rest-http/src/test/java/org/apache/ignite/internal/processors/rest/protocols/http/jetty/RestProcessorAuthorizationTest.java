@@ -17,18 +17,16 @@
 
 package org.apache.ignite.internal.processors.rest.protocols.http.jetty;
 
-import java.io.IOException;
-import java.net.HttpURLConnection;
-import java.net.URL;
-import java.net.URLConnection;
 import java.security.Permissions;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.ignite.cluster.ClusterState;
 import org.apache.ignite.internal.GridKernalContext;
 import org.apache.ignite.internal.IgniteEx;
 import org.apache.ignite.internal.processors.rest.GridRestCommand;
+import org.apache.ignite.internal.processors.rest.GridRestResponse;
 import org.apache.ignite.internal.processors.security.GridSecurityProcessor;
 import org.apache.ignite.internal.processors.security.SecurityContext;
 import org.apache.ignite.internal.processors.security.client.CommonSecurityCheckTest;
@@ -37,13 +35,25 @@ import org.apache.ignite.internal.processors.security.impl.TestSecurityPluginPro
 import org.apache.ignite.internal.processors.security.impl.TestSecurityProcessor;
 import org.apache.ignite.internal.util.lang.GridTuple3;
 import org.apache.ignite.internal.util.typedef.F;
+import org.apache.ignite.internal.util.typedef.T2;
 import org.apache.ignite.plugin.PluginProvider;
 import org.apache.ignite.plugin.security.SecurityException;
 import org.apache.ignite.plugin.security.SecurityPermission;
 import org.junit.Test;
 
+import static jakarta.servlet.http.HttpServletResponse.SC_FORBIDDEN;
+import static jakarta.servlet.http.HttpServletResponse.SC_UNAUTHORIZED;
+import static org.apache.ignite.cluster.ClusterState.ACTIVE;
 import static org.apache.ignite.internal.processors.cache.CacheGetRemoveSkipStoreTest.TEST_CACHE;
-import static org.apache.ignite.plugin.security.SecurityPermissionSetBuilder.ALLOW_ALL;
+import static org.apache.ignite.internal.processors.rest.GridRestCommand.CLUSTER_ACTIVATE;
+import static org.apache.ignite.internal.processors.rest.GridRestCommand.CLUSTER_SET_STATE;
+import static org.apache.ignite.internal.processors.rest.GridRestCommand.DESTROY_CACHE;
+import static org.apache.ignite.internal.processors.rest.GridRestCommand.GET_OR_CREATE_CACHE;
+import static org.apache.ignite.internal.processors.rest.protocols.http.jetty.RestSetupSimpleTest.execute;
+import static org.apache.ignite.plugin.security.SecurityPermissionSetBuilder.ALL_PERMISSIONS;
+import static org.apache.ignite.plugin.security.SecurityPermissionSetBuilder.NO_PERMISSIONS;
+import static org.hamcrest.CoreMatchers.containsString;
+import static org.junit.Assert.assertThat;
 
 /**
  * Tests REST processor authorization commands GET_OR_CREATE_CACHE / DESTROY_CACHE.
@@ -51,6 +61,9 @@ import static org.apache.ignite.plugin.security.SecurityPermissionSetBuilder.ALL
 public class RestProcessorAuthorizationTest extends CommonSecurityCheckTest {
     /** */
     private static final String LOGIN = "login";
+
+    /** */
+    private static final String LOGIN_NO_PERMISSIONS = "login_no_permissions";
 
     /** */
     private static final String PWD = "pwd";
@@ -63,7 +76,7 @@ public class RestProcessorAuthorizationTest extends CommonSecurityCheckTest {
         return new TestSecurityPluginProvider(
             name,
             null,
-            ALLOW_ALL,
+            ALL_PERMISSIONS,
             globalAuth,
             clientData()
         ) {
@@ -81,7 +94,8 @@ public class RestProcessorAuthorizationTest extends CommonSecurityCheckTest {
                         SecurityPermission perm,
                         SecurityContext securityCtx
                     ) throws SecurityException {
-                        authorizationCtxList.add(F.t(name, perm, securityCtx));
+                        if (perm.name().startsWith("CACHE_"))
+                            authorizationCtxList.add(F.t(name, perm, securityCtx));
 
                         super.authorize(name, perm, securityCtx);
                     }
@@ -95,11 +109,11 @@ public class RestProcessorAuthorizationTest extends CommonSecurityCheckTest {
     public void testCacheCreateDestroyPermission() throws Exception {
         IgniteEx ignite = startGrid(0);
 
-        ignite.cluster().state(ClusterState.ACTIVE);
+        ignite.cluster().state(ACTIVE);
 
         assertNull(ignite.cache(TEST_CACHE));
 
-        executeCommand(GridRestCommand.GET_OR_CREATE_CACHE, LOGIN, PWD);
+        executeCommand(LOGIN, GET_OR_CREATE_CACHE, new T2<>("cacheName", TEST_CACHE));
 
         GridTuple3<String, SecurityPermission, SecurityContext> ctx = authorizationCtxList.get(0);
 
@@ -111,7 +125,7 @@ public class RestProcessorAuthorizationTest extends CommonSecurityCheckTest {
 
         authorizationCtxList.clear();
 
-        executeCommand(GridRestCommand.DESTROY_CACHE, LOGIN, PWD);
+        executeCommand(LOGIN, DESTROY_CACHE, new T2<>("cacheName", TEST_CACHE));
 
         ctx = authorizationCtxList.get(0);
 
@@ -122,18 +136,102 @@ public class RestProcessorAuthorizationTest extends CommonSecurityCheckTest {
         assertNull(ignite.cache(TEST_CACHE));
     }
 
+    /** @throws Exception if failed. */
+    @Test
+    public void testClusterStateChange() throws Exception {
+        IgniteEx ignite = startGrid(0);
+
+        assertEquals(ClusterState.INACTIVE, ignite.cluster().state());
+
+        GridRestResponse res = executeCommand(LOGIN_NO_PERMISSIONS, CLUSTER_SET_STATE, new T2<>("state", ACTIVE.name()));
+
+        assertEquals(GridRestResponse.STATUS_SECURITY_CHECK_FAILED, res.getSuccessStatus());
+
+        assertEquals(ClusterState.INACTIVE, ignite.cluster().state());
+
+        res = executeCommand(LOGIN, CLUSTER_SET_STATE, new T2<>("state", ACTIVE.name()));
+
+        assertEquals(GridRestResponse.STATUS_SUCCESS, res.getSuccessStatus());
+
+        assertEquals(ACTIVE, ignite.cluster().state());
+    }
+
+    /** @throws Exception if failed. */
+    @Test
+    public void testOldClusterStateChange() throws Exception {
+        IgniteEx ignite = startGrid(0);
+
+        assertEquals(ClusterState.INACTIVE, ignite.cluster().state());
+
+        GridRestResponse res = executeCommand(LOGIN_NO_PERMISSIONS, CLUSTER_ACTIVATE);
+
+        assertEquals(GridRestResponse.STATUS_SECURITY_CHECK_FAILED, res.getSuccessStatus());
+
+        assertEquals(ClusterState.INACTIVE, ignite.cluster().state());
+
+        res = executeCommand(LOGIN, CLUSTER_ACTIVATE);
+
+        assertEquals(GridRestResponse.STATUS_SUCCESS, res.getSuccessStatus());
+
+        assertEquals(ACTIVE, ignite.cluster().state());
+    }
+
+    /** @throws Exception if failed. */
+    @Test
+    public void testRestExtension() throws Exception {
+        IgniteEx ignite = startGrid(0);
+
+        assertThat(execute(SC_UNAUTHORIZED, "/ext1/help"),
+            containsString("Missing or invalid authentication token (maybe expired session)"));
+
+        String sesToken = authenticate(LOGIN_NO_PERMISSIONS);
+
+        assertThat(execute("/ext1/help", new T2<>("sessionToken", sesToken)),
+            containsString("Extension 1."));
+
+        assertThat(execute(SC_FORBIDDEN, "/ext1/deactivate", new T2<>("sessionToken", sesToken)),
+            containsString("Authorization failed."));
+
+        sesToken = authenticate(LOGIN);
+
+        execute("/ext1/deactivate", new T2<>("sessionToken", sesToken));
+
+        assertFalse(ignite.cluster().state().active());
+    }
+
+    /** @return Session token. */
+    private String authenticate(String login) throws Exception {
+        String res = execute("/ignite",
+            new T2<>("cmd", "authenticate"),
+            new T2<>("ignite.login", login),
+            new T2<>("ignite.password", PWD));
+
+        return new ObjectMapper().readTree(res).get("sessionToken").asText();
+    }
+
     /** */
-    private void executeCommand(GridRestCommand cmd, String login, String pwd) throws IOException {
-        String addr = "http://localhost:8080/ignite?cmd=" + cmd.key()
-            + "&cacheName=" + TEST_CACHE
-            + "&ignite.login=" + login + "&ignite.password=" + pwd;
+    @SafeVarargs
+    private GridRestResponse executeCommand(
+        String login,
+        GridRestCommand cmd,
+        T2<String, String>... params
+    ) throws Exception {
+        T2<String, String>[] allParams = new T2[params.length + 3];
 
-        URL url = new URL(addr);
+        allParams[0] = new T2<>("cmd", cmd.key());
+        allParams[1] = new T2<>("ignite.login", login);
+        allParams[2] = new T2<>("ignite.password", PWD);
 
-        URLConnection conn = url.openConnection();
+        System.arraycopy(params, 0, allParams, 3, params.length);
 
-        conn.connect();
+        String res = execute("/ignite", allParams);
 
-        assertEquals(200, ((HttpURLConnection)conn).getResponseCode());
+        return new ObjectMapper().readValue(res, GridRestResponse.class);
+    }
+
+    /** {@inheritDoc} */
+    @Override protected TestSecurityData[] clientData() {
+        return new TestSecurityData[] {new TestSecurityData(LOGIN, PWD, ALL_PERMISSIONS, new Permissions()),
+            new TestSecurityData(LOGIN_NO_PERMISSIONS, PWD, NO_PERMISSIONS, new Permissions())};
     }
 }

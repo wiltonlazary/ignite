@@ -19,6 +19,15 @@ package org.apache.ignite.internal.util.io;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.FileStore;
+import java.nio.file.FileVisitResult;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.SimpleFileVisitor;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.util.Objects;
+import java.util.concurrent.atomic.AtomicLong;
+import org.apache.ignite.IgniteCheckedException;
 import org.apache.ignite.internal.processors.cache.persistence.file.FileIO;
 import org.apache.ignite.internal.processors.cache.persistence.file.FileIOFactory;
 
@@ -83,5 +92,59 @@ public class GridFileUtils {
             if (err)
                 dst.delete();
         }
+    }
+
+    /**
+     * Checks that creating hard links between given paths is available.
+     *
+     * @param path1 The first path.
+     * @param path2 The second path.
+     * @throws IgniteCheckedException If creating hard links is not available.
+     */
+    public static void ensureHardLinkAvailable(Path path1, Path path2) throws IgniteCheckedException {
+        try {
+            FileStore fs1 = Files.getFileStore(path1);
+            FileStore fs2 = Files.getFileStore(path2);
+
+            if (!Objects.equals(fs1.name(), fs2.name())) {
+                throw new IgniteCheckedException("Paths are not stored at the same device or partition. " +
+                    "Creating hard links is not available. [path1=" + path1 + ", path2=" + path2 +
+                    ", fileStoreName1=" + fs1.name() + ", fileStoreName2=" + fs2.name() + ']');
+            }
+        }
+        catch (IOException e) {
+            throw new IgniteCheckedException("Unable to check file stores.", e);
+        }
+    }
+
+    /**
+     * Calculates the total size of all regular files in the given directory (recursively).
+     * Tolerates and skips concurrent modification errors (e.g. file deleted during walk).
+     *
+     * @param path Root directory.
+     * @return Total size in bytes.
+     * @throws IOException If the root directory cannot be entered.
+     */
+    public static long sizeOfDirectory(File path) throws IOException {
+        AtomicLong size = new AtomicLong(0);
+
+        Files.walkFileTree(path.toPath(), new SimpleFileVisitor<>() {
+            @Override public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) {
+                if (attrs.isRegularFile())
+                    size.addAndGet(attrs.size());
+
+                return FileVisitResult.CONTINUE;
+            }
+
+            @Override public FileVisitResult visitFileFailed(Path file, IOException err) throws IOException {
+                // Cannot enter directory at all.
+                if (file.toFile().equals(path))
+                    throw err;
+
+                return FileVisitResult.CONTINUE;
+            }
+        });
+
+        return size.get();
     }
 }

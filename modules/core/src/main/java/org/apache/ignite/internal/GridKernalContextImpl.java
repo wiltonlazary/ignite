@@ -31,16 +31,16 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.Executor;
-import java.util.concurrent.ForkJoinPool;
-
 import org.apache.ignite.IgniteCheckedException;
 import org.apache.ignite.IgniteException;
 import org.apache.ignite.IgniteLogger;
-import org.apache.ignite.IgniteSystemProperties;
 import org.apache.ignite.cluster.ClusterNode;
 import org.apache.ignite.configuration.IgniteConfiguration;
 import org.apache.ignite.failure.FailureType;
+import org.apache.ignite.internal.binary.BinaryMarshaller;
+import org.apache.ignite.internal.binary.GridBinaryMarshaller;
 import org.apache.ignite.internal.cache.query.index.IndexProcessor;
+import org.apache.ignite.internal.cache.transform.CacheObjectTransformerProcessor;
 import org.apache.ignite.internal.maintenance.MaintenanceProcessor;
 import org.apache.ignite.internal.managers.checkpoint.GridCheckpointManager;
 import org.apache.ignite.internal.managers.collision.GridCollisionManager;
@@ -53,12 +53,10 @@ import org.apache.ignite.internal.managers.failover.GridFailoverManager;
 import org.apache.ignite.internal.managers.indexing.GridIndexingManager;
 import org.apache.ignite.internal.managers.loadbalancer.GridLoadBalancerManager;
 import org.apache.ignite.internal.managers.systemview.GridSystemViewManager;
-import org.apache.ignite.internal.managers.tracing.GridTracingManager;
 import org.apache.ignite.internal.processors.affinity.GridAffinityProcessor;
 import org.apache.ignite.internal.processors.cache.CacheConflictResolutionManager;
 import org.apache.ignite.internal.processors.cache.GridCacheProcessor;
 import org.apache.ignite.internal.processors.cache.binary.CacheObjectBinaryProcessorImpl;
-import org.apache.ignite.internal.processors.cache.mvcc.MvccProcessor;
 import org.apache.ignite.internal.processors.cache.persistence.defragmentation.IgniteDefragmentation;
 import org.apache.ignite.internal.processors.cache.persistence.defragmentation.IgniteDefragmentationImpl;
 import org.apache.ignite.internal.processors.cache.persistence.filename.PdsFoldersResolver;
@@ -88,18 +86,23 @@ import org.apache.ignite.internal.processors.plugin.IgnitePluginProcessor;
 import org.apache.ignite.internal.processors.pool.PoolProcessor;
 import org.apache.ignite.internal.processors.port.GridPortProcessor;
 import org.apache.ignite.internal.processors.query.GridQueryProcessor;
+import org.apache.ignite.internal.processors.query.QueryEngine;
 import org.apache.ignite.internal.processors.resource.GridResourceProcessor;
 import org.apache.ignite.internal.processors.rest.IgniteRestProcessor;
+import org.apache.ignite.internal.processors.rollingupgrade.RollingUpgradeProcessor;
+import org.apache.ignite.internal.processors.rollingupgrade.feature.IgniteNodeFeatureSet;
 import org.apache.ignite.internal.processors.schedule.IgniteScheduleProcessorAdapter;
 import org.apache.ignite.internal.processors.security.IgniteSecurity;
 import org.apache.ignite.internal.processors.segmentation.GridSegmentationProcessor;
-import org.apache.ignite.internal.processors.service.ServiceProcessorAdapter;
+import org.apache.ignite.internal.processors.service.IgniteServiceProcessor;
 import org.apache.ignite.internal.processors.session.GridTaskSessionProcessor;
+import org.apache.ignite.internal.processors.ssl.SslFactoryRegistry;
 import org.apache.ignite.internal.processors.subscription.GridInternalSubscriptionProcessor;
 import org.apache.ignite.internal.processors.task.GridTaskProcessor;
 import org.apache.ignite.internal.processors.timeout.GridTimeoutProcessor;
-import org.apache.ignite.internal.processors.tracing.Tracing;
 import org.apache.ignite.internal.suggestions.GridPerformanceSuggestions;
+import org.apache.ignite.internal.thread.context.DistributedOperationContext;
+import org.apache.ignite.internal.thread.pool.IgniteForkJoinPool;
 import org.apache.ignite.internal.util.IgniteExceptionRegistry;
 import org.apache.ignite.internal.util.spring.IgniteSpringHelper;
 import org.apache.ignite.internal.util.tostring.GridToStringExclude;
@@ -108,10 +111,10 @@ import org.apache.ignite.internal.util.typedef.X;
 import org.apache.ignite.internal.util.typedef.internal.S;
 import org.apache.ignite.internal.util.typedef.internal.U;
 import org.apache.ignite.internal.worker.WorkersRegistry;
-import org.apache.ignite.lang.IgnitePredicate;
 import org.apache.ignite.maintenance.MaintenanceRegistry;
 import org.apache.ignite.plugin.PluginNotFoundException;
 import org.apache.ignite.plugin.PluginProvider;
+import org.apache.ignite.plugin.extensions.communication.MessageFactory;
 import org.jetbrains.annotations.Nullable;
 
 import static org.apache.ignite.internal.IgniteComponentType.SPRING;
@@ -121,6 +124,10 @@ import static org.apache.ignite.internal.IgniteComponentType.SPRING;
  */
 @GridToStringExclude
 public class GridKernalContextImpl implements GridKernalContext, Externalizable {
+    static {
+        GridBinaryMarshaller.binaryContextSupplier(() -> IgnitionEx.localIgnite().context().cacheObjects().binaryContext());
+    }
+
     /** */
     private static final long serialVersionUID = 0L;
 
@@ -184,10 +191,6 @@ public class GridKernalContextImpl implements GridKernalContext, Externalizable 
     @GridToStringExclude
     private IgniteDefragmentation defragMgr;
 
-    /** */
-    @GridToStringExclude
-    private GridTracingManager tracingMgr;
-
     /*
      * Processors.
      * ==========
@@ -195,7 +198,7 @@ public class GridKernalContextImpl implements GridKernalContext, Externalizable 
 
     /** */
     @GridToStringInclude
-    private ClientListenerProcessor sqlListenerProc;
+    private ClientListenerProcessor clientListenerProc;
 
     /** */
     @GridToStringInclude
@@ -235,7 +238,7 @@ public class GridKernalContextImpl implements GridKernalContext, Externalizable 
 
     /** */
     @GridToStringInclude
-    private ServiceProcessorAdapter srvcProc;
+    private IgniteServiceProcessor srvcProc;
 
     /** */
     @GridToStringInclude
@@ -260,6 +263,10 @@ public class GridKernalContextImpl implements GridKernalContext, Externalizable 
     /** */
     @GridToStringInclude
     private GridPortProcessor portProc;
+
+    /** */
+    @GridToStringExclude
+    private SslFactoryRegistry sslFactories;
 
     /** */
     @GridToStringInclude
@@ -321,10 +328,6 @@ public class GridKernalContextImpl implements GridKernalContext, Externalizable 
     @GridToStringExclude
     private DataStructuresProcessor dataStructuresProc;
 
-    /** Cache mvcc coordinators. */
-    @GridToStringExclude
-    private MvccProcessor coordProc;
-
     /** Diagnostic processor. */
     @GridToStringInclude
     private DiagnosticProcessor diagnosticProcessor;
@@ -332,6 +335,10 @@ public class GridKernalContextImpl implements GridKernalContext, Externalizable 
     /** */
     @GridToStringExclude
     private MaintenanceProcessor maintenanceProc;
+
+    /** */
+    @GridToStringExclude
+    private CacheObjectTransformerProcessor transProc;
 
     /** */
     @GridToStringExclude
@@ -357,20 +364,21 @@ public class GridKernalContextImpl implements GridKernalContext, Externalizable 
     @GridToStringExclude
     private PerformanceStatisticsProcessor perfStatProc;
 
+    /** Rolling upgrade processor. */
+    @GridToStringExclude
+    private RollingUpgradeProcessor rollUpProc;
+
     /** */
     private Thread.UncaughtExceptionHandler hnd;
 
     /** */
-    private IgniteEx grid;
+    private IgniteKernal grid;
 
     /** */
     private IgniteConfiguration cfg;
 
     /** */
     private GridKernalGateway gw;
-
-    /** Network segmented flag. */
-    private volatile boolean segFlag;
 
     /** Performance suggestions. */
     private final GridPerformanceSuggestions perf = new GridPerformanceSuggestions();
@@ -396,8 +404,8 @@ public class GridKernalContextImpl implements GridKernalContext, Externalizable 
     /** Recovery mode flag. Flag is set to {@code false} when discovery manager started. */
     private boolean recoveryMode = true;
 
-    /** */
-    private final boolean igniteDaemon = IgniteSystemProperties.getBoolean(IgniteSystemProperties.IGNITE_DAEMON);
+    /** Marshaller. */
+    private final BinaryMarshaller marsh = new BinaryMarshaller();
 
     /**
      * No-arg constructor is required by externalization.
@@ -420,11 +428,10 @@ public class GridKernalContextImpl implements GridKernalContext, Externalizable 
     @SuppressWarnings("TypeMayBeWeakened")
     protected GridKernalContextImpl(
         GridLoggerProxy log,
-        IgniteEx grid,
+        IgniteKernal grid,
         IgniteConfiguration cfg,
         GridKernalGateway gw,
         List<PluginProvider> plugins,
-        IgnitePredicate<String> clsFilter,
         WorkersRegistry workerRegistry,
         Thread.UncaughtExceptionHandler hnd,
         LongJVMPauseDetector pauseDetector
@@ -440,9 +447,11 @@ public class GridKernalContextImpl implements GridKernalContext, Externalizable 
         this.hnd = hnd;
         this.pauseDetector = pauseDetector;
 
-        marshCtx = new MarshallerContextImpl(plugins, clsFilter);
+        marshCtx = new MarshallerContextImpl(plugins);
 
         defragMgr = new IgniteDefragmentationImpl(this);
+
+        sslFactories = new SslFactoryRegistry(this);
 
         try {
             spring = SPRING.create(false);
@@ -503,9 +512,6 @@ public class GridKernalContextImpl implements GridKernalContext, Externalizable 
             indexingMgr = (GridIndexingManager)comp;
         else if (comp instanceof GridEncryptionManager)
             encryptionMgr = (GridEncryptionManager)comp;
-        else if (comp instanceof GridTracingManager)
-            tracingMgr = (GridTracingManager) comp;
-
         /*
          * Processors.
          * ==========
@@ -541,8 +547,8 @@ public class GridKernalContextImpl implements GridKernalContext, Externalizable 
             portProc = (GridPortProcessor)comp;
         else if (comp instanceof GridClosureProcessor)
             closProc = (GridClosureProcessor)comp;
-        else if (comp instanceof ServiceProcessorAdapter)
-            srvcProc = (ServiceProcessorAdapter)comp;
+        else if (comp instanceof IgniteServiceProcessor)
+            srvcProc = (IgniteServiceProcessor)comp;
         else if (comp instanceof IgniteScheduleProcessorAdapter)
             scheduleProc = (IgniteScheduleProcessorAdapter)comp;
         else if (comp instanceof GridSegmentationProcessor)
@@ -562,7 +568,7 @@ public class GridKernalContextImpl implements GridKernalContext, Externalizable 
         else if (comp instanceof GridQueryProcessor)
             qryProc = (GridQueryProcessor)comp;
         else if (comp instanceof ClientListenerProcessor)
-            sqlListenerProc = (ClientListenerProcessor)comp;
+            clientListenerProc = (ClientListenerProcessor)comp;
         else if (comp instanceof DataStructuresProcessor)
             dataStructuresProc = (DataStructuresProcessor)comp;
         else if (comp instanceof ClusterProcessor)
@@ -573,8 +579,6 @@ public class GridKernalContextImpl implements GridKernalContext, Externalizable 
             poolProc = (PoolProcessor)comp;
         else if (comp instanceof GridMarshallerMappingProcessor)
             mappingProc = (GridMarshallerMappingProcessor)comp;
-        else if (comp instanceof MvccProcessor)
-            coordProc = (MvccProcessor)comp;
         else if (comp instanceof PdsFoldersResolver)
             pdsFolderRslvr = (PdsFoldersResolver)comp;
         else if (comp instanceof GridInternalSubscriptionProcessor)
@@ -588,31 +592,28 @@ public class GridKernalContextImpl implements GridKernalContext, Externalizable 
         else if (comp instanceof DurableBackgroundTasksProcessor)
             durableBackgroundTasksProcessor = (DurableBackgroundTasksProcessor)comp;
         else if (comp instanceof MaintenanceProcessor)
-            maintenanceProc = (MaintenanceProcessor) comp;
+            maintenanceProc = (MaintenanceProcessor)comp;
+        else if (comp instanceof CacheObjectTransformerProcessor)
+            transProc = (CacheObjectTransformerProcessor)comp;
         else if (comp instanceof PerformanceStatisticsProcessor)
             perfStatProc = (PerformanceStatisticsProcessor)comp;
+        else if (comp instanceof RollingUpgradeProcessor)
+            rollUpProc = (RollingUpgradeProcessor)comp;
         else if (comp instanceof IndexProcessor)
             indexProc = (IndexProcessor)comp;
         else if (!(comp instanceof DiscoveryNodeValidationProcessor
-            || comp instanceof PlatformPluginProcessor))
+            || comp instanceof PlatformPluginProcessor
+            || comp instanceof QueryEngine
+            || comp instanceof SslFactoryRegistry))
             assert (comp instanceof GridPluginComponent) : "Unknown manager class: " + comp.getClass();
 
         if (addToList)
             comps.add(comp);
     }
 
-    /**
-     * @param helper Helper to add.
-     */
-    public void addHelper(Object helper) {
-        assert helper != null;
-
-        assert false : "Unknown helper class: " + helper.getClass();
-    }
-
     /** {@inheritDoc} */
     @Override public boolean isStopping() {
-        return ((IgniteKernal)grid).isStopping();
+        return grid.isStopping();
     }
 
     /** */
@@ -638,6 +639,11 @@ public class GridKernalContextImpl implements GridKernalContext, Externalizable 
     /** {@inheritDoc} */
     @Override public GridKernalGateway gateway() {
         return gw;
+    }
+
+    /** {@inheritDoc} */
+    @Override public IgniteNodeFeatureSet localNodeFeatures() {
+        return rollUpProc.features().localVersionFeatures();
     }
 
     /** {@inheritDoc} */
@@ -691,6 +697,21 @@ public class GridKernalContextImpl implements GridKernalContext, Externalizable 
     }
 
     /** {@inheritDoc} */
+    @Override public MessageFactory messageFactory() {
+        return grid.messageFactory();
+    }
+
+    /** {@inheritDoc} */
+    @Override public DistributedOperationContext distributedOperationContext() {
+        return grid.distributedOperationContext();
+    }
+
+    /** {@inheritDoc} */
+    @Override public CacheObjectTransformerProcessor transformer() {
+        return transProc;
+    }
+
+    /** {@inheritDoc} */
     @Override public GridCacheProcessor cache() {
         return cacheProc;
     }
@@ -711,11 +732,6 @@ public class GridKernalContextImpl implements GridKernalContext, Externalizable 
     }
 
     /** {@inheritDoc} */
-    @Override public Tracing tracing() {
-        return tracingMgr;
-    }
-
-    /** {@inheritDoc} */
     @Override public GridTaskSessionProcessor session() {
         return sesProc;
     }
@@ -726,13 +742,18 @@ public class GridKernalContextImpl implements GridKernalContext, Externalizable 
     }
 
     /** {@inheritDoc} */
-    @Override public ServiceProcessorAdapter service() {
+    @Override public IgniteServiceProcessor service() {
         return srvcProc;
     }
 
     /** {@inheritDoc} */
     @Override public GridPortProcessor ports() {
         return portProc;
+    }
+
+    /** {@inheritDoc} */
+    @Override public SslFactoryRegistry ssl() {
+        return sslFactories;
     }
 
     /** {@inheritDoc} */
@@ -826,8 +847,8 @@ public class GridKernalContextImpl implements GridKernalContext, Externalizable 
     }
 
     /** {@inheritDoc} */
-    @Override public <K, V> DataStreamProcessor<K, V> dataStream() {
-        return (DataStreamProcessor<K, V>)dataLdrProc;
+    @Override public DataStreamProcessor dataStream() {
+        return dataLdrProc;
     }
 
     /** {@inheritDoc} */
@@ -856,18 +877,13 @@ public class GridKernalContextImpl implements GridKernalContext, Externalizable 
     }
 
     /** {@inheritDoc} */
-    @Override public ClientListenerProcessor sqlListener() {
-        return sqlListenerProc;
+    @Override public ClientListenerProcessor clientListener() {
+        return clientListenerProc;
     }
 
     /** {@inheritDoc} */
     @Override public DataStructuresProcessor dataStructures() {
         return dataStructuresProc;
-    }
-
-    /** {@inheritDoc} */
-    @Override public MvccProcessor coordinators() {
-        return coordProc;
     }
 
     /** {@inheritDoc} */
@@ -902,14 +918,6 @@ public class GridKernalContextImpl implements GridKernalContext, Externalizable 
 
         for (GridComponent comp : comps)
             comp.printMemoryStats();
-    }
-
-    /** {@inheritDoc} */
-    @Override public boolean isDaemon() {
-        ClusterNode locNode0 = localNode();
-
-        return locNode0 != null ? locNode0.isDaemon() :
-            (config().isDaemon() || igniteDaemon);
     }
 
     /** {@inheritDoc} */
@@ -1015,7 +1023,7 @@ public class GridKernalContextImpl implements GridKernalContext, Externalizable 
 
     /** {@inheritDoc} */
     @Override public boolean clientNode() {
-        return cfg.isClientMode() || cfg.isDaemon();
+        return cfg.isClientMode();
     }
 
     /** {@inheritDoc} */
@@ -1108,9 +1116,19 @@ public class GridKernalContextImpl implements GridKernalContext, Externalizable 
     }
 
     /** {@inheritDoc} */
+    @Override public RollingUpgradeProcessor rollingUpgrade() {
+        return rollUpProc;
+    }
+
+    /** {@inheritDoc} */
     @Override public Executor getAsyncContinuationExecutor() {
         return config().getAsyncContinuationExecutor() == null
-                ? ForkJoinPool.commonPool()
+                ? IgniteForkJoinPool.commonPool()
                 : config().getAsyncContinuationExecutor();
+    }
+
+    /** {@inheritDoc} */
+    @Override public BinaryMarshaller marshaller() {
+        return marsh;
     }
 }

@@ -19,7 +19,6 @@ package org.apache.ignite.spi.communication.tcp;
 
 import java.io.IOException;
 import java.net.InetSocketAddress;
-import java.nio.ByteBuffer;
 import java.nio.channels.Channel;
 import java.util.BitSet;
 import java.util.Collection;
@@ -47,17 +46,14 @@ import org.apache.ignite.internal.managers.eventstorage.GridLocalEventListener;
 import org.apache.ignite.internal.processors.failure.FailureProcessor;
 import org.apache.ignite.internal.processors.metric.impl.MetricUtils;
 import org.apache.ignite.internal.processors.resource.GridResourceProcessor;
-import org.apache.ignite.internal.processors.tracing.MTC;
 import org.apache.ignite.internal.util.future.GridFinishedFuture;
 import org.apache.ignite.internal.util.future.IgniteFutureImpl;
 import org.apache.ignite.internal.util.nio.GridCommunicationClient;
-import org.apache.ignite.internal.util.nio.GridNioMessageReaderFactory;
-import org.apache.ignite.internal.util.nio.GridNioMessageWriterFactory;
 import org.apache.ignite.internal.util.nio.GridNioRecoveryDescriptor;
 import org.apache.ignite.internal.util.nio.GridNioServer;
 import org.apache.ignite.internal.util.nio.GridNioSession;
 import org.apache.ignite.internal.util.nio.GridNioSessionMetaKey;
-import org.apache.ignite.internal.util.typedef.internal.S;
+import org.apache.ignite.internal.util.tostring.GridToStringInclude;
 import org.apache.ignite.internal.util.typedef.internal.U;
 import org.apache.ignite.internal.worker.WorkersRegistry;
 import org.apache.ignite.lang.IgniteFuture;
@@ -65,24 +61,19 @@ import org.apache.ignite.lang.IgniteInClosure;
 import org.apache.ignite.lang.IgnitePredicate;
 import org.apache.ignite.lang.IgniteRunnable;
 import org.apache.ignite.plugin.extensions.communication.Message;
-import org.apache.ignite.plugin.extensions.communication.MessageFactory;
-import org.apache.ignite.plugin.extensions.communication.MessageFormatter;
-import org.apache.ignite.plugin.extensions.communication.MessageReader;
-import org.apache.ignite.plugin.extensions.communication.MessageWriter;
 import org.apache.ignite.resources.LoggerResource;
 import org.apache.ignite.spi.IgnitePortProtocol;
 import org.apache.ignite.spi.IgniteSpiConsistencyChecked;
 import org.apache.ignite.spi.IgniteSpiContext;
 import org.apache.ignite.spi.IgniteSpiException;
 import org.apache.ignite.spi.IgniteSpiMultipleInstancesSupport;
-import org.apache.ignite.spi.IgniteSpiThread;
 import org.apache.ignite.spi.communication.CommunicationListener;
 import org.apache.ignite.spi.communication.CommunicationSpi;
 import org.apache.ignite.spi.communication.tcp.internal.ClusterStateProvider;
+import org.apache.ignite.spi.communication.tcp.internal.CommunicationConnectionStateHandler;
 import org.apache.ignite.spi.communication.tcp.internal.CommunicationDiscoveryEventListener;
 import org.apache.ignite.spi.communication.tcp.internal.CommunicationListenerEx;
 import org.apache.ignite.spi.communication.tcp.internal.CommunicationTcpUtils;
-import org.apache.ignite.spi.communication.tcp.internal.CommunicationWorker;
 import org.apache.ignite.spi.communication.tcp.internal.ConnectGateway;
 import org.apache.ignite.spi.communication.tcp.internal.ConnectionClientPool;
 import org.apache.ignite.spi.communication.tcp.internal.ConnectionKey;
@@ -96,13 +87,11 @@ import org.apache.ignite.spi.communication.tcp.internal.TcpCommunicationConnecti
 import org.apache.ignite.spi.communication.tcp.internal.TcpCommunicationSpiMBeanImpl;
 import org.apache.ignite.spi.communication.tcp.internal.TcpConnectionIndexAwareMessage;
 import org.apache.ignite.spi.communication.tcp.internal.TcpHandshakeExecutor;
-import org.apache.ignite.spi.communication.tcp.internal.shmem.ShmemAcceptWorker;
-import org.apache.ignite.thread.IgniteThread;
-import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
 import static org.apache.ignite.events.EventType.EVT_NODE_FAILED;
 import static org.apache.ignite.events.EventType.EVT_NODE_LEFT;
+import static org.apache.ignite.internal.processors.metric.impl.MetricUtils.SEPARATOR;
 import static org.apache.ignite.spi.communication.tcp.internal.CommunicationTcpUtils.NOOP;
 import static org.apache.ignite.spi.communication.tcp.internal.TcpConnectionIndexAwareMessage.UNDEFINED_CONNECTION_INDEX;
 
@@ -146,7 +135,6 @@ import static org.apache.ignite.spi.communication.tcp.internal.TcpConnectionInde
  * <li>Local port range (see {@link #setLocalPortRange(int)}</li>
  * <li>Use paired connections (see {@link #setUsePairedConnections(boolean)}</li>
  * <li>Connections per node (see {@link #setConnectionsPerNode(int)})</li>
- * <li>Shared memory port (see {@link #setSharedMemoryPort(int)}</li>
  * <li>Idle connection timeout (see {@link #setIdleConnectionTimeout(long)})</li>
  * <li>Direct or heap buffer allocation (see {@link #setDirectBuffer(boolean)})</li>
  * <li>Direct or heap buffer allocation for sending (see {@link #setDirectSendBuffer(boolean)})</li>
@@ -205,11 +193,8 @@ import static org.apache.ignite.spi.communication.tcp.internal.TcpConnectionInde
  */
 @IgniteSpiMultipleInstancesSupport(true)
 @IgniteSpiConsistencyChecked(optional = false)
+@GridToStringInclude
 public class TcpCommunicationSpi extends TcpCommunicationConfigInitializer {
-    /** IPC error message. */
-    public static final String OUT_OF_RESOURCES_TCP_MSG = "Failed to allocate shared memory segment " +
-        "(switching to TCP, may be slower).";
-
     /** Node attribute that is mapped to node IP addresses (value is <tt>comm.tcp.addrs</tt>). */
     public static final String ATTR_ADDRS = "comm.tcp.addrs";
 
@@ -219,9 +204,6 @@ public class TcpCommunicationSpi extends TcpCommunicationConfigInitializer {
     /** Node attribute that is mapped to node port number (value is <tt>comm.tcp.port</tt>). */
     public static final String ATTR_PORT = "comm.tcp.port";
 
-    /** Node attribute that is mapped to node port number (value is <tt>comm.shmem.tcp.port</tt>). */
-    public static final String ATTR_SHMEM_PORT = "comm.shmem.tcp.port";
-
     /** Node attribute that is mapped to node's external addresses (value is <tt>comm.tcp.ext-addrs</tt>). */
     public static final String ATTR_EXT_ADDRS = "comm.tcp.ext-addrs";
 
@@ -230,9 +212,6 @@ public class TcpCommunicationSpi extends TcpCommunicationConfigInitializer {
 
     /** Default port which node sets listener to (value is <tt>47100</tt>). */
     public static final int DFLT_PORT = 47100;
-
-    /** Default port which node sets listener for shared memory connections (value is <tt>48100</tt>). */
-    public static final int DFLT_SHMEM_PORT = -1;
 
     /** Default idle connection timeout (value is <tt>10</tt>min). */
     public static final long DFLT_IDLE_CONN_TIMEOUT = 10 * 60_000;
@@ -283,18 +262,6 @@ public class TcpCommunicationSpi extends TcpCommunicationConfigInitializer {
 
     /** Default connections per node. */
     public static final int DFLT_CONN_PER_NODE = 1;
-
-    /** Node ID message type. */
-    public static final short NODE_ID_MSG_TYPE = -1;
-
-    /** Recovery last received ID message type. */
-    public static final short RECOVERY_LAST_ID_MSG_TYPE = -2;
-
-    /** Handshake message type. */
-    public static final short HANDSHAKE_MSG_TYPE = -3;
-
-    /** Handshake wait message type. */
-    public static final short HANDSHAKE_WAIT_MSG_TYPE = -28;
 
     /** Communication metrics group name. */
     public static final String COMMUNICATION_METRICS_GROUP_NAME = MetricUtils.metricName("communication", "tcp");
@@ -348,9 +315,6 @@ public class TcpCommunicationSpi extends TcpCommunicationConfigInitializer {
     /** Context initialization latch. */
     private final CountDownLatch ctxInitLatch = new CountDownLatch(1);
 
-    /** Shared memory accept worker. */
-    private volatile ShmemAcceptWorker shmemAcceptWorker;
-
     /** Stopping flag (set to {@code true} when SPI gets stopping signal). */
     private volatile boolean stopping;
 
@@ -361,7 +325,7 @@ public class TcpCommunicationSpi extends TcpCommunicationConfigInitializer {
     private volatile ConnectionClientPool clientPool;
 
     /** Recovery and idle clients handler. */
-    private volatile CommunicationWorker commWorker;
+    private volatile CommunicationConnectionStateHandler conStateHnd;
 
     /** Server listener. */
     private volatile InboundConnectionHandler srvLsnr;
@@ -398,10 +362,14 @@ public class TcpCommunicationSpi extends TcpCommunicationConfigInitializer {
     }
 
     /**
-     * @return Listener.
+     * @param metricName Metric name.
+     * @return {@code True} if the metric name is a pure TCP Communication metric. {@code False} if is other metric or
+     * metric of other TCP Communication component.
      */
-    public CommunicationListener getListener() {
-        return lsnr;
+    public static boolean isCommunicationMetrics(String metricName) {
+        return metricName.startsWith(COMMUNICATION_METRICS_GROUP_NAME + SEPARATOR)
+            && !metricName.startsWith(ConnectionClientPool.SHARED_METRICS_REGISTRY_NAME + SEPARATOR)
+            && !metricName.equals(ConnectionClientPool.SHARED_METRICS_REGISTRY_NAME);
     }
 
     /** {@inheritDoc} */
@@ -440,63 +408,17 @@ public class TcpCommunicationSpi extends TcpCommunicationConfigInitializer {
         return metricsLsnr.receivedBytesCount();
     }
 
-    /**
-     * Gets received messages counts (grouped by type).
-     *
-     * @return Map containing message types and respective counts.
-     */
-    public Map<String, Long> getReceivedMessagesByType() {
-        return metricsLsnr.receivedMessagesByType();
-    }
-
-    /**
-     * Gets received messages counts (grouped by node).
-     *
-     * @return Map containing sender nodes and respective counts.
-     */
-    public Map<UUID, Long> getReceivedMessagesByNode() {
-        return metricsLsnr.receivedMessagesByNode();
-    }
-
-    /**
-     * Gets sent messages counts (grouped by type).
-     *
-     * @return Map containing message types and respective counts.
-     */
-    public Map<String, Long> getSentMessagesByType() {
-        return metricsLsnr.sentMessagesByType();
-    }
-
-    /**
-     * Gets sent messages counts (grouped by node).
-     *
-     * @return Map containing receiver nodes and respective counts.
-     */
-    public Map<UUID, Long> getSentMessagesByNode() {
-        return metricsLsnr.sentMessagesByNode();
-    }
-
     /** {@inheritDoc} */
     @Override public int getOutboundMessagesQueueSize() {
-        GridNioServer<Message> srv = nioSrvWrapper.nio();
+        if (metricsLsnr == null)
+            return 0;
 
-        return srv != null ? srv.outboundMessagesQueueSize() : 0;
+        return metricsLsnr.outboundMessagesQueueSize();
     }
 
     /** {@inheritDoc} */
     @Override public void resetMetrics() {
         metricsLsnr.resetMetrics();
-    }
-
-    /**
-     * @param consistentId Consistent id of the node.
-     * @param nodeId Left node ID.
-     */
-    void onNodeLeft(Object consistentId, UUID nodeId) {
-        assert nodeId != null;
-
-        metricsLsnr.onNodeLeft(consistentId);
-        clientPool.onNodeLeft(nodeId);
     }
 
     /**
@@ -638,7 +560,7 @@ public class TcpCommunicationSpi extends TcpCommunicationConfigInitializer {
         final Supplier<ClusterNode> locNodeSupplier = () -> getSpiContext().localNode();
         final Supplier<Ignite> igniteExSupplier = this::ignite;
         final Function<UUID, Boolean> pingNode = (nodeId) -> getSpiContext().pingNode(nodeId);
-        final Supplier<FailureProcessor> failureProcessorSupplier =
+        final Supplier<FailureProcessor> failureProcSupplier =
             () -> ignite instanceof IgniteEx ? ((IgniteEx)ignite).context().failure() : null;
         final Supplier<Boolean> isStopped = () -> getSpiContext().isStopping();
 
@@ -648,7 +570,6 @@ public class TcpCommunicationSpi extends TcpCommunicationConfigInitializer {
 
         attributeNames = new AttributeNames(
             createSpiAttributeName(ATTR_PAIRED_CONN),
-            createSpiAttributeName(ATTR_SHMEM_PORT),
             createSpiAttributeName(ATTR_ADDRS),
             createSpiAttributeName(ATTR_HOST_NAMES),
             createSpiAttributeName(ATTR_EXT_ADDRS),
@@ -675,7 +596,7 @@ public class TcpCommunicationSpi extends TcpCommunicationConfigInitializer {
         }
 
         if (cfg.connectionsPerNode() > 1)
-            connPlc = new RoundRobinConnectionPolicy(cfg);
+            connPlc = new RoundRobinConnectionPolicy(cfg.connectionsPerNode());
         else
             connPlc = new FirstConnectionPolicy();
 
@@ -686,16 +607,16 @@ public class TcpCommunicationSpi extends TcpCommunicationConfigInitializer {
             locNodeSupplier,
             stateProvider,
             clientPool,
-            commWorker,
+            conStateHnd,
             connectGate,
-            failureProcessorSupplier,
+            failureProcSupplier,
             attributeNames,
             metricsLsnr,
             nioSrvWrapper,
             ctxInitLatch,
             client,
             igniteExSupplier,
-            new CommunicationListener<Message>() {
+            new CommunicationListener<>() {
                 @Override public void onMessage(UUID nodeId, Message msg, IgniteRunnable msgC) {
                     notifyListener(nodeId, msg, msgC);
                 }
@@ -717,20 +638,19 @@ public class TcpCommunicationSpi extends TcpCommunicationConfigInitializer {
             log,
             cfg,
             attributeNames,
-            tracing,
             nodeGetter,
             locNodeSupplier,
             connectGate,
             stateProvider,
             this::getExceptionRegistry,
-            commWorker,
+            conStateHnd,
             ignite.configuration(),
             this.srvLsnr,
-            getName(),
+            igniteInstanceName,
             getWorkersRegistry(ignite),
             ignite instanceof IgniteEx ? ((IgniteEx)ignite).context().metric() : null,
             this::createTcpClient,
-            new CommunicationListenerEx<Message>() {
+            new CommunicationListenerEx<>() {
                 @Override public void onMessage(UUID nodeId, Message msg, IgniteRunnable msgC) {
                     notifyListener(nodeId, msg, msgC);
                 }
@@ -762,7 +682,8 @@ public class TcpCommunicationSpi extends TcpCommunicationConfigInitializer {
             this,
             stateProvider,
             nioSrvWrapper,
-            getName()
+            getName(),
+            ((IgniteEx)ignite).context().metric()
         ));
 
         this.srvLsnr.setClientPool(clientPool);
@@ -770,13 +691,6 @@ public class TcpCommunicationSpi extends TcpCommunicationConfigInitializer {
         nioSrvWrapper.clientPool(clientPool);
 
         discoLsnr = new CommunicationDiscoveryEventListener(clientPool, metricsLsnr);
-
-        try {
-            shmemSrv = resetShmemServer();
-        }
-        catch (IgniteCheckedException e) {
-            U.warn(log, "Failed to start shared memory communication server.", e);
-        }
 
         try {
             // This method potentially resets local port to the value
@@ -810,7 +724,6 @@ public class TcpCommunicationSpi extends TcpCommunicationConfigInitializer {
             log.debug(configInfo("tcpNoDelay", cfg.tcpNoDelay()));
             log.debug(configInfo("sockSndBuf", cfg.socketSendBuffer()));
             log.debug(configInfo("sockRcvBuf", cfg.socketReceiveBuffer()));
-            log.debug(configInfo("shmemPort", cfg.shmemPort()));
             log.debug(configInfo("msgQueueLimit", cfg.messageQueueLimit()));
             log.debug(configInfo("connectionsPerNode", cfg.connectionsPerNode()));
 
@@ -842,76 +755,15 @@ public class TcpCommunicationSpi extends TcpCommunicationConfigInitializer {
                 "potential OOMEs when running cache operations in FULL_ASYNC or PRIMARY_SYNC modes " +
                 "due to message queues growth on sender and receiver sides.");
 
-        if (shmemSrv != null) {
-
-            MessageFactory msgFactory = new MessageFactory() {
-                private MessageFactory impl;
-
-                @Nullable @Override public Message create(short type) {
-                    if (impl == null)
-                        impl = getSpiContext().messageFactory();
-
-                    assert impl != null;
-
-                    return impl.create(type);
-                }
-            };
-
-            GridNioMessageWriterFactory writerFactory = new GridNioMessageWriterFactory() {
-                private MessageFormatter formatter;
-
-                @Override public MessageWriter writer(GridNioSession ses) throws IgniteCheckedException {
-                    if (formatter == null)
-                        formatter = getSpiContext().messageFormatter();
-
-                    assert formatter != null;
-
-                    ConnectionKey connKey = ses.meta(CONN_IDX_META);
-
-                    return connKey != null ? formatter.writer(connKey.nodeId()) : null;
-                }
-            };
-
-            GridNioMessageReaderFactory readerFactory = new GridNioMessageReaderFactory() {
-                private MessageFormatter formatter;
-
-                @Override public MessageReader reader(GridNioSession ses, MessageFactory msgFactory)
-                    throws IgniteCheckedException {
-                    if (formatter == null)
-                        formatter = getSpiContext().messageFormatter();
-
-                    assert formatter != null;
-
-                    ConnectionKey connKey = ses.meta(CONN_IDX_META);
-
-                    return connKey != null ? formatter.reader(connKey.nodeId(), msgFactory) : null;
-                }
-            };
-
-            shmemAcceptWorker = new ShmemAcceptWorker(
-                igniteInstanceName,
-                srvLsnr,
-                shmemSrv,
-                metricsLsnr,
-                log,
-                msgFactory,
-                writerFactory,
-                readerFactory,
-                tracing
-            );
-
-            new IgniteThread(shmemAcceptWorker).start();
-        }
-
         nioSrvWrapper.start();
 
-        this.commWorker = new CommunicationWorker(
+        this.conStateHnd = new CommunicationConnectionStateHandler(
             igniteInstanceName,
             log,
             cfg,
             attributeNames,
             clientPool,
-            failureProcessorSupplier,
+            failureProcSupplier,
             nodeGetter,
             pingNode,
             this::getExceptionRegistry,
@@ -920,14 +772,13 @@ public class TcpCommunicationSpi extends TcpCommunicationConfigInitializer {
             getName()
         );
 
-        this.srvLsnr.communicationWorker(commWorker);
-        this.nioSrvWrapper.communicationWorker(commWorker);
+        this.srvLsnr.communicationConnectionStateHandler(conStateHnd);
+        this.nioSrvWrapper.communicationConnectionStateHnd(conStateHnd);
 
-        new IgniteSpiThread(igniteInstanceName, commWorker.name(), log) {
-            @Override protected void body() {
-                commWorker.run();
-            }
-        }.start();
+        conStateHnd.start();
+
+        if (stateProvider.isSslEnabled())
+            ignite.context().ssl().register("communication", ignite.configuration().getSslContextFactory());
 
         // Ack start.
         if (log.isDebugEnabled())
@@ -938,10 +789,6 @@ public class TcpCommunicationSpi extends TcpCommunicationConfigInitializer {
     @Override public void onContextInitialized0(IgniteSpiContext spiCtx) throws IgniteSpiException {
         if (cfg.boundTcpPort() > 0)
             spiCtx.registerPort(cfg.boundTcpPort(), IgnitePortProtocol.TCP);
-
-        // SPI can start without shmem port.
-        if (cfg.boundTcpShmemPort() > 0)
-            spiCtx.registerPort(cfg.boundTcpShmemPort(), IgnitePortProtocol.TCP);
 
         spiCtx.addLocalEventListener(discoLsnr, EVT_NODE_LEFT, EVT_NODE_FAILED);
 
@@ -957,10 +804,12 @@ public class TcpCommunicationSpi extends TcpCommunicationConfigInitializer {
         clientPool.metricsListener(metricsLsnr);
         ((CommunicationDiscoveryEventListener)discoLsnr).metricsListener(metricsLsnr);
 
-        if (shmemAcceptWorker != null)
-            shmemAcceptWorker.metricsListener(metricsLsnr);
-
         ctxInitLatch.countDown();
+    }
+
+    /** @return {@code true} if {@code IgniteSpiContext} is initialized. */
+    public boolean spiContextInitialized() {
+        return ctxInitLatch.getCount() == 0;
     }
 
     /** {@inheritDoc} */
@@ -993,14 +842,11 @@ public class TcpCommunicationSpi extends TcpCommunicationConfigInitializer {
         if (nioSrvWrapper != null)
             nioSrvWrapper.stop();
 
-        if (commWorker != null) {
-            commWorker.stop();
-            U.cancel(commWorker);
-            U.join(commWorker, log);
+        if (conStateHnd != null) {
+            conStateHnd.stop();
+            U.cancel(conStateHnd);
+            U.join(conStateHnd, log);
         }
-
-        U.cancel(shmemAcceptWorker);
-        U.join(shmemAcceptWorker, log);
 
         if (srvLsnr != null)
             srvLsnr.stop();
@@ -1221,10 +1067,17 @@ public class TcpCommunicationSpi extends TcpCommunicationConfigInitializer {
                 if (stopping)
                     throw new IgniteSpiException("Node is stopping.", t);
 
-                // NodeUnreachableException should not be explicitly logged. Error message will appear if inverse
-                // connection attempt fails as well.
-                if (!(t instanceof NodeUnreachableException))
-                    log.error("Failed to send message to remote node [node=" + node + ", msg=" + msg + ']', t);
+                String msgForLog = "Failed to send message to remote node [node=" + node + ", msg=" + msg + ']';
+
+                if (ClientExceptionsUtils.isClientNodeTopologyException(t, node)
+                    || ClientExceptionsUtils.isAttemptToEstablishDirectConnectionWhenOnlyInverseIsAllowed(t))
+                    log.warning(msgForLog, t);
+                else {
+                    // NodeUnreachableException should not be explicitly logged. Error message will appear if inverse
+                    // connection attempt fails as well.
+                    if (!(t instanceof NodeUnreachableException))
+                        log.error(msgForLog, t);
+                }
 
                 if (t instanceof Error)
                     throw (Error)t;
@@ -1265,39 +1118,11 @@ public class TcpCommunicationSpi extends TcpCommunicationConfigInitializer {
     }
 
     /**
-     * Process errors if TCP/IP {@link GridNioSession} creation to remote node hasn't been performed.
-     *
-     * @param node Remote node.
-     * @param addrs Remote node addresses.
-     * @param errs TCP client creation errors.
-     * @throws IgniteCheckedException If failed.
-     */
-    protected void processSessionCreationError(
-        ClusterNode node,
-        Collection<InetSocketAddress> addrs,
-        IgniteCheckedException errs
-    ) throws IgniteCheckedException {
-        nioSrvWrapper.processSessionCreationError(node, addrs, errs);
-    }
-
-    /**
-     * @param node Node.
-     * @return {@code True} if remote current node cannot receive TCP connections. Applicable for client nodes only.
-     */
-    private boolean forceClientToServerConnections(ClusterNode node) {
-        Boolean forceClientToSrvConnections = node.attribute(createSpiAttributeName(ATTR_FORCE_CLIENT_SERVER_CONNECTIONS));
-
-        return Boolean.TRUE.equals(forceClientToSrvConnections);
-    }
-
-    /**
      * @param sndId Sender ID.
      * @param msg Communication message.
      * @param msgC Closure to call when message processing finished.
      */
     protected void notifyListener(UUID sndId, Message msg, IgniteRunnable msgC) {
-        MTC.span().addLog(() -> "Communication listeners notified");
-
         if (this.lsnr != null)
             // Notify listener of a new message.
             this.lsnr.onMessage(sndId, msg, msgC);
@@ -1319,47 +1144,20 @@ public class TcpCommunicationSpi extends TcpCommunicationConfigInitializer {
         if (nioSrvWrapper.nio() != null)
             nioSrvWrapper.nio().stop();
 
-        if (commWorker != null)
-            U.interrupt(commWorker.runner());
+        if (conStateHnd != null)
+            U.interrupt(conStateHnd.runner());
 
-        U.join(commWorker, log);
+        U.join(conStateHnd, log);
 
         clientPool.forceClose();
     }
 
-    /**
-     * @param msg Error message.
-     * @param e Exception.
-     */
-    private void onException(String msg, Exception e) {
-        getExceptionRegistry().onException(msg, e);
-    }
-
     /** {@inheritDoc} */
     @Override public String toString() {
-        return S.toString(TcpCommunicationSpi.class, this);
-    }
-
-    /**
-     * Write message type to byte buffer.
-     *
-     * @param buf Byte buffer.
-     * @param type Message type.
-     */
-    public static void writeMessageType(ByteBuffer buf, short type) {
-        buf.put((byte)(type & 0xFF));
-        buf.put((byte)((type >> 8) & 0xFF));
-    }
-
-    /**
-     * Concatenates the two parameter bytes to form a message type value.
-     *
-     * @param b0 The first byte.
-     * @param b1 The second byte.
-     * @return Message type.
-     */
-    public static short makeMessageType(byte b0, byte b1) {
-        return (short)((b1 & 0xFF) << 8 | b0 & 0xFF);
+        return "TcpCommunicationSpi [" +
+                "ctxInitLatch=" + ctxInitLatch.getCount() +
+                ", stopping=" + stopping +
+                "]";
     }
 
     /**

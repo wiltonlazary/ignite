@@ -136,7 +136,7 @@ public class GridNioSelfTest extends GridCommonAbstractTest {
                     byte[] msg = new byte[MSG_SIZE];
 
                     for (int i = 0; i < msg.length; i++)
-                        msg[i] = (byte) (i ^ (i * i - 1)); // Some data
+                        msg[i] = (byte)(i ^ (i * i - 1)); // Some data
 
                     for (int i = 0; i < RECONNECT_MSG_CNT; i++)
                         validateSendMessage(srvr.port(), msg);
@@ -293,7 +293,7 @@ public class GridNioSelfTest extends GridCommonAbstractTest {
                         byte[] msg = new byte[MSG_SIZE];
 
                         for (int i = 0; i < msg.length; i++)
-                            msg[i] = (byte) (i ^ (i * i - 1)); // Some data
+                            msg[i] = (byte)(i ^ (i * i - 1)); // Some data
 
                         try (Socket s = createSocket()) {
                             s.connect(new InetSocketAddress(U.getLocalHost(), srvr.port()), 1000);
@@ -616,9 +616,8 @@ public class GridNioSelfTest extends GridCommonAbstractTest {
     @SuppressWarnings("unchecked")
     protected GridNioServer.Builder<?> serverBuilder(int port,
         GridNioParser parser,
-        GridNioServerListener lsnr)
-        throws Exception
-    {
+        GridNioServerListener lsnr
+    ) throws Exception {
         return GridNioServer.builder()
             .address(U.getLocalHost())
             .port(port)
@@ -653,7 +652,9 @@ public class GridNioSelfTest extends GridCommonAbstractTest {
                 client = createClient(U.getLocalHost(), srvr.port(), U.getLocalHost());
 
                 client.sendMessage(createMessage(), MSG_SIZE);
+                client.receiveMessage();
                 client.sendMessage(createMessage(), MSG_SIZE);
+                client.receiveMessage();
 
                 client.close();
             }
@@ -677,7 +678,7 @@ public class GridNioSelfTest extends GridCommonAbstractTest {
     public void testAsyncSendReceive() throws Exception {
         CountDownLatch latch = new CountDownLatch(10);
 
-        NioListener lsnr = new NioListener(latch);
+        NioListener lsnr = new NoAckNioListener(latch);
 
         GridNioServer<?> srvr1 = startServer(new BufferedParser(false), lsnr);
         GridNioServer<?> srvr2 = startServer(new BufferedParser(false), lsnr);
@@ -687,7 +688,7 @@ public class GridNioSelfTest extends GridCommonAbstractTest {
         try {
             SocketChannel ch = SocketChannel.open(new InetSocketAddress(U.getLocalHost(), srvr2.port()));
 
-            GridNioFuture<GridNioSession> fut = srvr1.createSession(ch, null, false, null);
+            IgniteInternalFuture<GridNioSession> fut = srvr1.createSession(ch, null, false, null);
 
             ses = fut.get();
 
@@ -730,8 +731,10 @@ public class GridNioSelfTest extends GridCommonAbstractTest {
                     try {
                         client = createClient(U.getLocalHost(), srvr.port(), U.getLocalHost());
 
-                        for (int i = 0; i < MSG_CNT; i++)
+                        for (int i = 0; i < MSG_CNT; i++) {
                             client.sendMessage(data, data.length);
+                            client.receiveMessage();
+                        }
                     }
                     catch (Exception e) {
                         error("Failed to send message.", e);
@@ -891,6 +894,7 @@ public class GridNioSelfTest extends GridCommonAbstractTest {
                             deliveryDurations.put(msg.getId(), start);
 
                             client.sendMessage(data, data.length);
+                            client.receiveMessage();
 
                             long end = System.currentTimeMillis();
 
@@ -1127,7 +1131,7 @@ public class GridNioSelfTest extends GridCommonAbstractTest {
 
             int rangeMax = (int)((i + 1) * guessedMaxDuration / durationRange.length);
 
-            float percents = (float) durationRange[i] * 100 / overall.count();
+            float percents = (float)durationRange[i] * 100 / overall.count();
 
             info(">>> [" + rangeMin + '-' + rangeMax + "] ms: " + String.format("%.2f", percents) + "% (" +
                 durationRange[i] + " messages)");
@@ -1298,13 +1302,13 @@ public class GridNioSelfTest extends GridCommonAbstractTest {
      */
     private static class NioListener extends GridNioServerListenerAdapter<byte[]> {
         /** */
-        private final AtomicInteger msgCnt = new AtomicInteger(0);
+        protected final AtomicInteger msgCnt = new AtomicInteger(0);
 
         /** */
-        private final AtomicBoolean sizeFailed = new AtomicBoolean(false);
+        protected final AtomicBoolean sizeFailed = new AtomicBoolean(false);
 
         /** */
-        private final CountDownLatch latch;
+        protected final CountDownLatch latch;
 
         /**
          * @param latch The latch.
@@ -1334,6 +1338,9 @@ public class GridNioSelfTest extends GridCommonAbstractTest {
 
             if (latch != null)
                 latch.countDown();
+
+            //sending ack of processing message
+            ses.send(new byte[] {(byte)0xDEADBEEF});
         }
 
         /**
@@ -1357,6 +1364,34 @@ public class GridNioSelfTest extends GridCommonAbstractTest {
          */
         public boolean isSizeFailed() {
             return sizeFailed.get();
+        }
+    }
+
+    /**
+     * NIO listener that does not send an ack on receive. Used by tests where both peers run
+     * a {@link GridNioServer} with {@link BufferedParser} (whose {@code encode} skips the size
+     * prefix) — the default ack would be sent as a single raw {@code 0xEF} byte and the receiver's
+     * {@link GridBufferedParser} would later parse four such bytes as {@code 0xEFEFEFEF} and fail.
+     */
+    private static class NoAckNioListener extends NioListener {
+        /**
+         * @param latch The latch.
+         */
+        NoAckNioListener(CountDownLatch latch) {
+            super(latch);
+        }
+
+        /** {@inheritDoc} */
+        @Override public void onMessage(GridNioSession ses, byte[] data) {
+            int expMsgSize = getExpectedMessageSize();
+
+            if (data == null || (expMsgSize != 0 && data.length != expMsgSize))
+                sizeFailed.set(true);
+
+            msgCnt.incrementAndGet();
+
+            if (latch != null)
+                latch.countDown();
         }
     }
 

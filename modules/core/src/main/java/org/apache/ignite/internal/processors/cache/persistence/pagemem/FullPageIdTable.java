@@ -301,24 +301,24 @@ public class FullPageIdTable implements LoadedPagesMap {
     private int getKey(int cacheId, long pageId, int tag, boolean refresh) {
         int step = 1;
 
-        int index = U.safeAbs(FullPageId.hashCode(cacheId, pageId)) % capacity;
+        int idx = U.safeAbs(FullPageId.hashCode(cacheId, pageId)) % capacity;
 
         do {
-            long res = testKeyAt(index, cacheId, pageId, tag);
+            long res = testKeyAt(idx, cacheId, pageId, tag);
 
             if (res == EQUAL)
-                return index;
+                return idx;
             else if (res == EMPTY)
                 return -1;
             else if (res == OUTDATED)
-                return !refresh ? -2 : index;
+                return !refresh ? -2 : idx;
             else
                 assert res == REMOVED || res == NOT_EQUAL;
 
-            index++;
+            idx++;
 
-            if (index >= capacity)
-                index -= capacity;
+            if (idx >= capacity)
+                idx -= capacity;
         }
         while (++step <= maxSteps);
 
@@ -332,19 +332,6 @@ public class FullPageIdTable implements LoadedPagesMap {
      */
     private boolean isRemoved(int grpId, long pageId) {
         return pageId == REMOVED_PAGE_ID && grpId == REMOVED_CACHE_GRP_ID;
-    }
-
-    /**
-     * @param idx cell index, normalized.
-     * @return {@code true} if cell with index idx has state 'Empty'.
-     */
-    private boolean isRemoved(int idx) {
-        long base = entryBase(idx);
-
-        int grpId = GridUnsafe.getInt(base);
-        long pageId = GridUnsafe.getLong(base + PAGE_ID_OFFSET);
-
-        return isRemoved(grpId, pageId);
     }
 
     /**
@@ -364,30 +351,6 @@ public class FullPageIdTable implements LoadedPagesMap {
      */
     private boolean isEmpty(int grpId, long pageId) {
         return pageId == EMPTY_PAGE_ID && grpId == EMPTY_CACHE_GRP_ID;
-    }
-
-    /**
-     * @param idx cell index, normalized.
-     * @return {@code true} if cell with index idx has state 'Empty'.
-     */
-    private boolean isEmpty(int idx) {
-        long base = entryBase(idx);
-
-        int grpId = GridUnsafe.getInt(base);
-        long pageId = GridUnsafe.getLong(base + PAGE_ID_OFFSET);
-
-        return isEmpty(grpId, pageId);
-    }
-
-    /**
-     * Sets cell state to 'Empty'.
-     *
-     * @param idx cell index, normalized.
-     */
-    private void setEmpty(int idx) {
-        setKeyAt(idx, EMPTY_CACHE_GRP_ID, EMPTY_PAGE_ID);
-
-        setValueAt(idx, 0);
     }
 
     /**
@@ -513,7 +476,7 @@ public class FullPageIdTable implements LoadedPagesMap {
     public int distanceFromIdeal(int cacheId, long pageId, int tag) {
         int step = 1;
 
-        int index = U.safeAbs(FullPageId.hashCode(cacheId, pageId)) % capacity;
+        int idx = U.safeAbs(FullPageId.hashCode(cacheId, pageId)) % capacity;
 
         int scans = 0;
         boolean found = false;
@@ -521,7 +484,7 @@ public class FullPageIdTable implements LoadedPagesMap {
         do {
             scans++;
 
-            long res = testKeyAt(index, cacheId, pageId, tag);
+            long res = testKeyAt(idx, cacheId, pageId, tag);
 
             if (res == EQUAL || res == OUTDATED) {
                 found = true;
@@ -533,10 +496,10 @@ public class FullPageIdTable implements LoadedPagesMap {
             else
                 assert res == REMOVED || res == NOT_EQUAL;
 
-            index++;
+            idx++;
 
-            if (index >= capacity)
-                index -= capacity;
+            if (idx >= capacity)
+                idx -= capacity;
         }
         while (++step <= maxSteps);
 
@@ -602,7 +565,7 @@ public class FullPageIdTable implements LoadedPagesMap {
      *
      */
     public void clear() {
-        GridUnsafe.setMemory(valPtr, (long)capacity * BYTES_PER_ENTRY + 8, (byte)0);
+        GridUnsafe.zeroMemory(valPtr, (long)capacity * BYTES_PER_ENTRY + 8);
     }
 
     /**

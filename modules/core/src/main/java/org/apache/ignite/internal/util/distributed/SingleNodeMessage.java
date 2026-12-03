@@ -17,44 +17,48 @@
 
 package org.apache.ignite.internal.util.distributed;
 
-import java.io.Serializable;
-import java.nio.ByteBuffer;
 import java.util.UUID;
+import org.apache.ignite.internal.JdkMarshalled;
+import org.apache.ignite.internal.Order;
+import org.apache.ignite.internal.util.ErrorMessage;
 import org.apache.ignite.internal.util.distributed.DistributedProcess.DistributedProcessType;
-import org.apache.ignite.internal.util.typedef.internal.U;
+import org.apache.ignite.plugin.extensions.communication.AbstractMessage;
 import org.apache.ignite.plugin.extensions.communication.Message;
-import org.apache.ignite.plugin.extensions.communication.MessageReader;
-import org.apache.ignite.plugin.extensions.communication.MessageWriter;
+import org.apache.ignite.plugin.extensions.communication.MessageFactory;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Single node result message.
+ * <p>
+ * The process result travels both transports: this message carries it to the coordinator by Communication, and the
+ * coordinator puts the collected results into the {@link FullMessage} it sends by Discovery.
  *
  * @param <R> Result type.
  * @see DistributedProcess
  * @see FullMessage
  * @see InitMessage
  */
-public class SingleNodeMessage<R extends Serializable> implements Message {
-    /** Serial version uid. */
-    private static final long serialVersionUID = 0L;
-
-    /** Initial channel message type (value is {@code 176}). */
-    public static final short TYPE_CODE = 176;
-
+@JdkMarshalled
+public class SingleNodeMessage<R extends Message> extends AbstractMessage {
     /** Process id. */
-    private UUID processId;
+    @Order(0)
+    UUID processId;
 
     /** Process type. */
-    private int type;
+    @Order(1)
+    int type;
 
     /** Single node response. */
-    private R resp;
+    @Order(value = 2)
+    Message resp;
 
     /** Error. */
-    private Exception err;
+    @Order(3)
+    @Nullable ErrorMessage errMsg;
 
-    /** Empty constructor for marshalling purposes. */
+    /** Default constructor for {@link MessageFactory}. */
     public SingleNodeMessage() {
+        // No-op.
     }
 
     /**
@@ -63,110 +67,13 @@ public class SingleNodeMessage<R extends Serializable> implements Message {
      * @param resp Single node response.
      * @param err Error.
      */
-    public SingleNodeMessage(UUID processId, DistributedProcessType type, R resp, Exception err) {
+    public SingleNodeMessage(UUID processId, DistributedProcessType type, R resp, Throwable err) {
         this.processId = processId;
         this.type = type.ordinal();
         this.resp = resp;
-        this.err = err;
-    }
 
-    /** {@inheritDoc} */
-    @Override public boolean writeTo(ByteBuffer buf, MessageWriter writer) {
-        writer.setBuffer(buf);
-
-        if (!writer.isHeaderWritten()) {
-            if (!writer.writeHeader(directType(), fieldsCount()))
-                return false;
-
-            writer.onHeaderWritten();
-        }
-
-        switch (writer.state()) {
-            case 0:
-                if (!writer.writeUuid("processId", processId))
-                    return false;
-
-                writer.incrementState();
-
-            case 1:
-                if (!writer.writeInt("type", type))
-                    return false;
-
-                writer.incrementState();
-
-            case 2:
-                if (!writer.writeByteArray("data", U.toBytes(resp)))
-                    return false;
-
-                writer.incrementState();
-
-            case 3:
-                if (!writer.writeByteArray("err", U.toBytes(err)))
-                    return false;
-
-                writer.incrementState();
-        }
-
-        return true;
-    }
-
-    /** {@inheritDoc} */
-    @Override public boolean readFrom(ByteBuffer buf, MessageReader reader) {
-        reader.setBuffer(buf);
-
-        if (!reader.beforeMessageRead())
-            return false;
-
-        switch (reader.state()) {
-            case 0:
-                processId = reader.readUuid("processId");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 1:
-                type = reader.readInt("type");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 2:
-                resp = U.fromBytes(reader.readByteArray("data"));
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 3:
-                err = U.fromBytes(reader.readByteArray("err"));
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-        }
-
-        return reader.afterMessageRead(SingleNodeMessage.class);
-    }
-
-    /** {@inheritDoc} */
-    @Override public short directType() {
-        return TYPE_CODE;
-    }
-
-    /** {@inheritDoc} */
-    @Override public byte fieldsCount() {
-        return 4;
-    }
-
-    /** {@inheritDoc} */
-    @Override public void onAckReceived() {
-        // No-op.
+        if (err != null)
+            errMsg = new ErrorMessage(err);
     }
 
     /** @return Process id. */
@@ -181,16 +88,16 @@ public class SingleNodeMessage<R extends Serializable> implements Message {
 
     /** @return Response. */
     public R response() {
-        return resp;
+        return (R)resp;
     }
 
     /** @return {@code True} if finished with error. */
     public boolean hasError() {
-        return err != null;
+        return errMsg != null;
     }
 
     /** @return Error. */
-    public Exception error() {
-        return err;
+    @Nullable public Throwable error() {
+        return ErrorMessage.error(errMsg);
     }
 }

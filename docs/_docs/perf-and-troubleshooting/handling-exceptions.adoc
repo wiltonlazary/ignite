@@ -188,6 +188,10 @@ Ignite support following failure handlers:
 
 |=======================================================================
 
+Failures of the types listed in the `ignoredFailureTypes` property of the handler (`SYSTEM_WORKER_BLOCKED` and
+`SYSTEM_CRITICAL_OPERATION_TIMEOUT` by default) are not handled: Ignite only prints a message to the log file and
+increments the `failure.ignored.{failure_type}` metric, see link:monitoring-metrics/new-metrics#failure-handling[Failure Handling].
+
 === Critical Workers Health Check
 
 Ignite has a number of internal workers that are essential for the cluster to function correctly. If one of them is
@@ -246,3 +250,8 @@ include::{javaFile}[tag=failure-types,indent=0]
 ----
 --
 
+=== Handling Compute Job Exceptions
+
+If link:distributed-computing/map-reduce#compute-task-adapters[ComputeTaskAdapter] is used as Compute Task implementation and any of mapped Compute Jobs throws an exception during execution, the entire Compute Task immediately fails with an `IgniteException`, and all remaining Compute Jobs are stopped asynchronously. Compute Job failures can be tracked in the Ignite log for the message `Remote job throws user exception…`.
+
+NOTE: In this case, there is no guarantee that all Compute Jobs complete execution by the end of Compute Task.

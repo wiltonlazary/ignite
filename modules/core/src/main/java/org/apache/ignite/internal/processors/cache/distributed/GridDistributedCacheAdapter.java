@@ -23,6 +23,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
+import javax.cache.CacheException;
 import org.apache.ignite.IgniteCheckedException;
 import org.apache.ignite.IgniteException;
 import org.apache.ignite.cache.CachePeekMode;
@@ -57,12 +58,11 @@ import org.apache.ignite.internal.util.lang.GridCloseableIterator;
 import org.apache.ignite.internal.util.typedef.internal.S;
 import org.apache.ignite.internal.util.typedef.internal.U;
 import org.apache.ignite.lang.IgniteInClosure;
-import org.apache.ignite.transactions.TransactionIsolation;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 import static org.apache.ignite.internal.processors.cache.distributed.dht.topology.GridDhtPartitionState.OWNING;
-import static org.apache.ignite.internal.processors.task.GridTaskThreadContextKey.TC_SUBGRID;
+import static org.apache.ignite.internal.processors.task.TaskExecutionOptions.options;
 
 /**
  * Distributed cache implementation.
@@ -70,6 +70,10 @@ import static org.apache.ignite.internal.processors.task.GridTaskThreadContextKe
 public abstract class GridDistributedCacheAdapter<K, V> extends GridCacheAdapter<K, V> {
     /** */
     private static final long serialVersionUID = 0L;
+
+    /** Exception thrown when a non-transactional IgniteCache operation is invoked within a transaction. */
+    public static final String NON_TRANSACTIONAL_IGNITE_CACHE_IN_TX_ERROR_MESSAGE = "Failed to invoke a " +
+        "non-transactional IgniteCache %s operation within a transaction.";
 
     /**
      * Empty constructor required by {@link Externalizable}.
@@ -97,17 +101,16 @@ public abstract class GridDistributedCacheAdapter<K, V> extends GridCacheAdapter
     @Override public IgniteInternalFuture<Boolean> txLockAsync(
         Collection<KeyCacheObject> keys,
         long timeout,
+        long waitTimeout,
         IgniteTxLocalEx tx,
         boolean isRead,
         boolean retval,
-        TransactionIsolation isolation,
-        boolean isInvalidate,
         long createTtl,
         long accessTtl
     ) {
         assert tx != null;
 
-        return lockAllAsync(keys, timeout, tx, isInvalidate, isRead, retval, isolation, createTtl, accessTtl);
+        return lockAllAsync(keys, timeout, waitTimeout, tx, isRead, retval, createTtl, accessTtl);
     }
 
     /** {@inheritDoc} */
@@ -117,34 +120,31 @@ public abstract class GridDistributedCacheAdapter<K, V> extends GridCacheAdapter
         // Return value flag is true because we choose to bring values for explicit locks.
         return lockAllAsync(ctx.cacheKeysView(keys),
             timeout,
+            timeout,
             tx,
             false,
-            false,
             /*retval*/true,
-            null,
             -1L,
             -1L);
     }
 
     /**
      * @param keys Keys to lock.
-     * @param timeout Timeout.
+     * @param timeout Transaction timeout.
+     * @param waitTimeout Lock wait timeout.
      * @param tx Transaction
-     * @param isInvalidate Invalidation flag.
      * @param isRead Indicates whether value is read or written.
      * @param retval Flag to return value.
-     * @param isolation Transaction isolation.
      * @param createTtl TTL for create operation.
      * @param accessTtl TTL for read operation.
      * @return Future for locks.
      */
     protected abstract IgniteInternalFuture<Boolean> lockAllAsync(Collection<KeyCacheObject> keys,
         long timeout,
+        long waitTimeout,
         @Nullable IgniteTxLocalEx tx,
-        boolean isInvalidate,
         boolean isRead,
         boolean retval,
-        @Nullable TransactionIsolation isolation,
         long createTtl,
         long accessTtl);
 
@@ -164,6 +164,9 @@ public abstract class GridDistributedCacheAdapter<K, V> extends GridCacheAdapter
 
     /** {@inheritDoc} */
     @Override public void removeAll() throws IgniteCheckedException {
+        if (ctx.grid().transactions().tx() != null)
+            throw new CacheException(String.format(NON_TRANSACTIONAL_IGNITE_CACHE_IN_TX_ERROR_MESSAGE, "removeAll"));
+
         try {
             AffinityTopologyVersion topVer;
 
@@ -184,10 +187,11 @@ public abstract class GridDistributedCacheAdapter<K, V> extends GridCacheAdapter
                 Collection<ClusterNode> nodes = ctx.grid().cluster().forDataNodes(name()).nodes();
 
                 if (!nodes.isEmpty()) {
-                    ctx.kernalContext().task().setThreadContext(TC_SUBGRID, nodes);
-
                     retry = !ctx.kernalContext().task().execute(
-                        new RemoveAllTask(ctx.name(), topVer, skipStore, keepBinary), null).get();
+                        new RemoveAllTask(ctx.name(), topVer, skipStore, keepBinary),
+                        null,
+                        options(nodes)
+                    ).get();
                 }
             }
             while (ctx.affinity().affinityTopologyVersion().compareTo(topVer) != 0 || retry);
@@ -200,6 +204,9 @@ public abstract class GridDistributedCacheAdapter<K, V> extends GridCacheAdapter
 
     /** {@inheritDoc} */
     @Override public IgniteInternalFuture<?> removeAllAsync() {
+        if (ctx.grid().transactions().tx() != null)
+            throw new CacheException(String.format(NON_TRANSACTIONAL_IGNITE_CACHE_IN_TX_ERROR_MESSAGE, "removeAllAsync"));
+
         GridFutureAdapter<Void> opFut = new GridFutureAdapter<>();
 
         AffinityTopologyVersion topVer = ctx.affinity().affinityTopologyVersion();
@@ -225,10 +232,11 @@ public abstract class GridDistributedCacheAdapter<K, V> extends GridCacheAdapter
         Collection<ClusterNode> nodes = ctx.grid().cluster().forDataNodes(name()).nodes();
 
         if (!nodes.isEmpty()) {
-            ctx.kernalContext().task().setThreadContext(TC_SUBGRID, nodes);
-
             IgniteInternalFuture<Boolean> rmvAll = ctx.kernalContext().task().execute(
-                new RemoveAllTask(ctx.name(), topVer, skipStore, keepBinary), null);
+                new RemoveAllTask(ctx.name(), topVer, skipStore, keepBinary),
+                null,
+                options(nodes)
+            );
 
             rmvAll.listen(new IgniteInClosure<IgniteInternalFuture<Boolean>>() {
                 @Override public void apply(IgniteInternalFuture<Boolean> fut) {
@@ -461,13 +469,13 @@ public abstract class GridDistributedCacheAdapter<K, V> extends GridCacheAdapter
                 GridNearCacheAdapter<K, V> near = null;
 
                 if (cache instanceof GridNearCacheAdapter) {
-                    near = ((GridNearCacheAdapter<K, V>) cache);
+                    near = ((GridNearCacheAdapter<K, V>)cache);
                     dht = near.dht();
                 }
                 else
-                    dht = (GridDhtCacheAdapter<K, V>) cache;
+                    dht = (GridDhtCacheAdapter<K, V>)cache;
 
-                try (DataStreamerImpl dataLdr = (DataStreamerImpl) ignite.dataStreamer(cacheName)) {
+                try (DataStreamerImpl dataLdr = (DataStreamerImpl)ignite.dataStreamer(cacheName)) {
                     dataLdr.maxRemapCount(0);
 
                     dataLdr.skipStore(skipStore);
@@ -482,12 +490,12 @@ public abstract class GridDistributedCacheAdapter<K, V> extends GridCacheAdapter
                             IgniteInternalFuture<Boolean> lastFut = ctx.lastRemoveAllJobFut().get();
 
                             if (lastFut != locFut) {
-                                lastFut.listen((IgniteInClosure<IgniteInternalFuture<Boolean>>)fut -> {
+                                lastFut.listen(() -> {
                                     if (lastFut.error() != null)
                                         locFut.onDone(lastFut.error());
                                     else {
                                         try {
-                                            completeWithResult(fut.get());
+                                            completeWithResult(lastFut.get());
                                         }
                                         catch (IgniteCheckedException ignored) {
                                             // Should be never thrown.

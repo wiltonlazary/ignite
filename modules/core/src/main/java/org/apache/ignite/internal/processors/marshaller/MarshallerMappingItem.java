@@ -18,24 +18,36 @@
 package org.apache.ignite.internal.processors.marshaller;
 
 import java.io.Serializable;
+import java.util.Objects;
+import org.apache.ignite.internal.Order;
+import org.apache.ignite.plugin.extensions.communication.AbstractMessage;
 import org.jetbrains.annotations.Nullable;
 
 /**
  *  Used to exchange mapping information on new mapping added or missing mapping requested flows.
  *  See {@link GridMarshallerMappingProcessor} javadoc for more information.
  */
-public final class MarshallerMappingItem implements Serializable {
+public final class MarshallerMappingItem extends AbstractMessage implements Serializable {
     /** */
     private static final long serialVersionUID = 0L;
 
     /** */
-    private final byte platformId;
+    @Order(0)
+    byte platformId;
 
     /** */
-    private final int typeId;
+    @Order(1)
+    int typeId;
 
     /** */
-    private String clsName;
+    @Order(2)
+    String clsName;
+
+    /**
+     * no-op
+     */
+    public MarshallerMappingItem() {
+    }
 
     /**
      * Class name may be null when instance is created to request missing mapping from cluster.
@@ -80,11 +92,11 @@ public final class MarshallerMappingItem implements Serializable {
         if (!(obj instanceof MarshallerMappingItem))
             return false;
 
-        MarshallerMappingItem that = (MarshallerMappingItem) obj;
+        MarshallerMappingItem that = (MarshallerMappingItem)obj;
 
         return platformId == that.platformId
                 && typeId == that.typeId
-                && (clsName != null ? clsName.equals(that.clsName) : that.clsName == null);
+                && (Objects.equals(clsName, that.clsName));
     }
 
     /** {@inheritDoc} */
@@ -96,4 +108,5 @@ public final class MarshallerMappingItem implements Serializable {
     @Override public String toString() {
         return "[platformId: " + platformId + ", typeId:" + typeId + ", clsName: " + clsName + "]";
     }
+
 }

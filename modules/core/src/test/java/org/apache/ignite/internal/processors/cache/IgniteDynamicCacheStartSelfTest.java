@@ -19,7 +19,6 @@ package org.apache.ignite.internal.processors.cache;
 
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.Callable;
@@ -50,11 +49,8 @@ import org.apache.ignite.internal.IgniteKernal;
 import org.apache.ignite.internal.managers.discovery.GridDiscoveryManager;
 import org.apache.ignite.internal.util.typedef.F;
 import org.apache.ignite.internal.util.typedef.G;
-import org.apache.ignite.internal.util.typedef.X;
 import org.apache.ignite.internal.util.typedef.internal.U;
 import org.apache.ignite.lang.IgnitePredicate;
-import org.apache.ignite.lang.IgniteUuid;
-import org.apache.ignite.spi.discovery.tcp.TcpDiscoverySpi;
 import org.apache.ignite.testframework.GridTestUtils;
 import org.apache.ignite.testframework.junits.common.GridCommonAbstractTest;
 import org.junit.Test;
@@ -89,9 +85,6 @@ public class IgniteDynamicCacheStartSelfTest extends GridCommonAbstractTest {
     /** */
     private boolean testAttribute = true;
 
-    /** */
-    private boolean daemon;
-
     /**
      * @return Number of nodes for this test.
      */
@@ -105,9 +98,6 @@ public class IgniteDynamicCacheStartSelfTest extends GridCommonAbstractTest {
     @Override protected IgniteConfiguration getConfiguration(String igniteInstanceName) throws Exception {
         IgniteConfiguration cfg = super.getConfiguration(igniteInstanceName);
 
-        if (cfg.isClientMode())
-            ((TcpDiscoverySpi)cfg.getDiscoverySpi()).setForceServerMode(true);
-
         cfg.setUserAttributes(F.asMap(TEST_ATTRIBUTE_NAME, testAttribute));
 
         CacheConfiguration cacheCfg = new CacheConfiguration(DEFAULT_CACHE_NAME);
@@ -119,9 +109,6 @@ public class IgniteDynamicCacheStartSelfTest extends GridCommonAbstractTest {
         cfg.setCacheConfiguration(cacheCfg);
 
         cfg.setIncludeEventTypes(EVT_CACHE_STARTED, EVT_CACHE_STOPPED, EventType.EVT_CACHE_NODES_LEFT);
-
-        if (daemon)
-            cfg.setDaemon(true);
 
         return cfg;
     }
@@ -188,7 +175,7 @@ public class IgniteDynamicCacheStartSelfTest extends GridCommonAbstractTest {
 
         GridTestUtils.runMultiThreaded(new Callable<Object>() {
             @Override public Object call() throws Exception {
-                futs.add(kernal.context().cache().dynamicDestroyCache(DYNAMIC_CACHE_NAME, false, true, false, null));
+                futs.add(kernal.context().cache().dynamicDestroyCache(DYNAMIC_CACHE_NAME, false, true));
 
                 return null;
             }
@@ -257,7 +244,7 @@ public class IgniteDynamicCacheStartSelfTest extends GridCommonAbstractTest {
             @Override public Object call() throws Exception {
                 IgniteEx kernal = grid(ThreadLocalRandom.current().nextInt(nodeCount()));
 
-                futs.add(kernal.context().cache().dynamicDestroyCache(DYNAMIC_CACHE_NAME, false, true, false, null));
+                futs.add(kernal.context().cache().dynamicDestroyCache(DYNAMIC_CACHE_NAME, false, true));
 
                 return null;
             }
@@ -281,14 +268,6 @@ public class IgniteDynamicCacheStartSelfTest extends GridCommonAbstractTest {
      * @throws Exception If failed.
      */
     @Test
-    public void testStartStopCacheSimpleTransactionalMvcc() throws Exception {
-        checkStartStopCacheSimple(CacheAtomicityMode.TRANSACTIONAL_SNAPSHOT);
-    }
-
-    /**
-     * @throws Exception If failed.
-     */
-    @Test
     public void testStartStopCacheSimpleAtomic() throws Exception {
         checkStartStopCacheSimple(CacheAtomicityMode.ATOMIC);
     }
@@ -299,14 +278,6 @@ public class IgniteDynamicCacheStartSelfTest extends GridCommonAbstractTest {
     @Test
     public void testStartStopCachesSimpleTransactional() throws Exception {
         checkStartStopCachesSimple(CacheAtomicityMode.TRANSACTIONAL);
-    }
-
-    /**
-     * @throws Exception If failed.
-     */
-    @Test
-    public void testStartStopCachesSimpleTransactionalMvcc() throws Exception {
-        checkStartStopCachesSimple(CacheAtomicityMode.TRANSACTIONAL_SNAPSHOT);
     }
 
     /**
@@ -1255,39 +1226,6 @@ public class IgniteDynamicCacheStartSelfTest extends GridCommonAbstractTest {
      * @throws Exception If failed.
      */
     @Test
-    public void testDaemonNode() throws Exception {
-        daemon = true;
-
-        Ignite dNode = startGrid(nodeCount());
-
-        try {
-            CacheConfiguration cfg = new CacheConfiguration(DYNAMIC_CACHE_NAME);
-
-            IgniteCache cache = ignite(0).createCache(cfg);
-
-            try {
-                for (int i = 0; i < 100; i++) {
-                    assertFalse(ignite(0).affinity(DYNAMIC_CACHE_NAME).mapKeyToPrimaryAndBackups(i)
-                        .contains(dNode.cluster().localNode()));
-
-                    cache.put(i, i);
-                }
-            }
-            finally {
-                cache.destroy();
-            }
-        }
-        finally {
-            stopGrid(nodeCount());
-
-            daemon = false;
-        }
-    }
-
-    /**
-     * @throws Exception If failed.
-     */
-    @Test
     public void testAwaitPartitionMapExchange() throws Exception {
         IgniteCache cache = grid(0).getOrCreateCache(new CacheConfiguration(DYNAMIC_CACHE_NAME));
 
@@ -1397,69 +1335,5 @@ public class IgniteDynamicCacheStartSelfTest extends GridCommonAbstractTest {
         }, nodeCount(), "start-stop-cache");
 
         fut.get();
-    }
-
-    /**
-     * @throws Exception If failed.
-     */
-    @Test
-    public void testCacheRestartIsAllowedOnlyToItsInititator() throws Exception {
-        IgniteEx kernal = grid(ThreadLocalRandom.current().nextInt(nodeCount()));
-
-        CacheConfiguration ccfg = new CacheConfiguration("testCacheRestartIsAllowedOnlyToItsInititator");
-
-        kernal.createCache(ccfg);
-
-        IgniteUuid restartId = IgniteUuid.randomUuid();
-
-        kernal.context().cache().dynamicDestroyCache(ccfg.getName(), false, true, true, restartId)
-                .get(getTestTimeout(), TimeUnit.MILLISECONDS);
-
-        try {
-            kernal.createCache(ccfg);
-
-            fail();
-        }
-        catch (Exception e) {
-            assertTrue(X.hasCause(e, CacheExistsException.class));
-
-            System.out.println("User couldn't start new cache with the same name");
-        }
-
-        try {
-            kernal.context().cache().dynamicStartCache(ccfg, ccfg.getName(), null, true, false, true).get();
-
-            fail();
-        }
-        catch (Exception e) {
-            assertTrue(X.hasCause(e, CacheExistsException.class));
-
-            System.out.println("We couldn't start new cache with private API");
-        }
-
-        StoredCacheData storedCacheData = new StoredCacheData(ccfg);
-
-        try {
-            kernal.context().cache().dynamicStartCachesByStoredConf(
-                Collections.singleton(storedCacheData),
-                true,
-                true,
-                false,
-                IgniteUuid.randomUuid()
-            ).get();
-
-            fail();
-        }
-        catch (Exception e) {
-            assertTrue(X.hasCause(e, CacheExistsException.class));
-
-            System.out.println("We couldn't start new cache with wrong restart id.");
-        }
-
-        kernal.context().cache().dynamicStartCachesByStoredConf(Collections.singleton(storedCacheData), true, true, false, restartId).get();
-
-        System.out.println("We successfully restarted cache with initial restartId.");
-
-        kernal.destroyCache(ccfg.getName());
     }
 }

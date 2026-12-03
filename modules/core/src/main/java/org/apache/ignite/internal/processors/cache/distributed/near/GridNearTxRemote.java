@@ -25,6 +25,7 @@ import java.util.Map;
 import java.util.UUID;
 import org.apache.ignite.IgniteCheckedException;
 import org.apache.ignite.internal.processors.affinity.AffinityTopologyVersion;
+import org.apache.ignite.internal.processors.cache.CacheInvalidStateException;
 import org.apache.ignite.internal.processors.cache.CacheObject;
 import org.apache.ignite.internal.processors.cache.GridCacheContext;
 import org.apache.ignite.internal.processors.cache.GridCacheEntryRemovedException;
@@ -35,7 +36,6 @@ import org.apache.ignite.internal.processors.cache.transactions.IgniteTxEntry;
 import org.apache.ignite.internal.processors.cache.transactions.IgniteTxKey;
 import org.apache.ignite.internal.processors.cache.transactions.IgniteTxRemoteStateImpl;
 import org.apache.ignite.internal.processors.cache.version.GridCacheVersion;
-import org.apache.ignite.internal.util.GridLeanMap;
 import org.apache.ignite.internal.util.tostring.GridToStringBuilder;
 import org.apache.ignite.internal.util.typedef.F;
 import org.apache.ignite.internal.util.typedef.internal.U;
@@ -48,13 +48,10 @@ import org.jetbrains.annotations.Nullable;
  */
 public class GridNearTxRemote extends GridDistributedTxRemoteAdapter {
     /** Evicted keys. */
-    private Collection<IgniteTxKey> evicted = new LinkedList<>();
+    private final Collection<IgniteTxKey> evicted = new LinkedList<>();
 
     /** Near node ID. */
-    private UUID nearNodeId;
-
-    /** Near transaction ID. */
-    private GridCacheVersion nearXidVer;
+    private final UUID nearNodeId;
 
     /** Owned versions. */
     private Map<IgniteTxKey, GridCacheVersion> owned;
@@ -83,7 +80,7 @@ public class GridNearTxRemote extends GridDistributedTxRemoteAdapter {
      * @throws IgniteCheckedException If unmarshalling failed.
      */
     public GridNearTxRemote(
-        GridCacheSharedContext ctx,
+        GridCacheSharedContext<?, ?> ctx,
         AffinityTopologyVersion topVer,
         ClassLoader ldr,
         UUID nodeId,
@@ -125,95 +122,24 @@ public class GridNearTxRemote extends GridDistributedTxRemoteAdapter {
 
         int writeSize = writeEntries != null ? Math.max(txSize, writeEntries.size()) : txSize;
 
-        txState = new IgniteTxRemoteStateImpl(Collections.<IgniteTxKey, IgniteTxEntry>emptyMap(),
-            U.<IgniteTxKey, IgniteTxEntry>newLinkedHashMap(writeSize));
+        txState = new IgniteTxRemoteStateImpl(Collections.emptyMap(), U.newLinkedHashMap(writeSize));
 
         if (writeEntries != null) {
             for (IgniteTxEntry entry : writeEntries) {
-                entry.unmarshal(ctx, true, ldr);
+                try {
+                    entry.initializeContext(ctx, topVer, true);
 
-                addEntry(entry);
+                    addEntry(entry);
+                }
+                catch (CacheInvalidStateException e) {
+                    // Cache was destroyed.
+                }
             }
         }
 
         assert topVer != null && topVer.topologyVersion() > 0 : topVer;
 
         topologyVersion(topVer);
-    }
-
-    /**
-     * This constructor is meant for pessimistic transactions.
-     *
-     * @param topVer Transaction topology version.
-     * @param nodeId Node ID.
-     * @param nearNodeId Near node ID.
-     * @param nearXidVer Near transaction ID.
-     * @param xidVer XID version.
-     * @param commitVer Commit version.
-     * @param sys System flag.
-     * @param plc IO policy.
-     * @param concurrency Concurrency level (should be pessimistic).
-     * @param isolation Transaction isolation.
-     * @param invalidate Invalidate flag.
-     * @param timeout Timeout.
-     * @param ctx Cache registry.
-     * @param txSize Expected transaction size.
-     * @param subjId Subject ID.
-     * @param taskNameHash Task name hash code.
-     * @param txLbl Transaction label.
-     */
-    public GridNearTxRemote(
-        GridCacheSharedContext ctx,
-        AffinityTopologyVersion topVer,
-        UUID nodeId,
-        UUID nearNodeId,
-        GridCacheVersion nearXidVer,
-        GridCacheVersion xidVer,
-        GridCacheVersion commitVer,
-        boolean sys,
-        byte plc,
-        TransactionConcurrency concurrency,
-        TransactionIsolation isolation,
-        boolean invalidate,
-        long timeout,
-        int txSize,
-        @Nullable UUID subjId,
-        int taskNameHash,
-        @Nullable String txLbl
-    ) {
-        super(
-            ctx,
-            nodeId,
-            xidVer,
-            commitVer,
-            sys,
-            plc,
-            concurrency,
-            isolation,
-            invalidate,
-            timeout,
-            txSize,
-            subjId,
-            taskNameHash,
-            txLbl
-        );
-
-        assert nearNodeId != null;
-
-        this.nearXidVer = nearXidVer;
-        this.nearNodeId = nearNodeId;
-
-        txState = new IgniteTxRemoteStateImpl(U.<IgniteTxKey, IgniteTxEntry>newLinkedHashMap(1),
-            U.<IgniteTxKey, IgniteTxEntry>newLinkedHashMap(txSize));
-
-        assert topVer != null && topVer.topologyVersion() > 0 : topVer;
-
-        topologyVersion(topVer);
-    }
-
-    /** {@inheritDoc} */
-    @Override public boolean remote() {
-        return true;
     }
 
     /** {@inheritDoc} */
@@ -231,20 +157,8 @@ public class GridNearTxRemote extends GridDistributedTxRemoteAdapter {
         return owned == null ? null : owned.get(key);
     }
 
-    /**
-     * @return Near transaction ID.
-     */
-    @Override public GridCacheVersion nearXidVersion() {
-        return nearXidVer;
-    }
-
     /** {@inheritDoc} */
-    @Override public void setPartitionUpdateCounters(long[] cntrs) {
-        // No-op.
-    }
-
-    /** {@inheritDoc} */
-    @Override public void addActiveCache(GridCacheContext cacheCtx, boolean recovery) throws IgniteCheckedException {
+    @Override public void addActiveCache(GridCacheContext<?, ?> cacheCtx, boolean recovery) {
         throw new UnsupportedOperationException("Near tx doesn't track active caches.");
     }
 
@@ -257,17 +171,11 @@ public class GridNearTxRemote extends GridDistributedTxRemoteAdapter {
         if (F.isEmpty(vers))
             return;
 
+        // The request is done with by now, so its map is taken over instead of being copied.
         if (owned == null)
-            owned = new GridLeanMap<>(vers.size());
-
-        owned.putAll(vers);
-    }
-
-    /**
-     * @return Near node ID.
-     */
-    public UUID nearNodeId() {
-        return nearNodeId;
+            owned = vers;
+        else
+            owned.putAll(vers);
     }
 
     /** {@inheritDoc} */
@@ -288,15 +196,6 @@ public class GridNearTxRemote extends GridDistributedTxRemoteAdapter {
     }
 
     /**
-     * Adds evicted key bytes to evicted collection.
-     *
-     * @param key Evicted key.
-     */
-    void addEvicted(IgniteTxKey key) {
-        evicted.add(key);
-    }
-
-    /**
      * Adds entries to started near remote tx.
      *
      * @param ldr Class loader.
@@ -305,42 +204,39 @@ public class GridNearTxRemote extends GridDistributedTxRemoteAdapter {
      */
     public void addEntries(ClassLoader ldr, Iterable<IgniteTxEntry> entries) throws IgniteCheckedException {
         for (IgniteTxEntry entry : entries) {
-            entry.unmarshal(cctx, true, ldr);
+            try {
+                entry.initializeContext(cctx, topVer, true);
 
-            addEntry(entry);
+                addEntry(entry);
+            }
+            catch (CacheInvalidStateException e) {
+                // Cache was destroyed.
+            }
         }
     }
 
     /**
      * @param entry Entry to enlist.
      * @throws IgniteCheckedException If failed.
-     * @return {@code True} if entry was enlisted.
      */
-    private boolean addEntry(IgniteTxEntry entry) throws IgniteCheckedException {
+    private void addEntry(IgniteTxEntry entry) throws IgniteCheckedException {
         checkInternal(entry.txKey());
 
-        GridCacheContext cacheCtx = entry.context();
+        GridCacheContext<?, ?> cacheCtx = entry.context();
 
         assert cacheCtx.isNear() : entry;
 
         GridNearCacheEntry cached = cacheCtx.near().peekExx(entry.key());
 
-        if (cached == null) {
+        if (cached == null)
             evicted.add(entry.txKey());
-
-            return false;
-        }
         else {
             try {
                 // Unswap is no-op for near cache.
-
                 CacheObject val = cached.peek();
 
-                if (val == null && cached.evictInternal(xidVer, null, false)) {
+                if (val == null && cached.evictInternal(xidVer, null, false))
                     evicted.add(entry.txKey());
-
-                    return false;
-                }
                 else {
                     // Initialize cache entry.
                     entry.cached(cached);
@@ -348,8 +244,6 @@ public class GridNearTxRemote extends GridDistributedTxRemoteAdapter {
                     txState.addWriteEntry(entry.txKey(), entry);
 
                     addExplicit(entry);
-
-                    return true;
                 }
             }
             catch (GridCacheEntryRemovedException ignore) {
@@ -357,8 +251,6 @@ public class GridNearTxRemote extends GridDistributedTxRemoteAdapter {
 
                 if (log.isDebugEnabled())
                     log.debug("Got removed entry when adding to remote transaction (will ignore): " + cached);
-
-                return false;
             }
         }
     }
@@ -370,16 +262,18 @@ public class GridNearTxRemote extends GridDistributedTxRemoteAdapter {
      * @param val Value.
      * @param drVer Data center replication version.
      * @param skipStore Skip store flag.
+     * @param skipReadThrough Skip read-through cache store flag.
      * @throws IgniteCheckedException If failed.
      * @return {@code True} if entry has been enlisted.
      */
     public boolean addEntry(
-        GridCacheContext cacheCtx,
+        GridCacheContext<?, ?> cacheCtx,
         IgniteTxKey key,
         GridCacheOperation op,
         CacheObject val,
         @Nullable GridCacheVersion drVer,
         boolean skipStore,
+        boolean skipReadThrough,
         boolean keepBinary
     ) throws IgniteCheckedException {
         checkInternal(key);
@@ -414,6 +308,7 @@ public class GridNearTxRemote extends GridDistributedTxRemoteAdapter {
                         cached,
                         drVer,
                         skipStore,
+                        skipReadThrough,
                         keepBinary);
 
                     txState.addWriteEntry(key, txEntry);

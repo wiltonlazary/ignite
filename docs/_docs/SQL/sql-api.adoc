@@ -27,13 +27,18 @@ NOTE: If you create tables using JDBC or SQL tools, you do not need to define qu
 
 [NOTE]
 ====
-Indexing capabilities are provided by the 'ignite-indexing' module. If you start Ignite from java code, link:setup#enabling-modules[add this module to the classpath of your application].
+SQL is provided by the `ignite-calcite` module. If you start Ignite from Java code, link:setup#enabling-modules[add this module to the classpath of your application]. See link:SQL/sql-calcite[SQL Engines] for details.
 ====
 
 In Java, queryable fields can be configured in two ways:
 
 * using annotations
 * by defining query entities
+
+[IMPORTANT]
+====
+For a Java `CacheConfiguration`, use either `setIndexedTypes(...)` or `setQueryEntities(...)`. Calling both methods on the same configuration instance throws `CacheException`, regardless of the call order. This also applies to the `indexedTypes` and `queryEntities` properties of a Spring XML cache configuration bean.
+====
 
 
 === @QuerySqlField Annotation
@@ -88,6 +93,27 @@ include::code-snippets/dotnet/UsingSqlApi.cs[tag=queryEntities,indent=0]
 tab:C++[unsupported]
 --
 
+=== Repeated Configuration Calls
+
+The Java `CacheConfiguration.setIndexedTypes(...)` and `CacheConfiguration.setQueryEntities(...)` methods use last-call-wins semantics when called repeatedly through the same API:
+
+* Each `setIndexedTypes(...)` call replaces the previously configured indexed types and query entities. Pass all required key/value type pairs in the same call.
+* Each `setQueryEntities(...)` call replaces the entire query entities collection, including entities with the same value type. Pass the complete collection in the final call.
+* Passing an empty array or `null` to `setIndexedTypes(...)` clears the indexed types and query entities.
+* Passing an empty collection or `null` to `setQueryEntities(...)` clears the query entities.
+
+An empty or `null` argument still selects the corresponding configuration API. Calling `clearQueryEntities()` does not reset that choice and does not allow switching between the two APIs.
+
+These setters configure the cache before creation. Calling them does not update the schema of an already running cache.
+
+When migrating existing configuration code:
+
+* Replace mixed `setIndexedTypes(...)` and `setQueryEntities(...)` calls with a single configuration API. If you use query entities, include all required fields and indexes in those entities.
+* Replace additive `setQueryEntities(...)` calls with one call containing the complete collection.
+* If a configuration helper receives no indexed types and is expected to leave SQL configuration unspecified, skip `setIndexedTypes(...)` rather than calling it with an empty array.
+
+Affinity key configurations have separate update rules; see link:data-modeling/affinity-collocation#configuring-affinity-with-indexed-types[Configuring Affinity with Indexed Types].
+
 == Querying
 
 To execute a select query on a cache, simply create an object of `SqlFieldsQuery` providing the query string to the constructor and run `cache.query(...)`.
@@ -115,6 +141,25 @@ include::code-snippets/cpp/src/sql.cpp[tag=sql-fields-query,indent=0]
 --
 
 `SqlFieldsQuery` returns a cursor that iterates through the results that match the SQL query.
+
+=== Query Initiator ID
+
+To correlate SQL queries with server-side diagnostics, set a query initiator ID
+with `SqlFieldsQuery.setQueryInitiatorId(...)` before executing the query.
+
+[source,java]
+----
+include::{javaSourceFile}[tag=query-initiator-id,indent=0]
+----
+
+Ignite exposes this value in the `INITIATOR_ID` column of the
+link:monitoring-metrics/system-views#sql_queries[SQL_QUERIES] and
+link:monitoring-metrics/system-views#sql_queries_history[SQL_QUERIES_HISTORY]
+system views. Query history aggregates executions of the same query, so the
+`INITIATOR_ID` column in `SQL_QUERIES_HISTORY` contains the value from the latest
+execution and does not preserve initiator IDs from earlier executions.
+Server-side SQL diagnostics, such as long query warning messages, also include
+the `initiatorId` value.
 
 === Local Execution
 
@@ -349,4 +394,4 @@ tab:C++[unsupported]
 
 == Example
 
-The Ignite Community Edition distribution package includes a ready-to-run `SqlDmlExample` as a part of its link:{githubUrl}/examples/src/main/java/org/apache/ignite/examples/sql/SqlDmlExample.java[source code]. This example demonstrates the usage of all the above-mentioned DML operations.
+The Ignite distribution package includes a ready-to-run `SqlDmlExample` as a part of its link:{githubUrl}/examples/src/main/java/org/apache/ignite/examples/sql/SqlDmlExample.java[source code, window=_blank]. This example demonstrates the usage of all the above-mentioned DML operations.

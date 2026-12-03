@@ -37,11 +37,14 @@ import org.apache.ignite.cache.query.SqlQuery;
 import org.apache.ignite.configuration.BinaryConfiguration;
 import org.apache.ignite.configuration.ClientConfiguration;
 import org.apache.ignite.configuration.IgniteConfiguration;
+import org.apache.ignite.internal.IgniteEx;
+import org.apache.ignite.internal.sql.SqlParseException;
 import org.apache.ignite.testframework.GridTestUtils;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.Timeout;
 
+import static org.apache.ignite.testframework.GridTestUtils.assertThrows;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 
@@ -51,7 +54,7 @@ import static org.junit.Assert.assertNotNull;
 public class FunctionalQueryTest {
     /** Per test timeout */
     @Rule
-    public Timeout globalTimeout = new Timeout((int) GridTestUtils.DFLT_TEST_TIMEOUT);
+    public Timeout globalTimeout = new Timeout((int)GridTestUtils.DFLT_TEST_TIMEOUT);
 
     /**
      * Tested API:
@@ -111,8 +114,7 @@ public class FunctionalQueryTest {
                 }
             }
 
-            checkSqlFieldsQuery(cache, minId, pageSize, expSize, exp, true);
-            checkSqlFieldsQuery(cache, minId, pageSize, expSize, exp, false);
+            checkSqlFieldsQuery(cache, minId, pageSize, expSize, exp);
         }
     }
 
@@ -122,14 +124,17 @@ public class FunctionalQueryTest {
      * @param pageSize Page size.
      * @param expSize The size of the expected results.
      * @param exp Expected results.
-     * @param lazy Lazy mode flag.
      */
-    private void checkSqlFieldsQuery(ClientCache<Integer, Person> cache, int minId, int pageSize, int expSize,
-        Map<Integer, Person> exp, boolean lazy) {
+    private void checkSqlFieldsQuery(
+        ClientCache<Integer, Person> cache,
+        int minId,
+        int pageSize,
+        int expSize,
+        Map<Integer, Person> exp
+    ) {
         SqlFieldsQuery qry = new SqlFieldsQuery("select id, name from Person where id >= ?")
             .setArgs(minId)
-            .setPageSize(pageSize)
-            .setLazy(lazy);
+            .setPageSize(pageSize);
 
         try (QueryCursor<List<?>> cur = cache.query(qry)) {
             List<List<?>> res = cur.getAll();
@@ -164,9 +169,9 @@ public class FunctionalQueryTest {
                 )).setSchema("PUBLIC")
             ).getAll();
 
-            final int KEY_COUNT = 10;
+            final int KEY_CNT = 10;
 
-            for (int i = 0; i < KEY_COUNT; ++i) {
+            for (int i = 0; i < KEY_CNT; ++i) {
                 int key = i;
                 Person val = new Person(key, "Person " + i);
 
@@ -189,7 +194,7 @@ public class FunctionalQueryTest {
                     .setPageSize(1)
             ).getAll();
 
-            assertEquals(KEY_COUNT, rows.size());
+            assertEquals(KEY_CNT, rows.size());
         }
     }
 
@@ -295,6 +300,46 @@ public class FunctionalQueryTest {
 
             GridTestUtils.assertThrowsAnyCause(null, () -> client.query(qry).getAll(),
                     ClientException.class, "Illegal partition");
+        }
+    }
+
+    /** */
+    @Test
+    @SuppressWarnings("ThrowableNotThrown")
+    public void testEmptyQuery() {
+        try (IgniteEx srv = (IgniteEx)Ignition.start(Config.getServerConfiguration());
+             IgniteClient client = Ignition.startClient(new ClientConfiguration().setAddresses(Config.SERVER))
+        ) {
+            SqlFieldsQuery empty = new SqlFieldsQuery("");
+
+            assertThrows(null, () -> srv.context().query().querySqlFields(empty, false).getAll(),
+                SqlParseException.class, "Failed to parse SQL");
+
+            assertThrows(null, () -> client.query(empty).getAll(), ClientException.class, "Failed to parse SQL");
+        }
+    }
+
+    /** Tests {@link SqlFieldsQuery} initiator ID parameter. */
+    @Test
+    public void testQueryInitiatorId() {
+        try (Ignite ignored = Ignition.start(Config.getServerConfiguration());
+             IgniteClient client = Ignition.startClient(new ClientConfiguration().setAddresses(Config.SERVER))
+        ) {
+            String initiatorId = "test";
+
+            SqlFieldsQuery qry = new SqlFieldsQuery("SELECT INITIATOR_ID FROM SYS.SQL_QUERIES").setQueryInitiatorId(initiatorId);
+
+            List<List<?>> res = client.query(qry).getAll();
+
+            assertEquals(1, res.size());
+            assertEquals(initiatorId, res.get(0).get(0));
+
+            ClientCache<Object, Object> cache = client.getOrCreateCache(Config.DEFAULT_CACHE_NAME);
+
+            res = cache.query(qry).getAll();
+
+            assertEquals(1, res.size());
+            assertEquals(initiatorId, res.get(0).get(0));
         }
     }
 

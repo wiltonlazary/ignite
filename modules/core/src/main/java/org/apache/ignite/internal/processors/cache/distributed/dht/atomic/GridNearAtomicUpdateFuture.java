@@ -26,7 +26,6 @@ import java.util.Map;
 import java.util.UUID;
 import javax.cache.expiry.ExpiryPolicy;
 import javax.cache.processor.EntryProcessor;
-import org.apache.ignite.IgniteCacheRestartingException;
 import org.apache.ignite.IgniteCheckedException;
 import org.apache.ignite.cache.CacheWriteSynchronizationMode;
 import org.apache.ignite.cluster.ClusterNode;
@@ -48,9 +47,7 @@ import org.apache.ignite.internal.processors.cache.distributed.near.GridNearAtom
 import org.apache.ignite.internal.processors.cache.dr.GridCacheDrInfo;
 import org.apache.ignite.internal.processors.cache.version.GridCacheVersion;
 import org.apache.ignite.internal.util.future.GridFinishedFuture;
-import org.apache.ignite.internal.util.lang.GridPlainRunnable;
 import org.apache.ignite.internal.util.tostring.GridToStringInclude;
-import org.apache.ignite.internal.util.typedef.CI1;
 import org.apache.ignite.internal.util.typedef.F;
 import org.apache.ignite.internal.util.typedef.X;
 import org.apache.ignite.internal.util.typedef.internal.CU;
@@ -69,16 +66,16 @@ import static org.apache.ignite.internal.processors.cache.GridCacheOperation.UPD
  */
 public class GridNearAtomicUpdateFuture extends GridNearAtomicAbstractUpdateFuture {
     /** Keys */
-    private Collection<?> keys;
+    private final Collection<?> keys;
 
     /** Values. */
-    private Collection<?> vals;
+    private final Collection<?> vals;
 
     /** Conflict put values. */
-    private Collection<GridCacheDrInfo> conflictPutVals;
+    private final Collection<GridCacheDrInfo> conflictPutVals;
 
     /** Conflict remove values. */
-    private Collection<GridCacheVersion> conflictRmvVals;
+    private final Collection<GridCacheVersion> conflictRmvVals;
 
     /** Mappings if operations is mapped to more than one node. */
     @GridToStringInclude
@@ -106,13 +103,14 @@ public class GridNearAtomicUpdateFuture extends GridNearAtomicAbstractUpdateFutu
      * @param conflictPutVals Conflict put values (optional).
      * @param conflictRmvVals Conflict remove values (optional).
      * @param retval Return value require flag.
-     * @param rawRetval {@code True} if should return {@code GridCacheReturn} as future result.
      * @param expiryPlc Expiry policy explicitly specified for cache operation.
      * @param filter Entry filter.
      * @param taskNameHash Task name hash code.
      * @param skipStore Skip store flag.
      * @param keepBinary Keep binary flag.
      * @param remapCnt Maximum number of retries.
+     * @param appAttrs Application attributes.
+     * @param keepBinaryInInterceptor Handle binary in interceptor operation flag.
      */
     public GridNearAtomicUpdateFuture(
         GridCacheContext cctx,
@@ -125,29 +123,34 @@ public class GridNearAtomicUpdateFuture extends GridNearAtomicAbstractUpdateFutu
         @Nullable Collection<GridCacheDrInfo> conflictPutVals,
         @Nullable Collection<GridCacheVersion> conflictRmvVals,
         final boolean retval,
-        final boolean rawRetval,
         @Nullable ExpiryPolicy expiryPlc,
         final CacheEntryPredicate[] filter,
         int taskNameHash,
         boolean skipStore,
+        boolean skipReadThrough,
         boolean keepBinary,
         boolean recovery,
-        int remapCnt
+        int remapCnt,
+        @Nullable Map<String, String> appAttrs,
+        boolean keepBinaryInInterceptor
     ) {
-        super(cctx,
+        super(
+            cctx,
             cache,
             syncMode,
             op,
             invokeArgs,
             retval,
-            rawRetval,
             expiryPlc,
             filter,
             taskNameHash,
             skipStore,
+            skipReadThrough,
             keepBinary,
             recovery,
-            remapCnt);
+            remapCnt,
+            appAttrs,
+            keepBinaryInInterceptor);
 
         assert vals == null || vals.size() == keys.size();
         assert conflictPutVals == null || conflictPutVals.size() == keys.size();
@@ -413,11 +416,11 @@ public class GridNearAtomicUpdateFuture extends GridNearAtomicAbstractUpdateFutu
 
                 if (op == TRANSFORM) {
                     if (ret != null) {
-                        assert ret.value() == null || ret.value() instanceof Map : ret.value();
+                        assert ret.value(cctx) == null || ret.value(cctx) instanceof Map : ret.value(cctx);
 
-                        if (ret.value() != null) {
+                        if (ret.value(cctx) != null) {
                             if (opRes != null)
-                                opRes.mergeEntryProcessResults(ret);
+                                opRes.mergeEntryProcessResults(cctx, ret);
                             else
                                 opRes = ret;
                         }
@@ -494,15 +497,7 @@ public class GridNearAtomicUpdateFuture extends GridNearAtomicAbstractUpdateFutu
         if (fut == null)
             fut = new GridFinishedFuture<>(remapTopVer);
 
-        fut.listen(new CI1<IgniteInternalFuture<AffinityTopologyVersion>>() {
-            @Override public void apply(final IgniteInternalFuture<AffinityTopologyVersion> fut) {
-                cctx.kernalContext().closure().runLocalSafe(new GridPlainRunnable() {
-                    @Override public void run() {
-                        mapOnTopology();
-                    }
-                });
-            }
-        });
+        fut.listen(() -> cctx.kernalContext().closure().runLocalSafe(this::mapOnTopology));
     }
 
     /**
@@ -520,8 +515,7 @@ public class GridNearAtomicUpdateFuture extends GridNearAtomicAbstractUpdateFutu
             remapTopVer0 = remapTopVer;
         }
         else {
-            if (err != null &&
-                X.hasCause(err, CachePartialUpdateCheckedException.class) &&
+            if (X.hasCause(err, CachePartialUpdateCheckedException.class) &&
                 X.hasCause(err, ClusterTopologyCheckedException.class) &&
                 storeFuture() &&
                 --remapCnt > 0) {
@@ -622,12 +616,7 @@ public class GridNearAtomicUpdateFuture extends GridNearAtomicAbstractUpdateFutu
         AffinityTopologyVersion topVer;
 
         if (cache.topology().stopping()) {
-            completeFuture(
-                null,
-                cctx.shared().cache().isCacheRestarting(cache.name()) ?
-                    new IgniteCacheRestartingException(cache.name()) :
-                    new CacheStoppedException(cache.name()),
-                null);
+            completeFuture(null, new CacheStoppedException(cache.name()), null);
 
             return;
         }
@@ -648,15 +637,7 @@ public class GridNearAtomicUpdateFuture extends GridNearAtomicAbstractUpdateFutu
         else {
             assert !topLocked : this;
 
-            fut.listen(new CI1<IgniteInternalFuture<AffinityTopologyVersion>>() {
-                @Override public void apply(IgniteInternalFuture<AffinityTopologyVersion> t) {
-                    cctx.kernalContext().closure().runLocalSafe(new GridPlainRunnable() {
-                        @Override public void run() {
-                            mapOnTopology();
-                        }
-                    });
-                }
-            });
+            fut.listen(() -> cctx.kernalContext().closure().runLocalSafe(this::mapOnTopology));
 
             return;
         }
@@ -689,7 +670,7 @@ public class GridNearAtomicUpdateFuture extends GridNearAtomicAbstractUpdateFutu
                     if (req.initMappingLocally() && reqState.mappedNodes.isEmpty())
                         reqState.resetLocalMapping();
 
-                    cctx.io().send(req.nodeId(), req, cctx.ioPolicy());
+                    cctx.io().send(req.nodeId(), wrapWithApplicationAttributes(req), cctx.ioPolicy());
 
                     if (msgLog.isDebugEnabled()) {
                         msgLog.debug("Near update fut, sent request [futId=" + req.futureId() +
@@ -709,15 +690,14 @@ public class GridNearAtomicUpdateFuture extends GridNearAtomicAbstractUpdateFutu
         }
 
         if (locUpdate != null) {
-            cache.updateAllAsyncInternal(cctx.localNode(), locUpdate,
-                new GridDhtAtomicCache.UpdateReplyClosure() {
-                    @Override public void apply(GridNearAtomicAbstractUpdateRequest req, GridNearAtomicUpdateResponse res) {
-                        if (syncMode != FULL_ASYNC)
-                            onPrimaryResponse(res.nodeId(), res, false);
-                        else if (res.remapTopologyVersion() != null)
-                            ((GridDhtAtomicCache)cctx.cache()).remapToNewPrimary(req);
-                    }
-                });
+            cache.updateAllAsyncInternal(cctx.localNode(), locUpdate, new UpdateReplyClosureContextAware() {
+                @Override void apply0(GridNearAtomicAbstractUpdateRequest req, GridNearAtomicUpdateResponse res) {
+                    if (syncMode != FULL_ASYNC)
+                        onPrimaryResponse(res.nodeId(), res, false);
+                    else if (res.remapTopologyVersion() != null)
+                        ((GridDhtAtomicCache<?, ?>)cctx.cache()).remapToNewPrimary(req);
+                }
+            });
         }
 
         if (syncMode == FULL_ASYNC)
@@ -1010,14 +990,16 @@ public class GridNearAtomicUpdateFuture extends GridNearAtomicAbstractUpdateFutu
             PrimaryRequestState mapped = pendingMappings.get(nodeId);
 
             if (mapped == null) {
-                byte flags = GridNearAtomicAbstractUpdateRequest.flags(nearEnabled,
+                short flags = GridNearAtomicAbstractUpdateRequest.flags(nearEnabled,
                     topLocked,
                     retval,
                     mappingKnown,
                     needPrimaryRes,
                     skipStore,
                     keepBinary,
-                    recovery);
+                    recovery,
+                    skipReadThrough,
+                    keepBinaryInInterceptor);
 
                 GridNearAtomicFullUpdateRequest req = new GridNearAtomicFullUpdateRequest(
                     cctx.cacheId(),
@@ -1031,7 +1013,6 @@ public class GridNearAtomicUpdateFuture extends GridNearAtomicAbstractUpdateFutu
                     filter,
                     taskNameHash,
                     flags,
-                    cctx.deploymentEnabled(),
                     keys.size());
 
                 mapped = new PrimaryRequestState(req, nodes, false);
@@ -1123,14 +1104,16 @@ public class GridNearAtomicUpdateFuture extends GridNearAtomicAbstractUpdateFutu
 
         boolean needPrimaryRes = !mappingKnown || primary.isLocal() || nodes.size() == 1 || nearEnabled;
 
-        byte flags = GridNearAtomicAbstractUpdateRequest.flags(nearEnabled,
+        short flags = GridNearAtomicAbstractUpdateRequest.flags(nearEnabled,
             topLocked,
             retval,
             mappingKnown,
             needPrimaryRes,
             skipStore,
             keepBinary,
-            recovery);
+            recovery,
+            skipReadThrough,
+            keepBinaryInInterceptor);
 
         GridNearAtomicFullUpdateRequest req = new GridNearAtomicFullUpdateRequest(
             cctx.cacheId(),
@@ -1144,7 +1127,6 @@ public class GridNearAtomicUpdateFuture extends GridNearAtomicAbstractUpdateFutu
             filter,
             taskNameHash,
             flags,
-            cctx.deploymentEnabled(),
             1);
 
         req.addUpdateEntry(cacheKey,

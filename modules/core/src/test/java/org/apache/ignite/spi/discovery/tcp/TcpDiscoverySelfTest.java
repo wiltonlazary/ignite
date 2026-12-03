@@ -19,9 +19,9 @@ package org.apache.ignite.spi.discovery.tcp;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-import java.io.OutputStream;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
-import java.net.Socket;
+import java.net.NetworkInterface;
 import java.net.SocketTimeoutException;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -38,13 +38,14 @@ import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
+import java.util.regex.Pattern;
 import org.apache.ignite.Ignite;
 import org.apache.ignite.IgniteCache;
 import org.apache.ignite.IgniteCheckedException;
 import org.apache.ignite.IgniteException;
 import org.apache.ignite.IgniteIllegalStateException;
 import org.apache.ignite.Ignition;
-import org.apache.ignite.cluster.ClusterNode;
 import org.apache.ignite.configuration.CacheConfiguration;
 import org.apache.ignite.configuration.IgniteConfiguration;
 import org.apache.ignite.events.DiscoveryEvent;
@@ -57,6 +58,8 @@ import org.apache.ignite.internal.IgniteInterruptedCheckedException;
 import org.apache.ignite.internal.IgniteKernal;
 import org.apache.ignite.internal.managers.discovery.DiscoveryCustomMessage;
 import org.apache.ignite.internal.processors.continuous.StartRoutineAckDiscoveryMessage;
+import org.apache.ignite.internal.processors.marshaller.MappedName;
+import org.apache.ignite.internal.processors.marshaller.MarshallerDataBagItem;
 import org.apache.ignite.internal.processors.port.GridPortRecord;
 import org.apache.ignite.internal.util.GridConcurrentHashSet;
 import org.apache.ignite.internal.util.lang.GridAbsPredicate;
@@ -97,6 +100,8 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.junit.Test;
 
+import static java.net.NetworkInterface.getNetworkInterfaces;
+import static java.util.Collections.list;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.apache.ignite.events.EventType.EVT_JOB_MAPPED;
@@ -110,6 +115,7 @@ import static org.apache.ignite.events.EventType.EVT_TASK_FINISHED;
 import static org.apache.ignite.internal.GridComponent.DiscoveryDataExchangeType.MARSHALLER_PROC;
 import static org.apache.ignite.internal.MarshallerPlatformIds.JAVA_ID;
 import static org.apache.ignite.spi.IgnitePortProtocol.UDP;
+import static org.junit.Assert.assertNotEquals;
 
 /**
  * Test for {@link TcpDiscoverySpi}.
@@ -124,6 +130,9 @@ public class TcpDiscoverySelfTest extends GridCommonAbstractTest {
     /** */
     private UUID nodeId;
 
+    /** Flag to disable metrics for some tests. */
+    private boolean metricsEnabled = true;
+
     /** */
     private static ThreadLocal<TcpDiscoverySpi> nodeSpi = new ThreadLocal<>();
 
@@ -136,6 +145,9 @@ public class TcpDiscoverySelfTest extends GridCommonAbstractTest {
     /** */
     private SegmentationPolicy segPlc;
 
+    /** */
+    private ListeningTestLogger testLog;
+
     /**
      * @throws Exception If fails.
      */
@@ -143,11 +155,34 @@ public class TcpDiscoverySelfTest extends GridCommonAbstractTest {
         super(false);
     }
 
+    /**
+     * Finds a non-loopback, non-point-to-point address suitable for multicast.
+     * Point-to-point interfaces (VPN tunnels) don't support multicast properly on macOS.
+     *
+     * @return Address string or {@code null} if none found.
+     */
+    @Nullable private static String findMulticastAddress() {
+        try {
+            for (NetworkInterface itf : list(getNetworkInterfaces())) {
+                if (!itf.isUp() || itf.isLoopback() || itf.isPointToPoint())
+                    continue;
+
+                for (InetAddress addr : list(itf.getInetAddresses())) {
+                    if (!addr.isLoopbackAddress() && addr.getAddress().length == 4) // IPv4 only.
+                        return addr.getHostAddress();
+                }
+            }
+        }
+        catch (Exception ignored) {
+            // No-op.
+        }
+
+        return null;
+    }
+
     /** {@inheritDoc} */
     @Override protected IgniteConfiguration getConfiguration(String igniteInstanceName) throws Exception {
         IgniteConfiguration cfg = super.getConfiguration(igniteInstanceName);
-
-        ((TcpCommunicationSpi)cfg.getCommunicationSpi()).setSharedMemoryPort(-1);
 
         TcpDiscoverySpi spi = nodeSpi.get();
 
@@ -177,14 +212,16 @@ public class TcpDiscoverySelfTest extends GridCommonAbstractTest {
         else
             cfg.setCacheConfiguration();
 
-        if (segPlc != null)
-            cfg.setSegmentationPolicy(segPlc);
+        cfg.setSegmentationPolicy(segPlc != null ? segPlc : SegmentationPolicy.STOP);
 
         cfg.setIncludeEventTypes(EVT_TASK_FAILED, EVT_TASK_FINISHED, EVT_JOB_MAPPED);
 
         cfg.setIncludeProperties();
 
-        cfg.setMetricsUpdateFrequency(1000);
+        if (!metricsEnabled) {
+            cfg.setMetricsUpdateFrequency(Long.MAX_VALUE);
+            cfg.setClientFailureDetectionTimeout(Long.MAX_VALUE);
+        }
 
         if (!igniteInstanceName.contains("LoopbackProblemTest"))
             cfg.setLocalHost("127.0.0.1");
@@ -200,6 +237,12 @@ public class TcpDiscoverySelfTest extends GridCommonAbstractTest {
 
         if (nodeId != null)
             cfg.setNodeId(nodeId);
+
+        if (testLog != null) {
+            cfg.setGridLogger(testLog);
+
+            testLog = null;
+        }
 
         if (igniteInstanceName.contains("NonSharedIpFinder")) {
             TcpDiscoveryVmIpFinder finder = new TcpDiscoveryVmIpFinder();
@@ -219,8 +262,16 @@ public class TcpDiscoverySelfTest extends GridCommonAbstractTest {
 
             // Loopback multicast discovery is not working on Mac OS
             // (possibly due to http://bugs.sun.com/bugdatabase/view_bug.do?bug_id=7122846).
-            if (U.isMacOs())
-                spi.setLocalAddress(F.first(U.allLocalIps()));
+            if (U.isMacOs()) {
+                String mcastAddr = findMulticastAddress();
+
+                if (mcastAddr != null) {
+                    spi.setLocalAddress(mcastAddr);
+                    finder.setLocalAddress(mcastAddr);
+                }
+                else
+                    spi.setLocalAddress(F.first(U.allLocalIps()));
+            }
         }
         else if (igniteInstanceName.contains("testPingInterruptedOnNodeFailedPingingNode"))
             cfg.setFailureDetectionTimeout(30_000);
@@ -281,7 +332,7 @@ public class TcpDiscoverySelfTest extends GridCommonAbstractTest {
             assertNotNull(node);
             assertNotNull(node.lastSuccessfulAddress());
 
-            LinkedHashSet<InetSocketAddress> addrs = spi1.getNodeAddresses(node);
+            LinkedHashSet<InetSocketAddress> addrs = spi1.getEffectiveNodeAddresses(node);
 
             assertEquals(addrs.iterator().next(), node.lastSuccessfulAddress());
 
@@ -292,7 +343,7 @@ public class TcpDiscoverySelfTest extends GridCommonAbstractTest {
             assertNotNull(node);
             assertNotNull(node.lastSuccessfulAddress());
 
-            addrs = spi1.getNodeAddresses(node);
+            addrs = spi1.getEffectiveNodeAddresses(node);
             assertEquals(addrs.iterator().next(), node.lastSuccessfulAddress());
 
             node = (TcpDiscoveryNode)spi2.getNode(ignite1.localNode().id());
@@ -300,10 +351,14 @@ public class TcpDiscoverySelfTest extends GridCommonAbstractTest {
             assertNotNull(node);
             assertNotNull(node.lastSuccessfulAddress());
 
+            assertTrue(spi2.pingNode(ignite3.localNode().id()));
+
             node = (TcpDiscoveryNode)spi2.getNode(ignite3.localNode().id());
 
             assertNotNull(node);
             assertNotNull(node.lastSuccessfulAddress());
+
+            assertTrue(spi3.pingNode(ignite1.localNode().id()));
 
             node = (TcpDiscoveryNode)spi3.getNode(ignite1.localNode().id());
 
@@ -337,7 +392,7 @@ public class TcpDiscoverySelfTest extends GridCommonAbstractTest {
 
             ByteArrayOutputStream bos = new ByteArrayOutputStream();
 
-            g1.configuration().getMarshaller().marshal(nodes, bos);
+            marshaller(g1).marshal(nodes, bos);
 
             info(">>> Approximate node connect message size [topSize=" + nodes.size() +
                 ", msgSize=" + bos.size() / 1024.0 + "KB]");
@@ -478,7 +533,7 @@ public class TcpDiscoverySelfTest extends GridCommonAbstractTest {
 
             final CountDownLatch pingLatch = new CountDownLatch(1);
 
-            final CountDownLatch eventLatch = new CountDownLatch(1);
+            final CountDownLatch evtLatch = new CountDownLatch(1);
 
             final AtomicBoolean pingRes = new AtomicBoolean(true);
 
@@ -491,7 +546,7 @@ public class TcpDiscoverySelfTest extends GridCommonAbstractTest {
                     @Override public boolean apply(Event event) {
                         if (((DiscoveryEvent)event).eventNode().id().equals(failedNodeId)) {
                             failRes.set(true);
-                            eventLatch.countDown();
+                            evtLatch.countDown();
                         }
 
                         return true;
@@ -532,7 +587,7 @@ public class TcpDiscoverySelfTest extends GridCommonAbstractTest {
             assertTrue(System.currentTimeMillis() - startTs <
                 pingingNode.configuration().getFailureDetectionTimeout() / 2);
 
-            assertTrue(eventLatch.await(7, TimeUnit.SECONDS));
+            assertTrue(evtLatch.await(7, TimeUnit.SECONDS));
             assertTrue(failRes.get());
         }
         finally {
@@ -811,7 +866,7 @@ public class TcpDiscoverySelfTest extends GridCommonAbstractTest {
 
                         info(evt.message());
 
-                        UUID id = ((DiscoveryEvent) evt).eventNode().id();
+                        UUID id = ((DiscoveryEvent)evt).eventNode().id();
 
                         if (id.equals(g1.cluster().localNode().id()))
                             latch2_1.countDown();
@@ -833,7 +888,7 @@ public class TcpDiscoverySelfTest extends GridCommonAbstractTest {
 
                     info(evt.message());
 
-                    UUID id = ((DiscoveryEvent) evt).eventNode().id();
+                    UUID id = ((DiscoveryEvent)evt).eventNode().id();
 
                     if (id.equals(g1.cluster().localNode().id()))
                         latch1_1.countDown();
@@ -1035,7 +1090,7 @@ public class TcpDiscoverySelfTest extends GridCommonAbstractTest {
 
                 boolean found = false;
 
-                for (GridPortRecord rec : ((IgniteKernal) g).context().ports().records()) {
+                for (GridPortRecord rec : ((IgniteKernal)g).context().ports().records()) {
                     if ((rec.protocol() == UDP) && rec.port() == ipFinder.getMulticastPort()) {
                         found = true;
 
@@ -1195,7 +1250,7 @@ public class TcpDiscoverySelfTest extends GridCommonAbstractTest {
         // On Windows and Mac machines two nodes can reside on the same port
         // (if one node has localHost="127.0.0.1" and another has localHost="0.0.0.0").
         // So two nodes do not even discover each other.
-        if (U.isWindows() || U.isMacOs() || U.isSolaris())
+        if (U.isWindows() || U.isMacOs())
             return;
 
         try {
@@ -1890,11 +1945,7 @@ public class TcpDiscoverySelfTest extends GridCommonAbstractTest {
 
                 spi.failSingleMsg = true;
 
-                long order = ignite.cluster().localNode().order();
-
-                long nextOrder = order == NODES ? 1 : order + 1;
-
-                Ignite failingNode = nodes.get(nextOrder);
+                Ignite failingNode = nodes.get(((ServerImpl)spi.impl).ring().nextNode().order());
 
                 assertNotNull(failingNode);
 
@@ -1928,6 +1979,18 @@ public class TcpDiscoverySelfTest extends GridCommonAbstractTest {
     @Test
     public void testFailedCoordinatorNodeNoopSegmentationPolicy() throws Exception {
         checkFailedCoordinatorNode(SegmentationPolicy.NOOP);
+    }
+
+    /**
+     * Waits for pending messages collected by a given {@link TcpDiscoverySpi} to be discarded.
+     * @param spi {@link TcpDiscoverySpi} collecting pending messages.
+     * @return {@code true} If pending messages were discarded in a timeout period.
+     * @throws IgniteInterruptedCheckedException If wait was interrupted.
+     */
+    private boolean waitPendingMessagesDiscarded(TcpDiscoverySpi spi) throws IgniteInterruptedCheckedException {
+        Iterable<?> pendingMsgsIterable = GridTestUtils.getFieldValue(spi.impl, "msgWorker", "pendingMsgs");
+
+        return GridTestUtils.waitForCondition(() -> !pendingMsgsIterable.iterator().hasNext(), 1000);
     }
 
     /**
@@ -2030,6 +2093,9 @@ public class TcpDiscoverySelfTest extends GridCommonAbstractTest {
     @Test
     public void testDiscoveryEventsDiscard() throws Exception {
         try {
+            // disable metrics to avoid sending metrics messages as they may mess with pending messages counting.
+            metricsEnabled = false;
+
             TestEventDiscardSpi spi = new TestEventDiscardSpi();
 
             nodeSpi.set(spi);
@@ -2041,6 +2107,13 @@ public class TcpDiscoverySelfTest extends GridCommonAbstractTest {
             ignite0.createCache(new CacheConfiguration<>(DEFAULT_CACHE_NAME)); // Send custom message.
 
             ignite0.destroyCache(DEFAULT_CACHE_NAME); // Send custom message.
+
+            // We need to wait for discartion of pending messages from asynchronous processes like removing cache
+            // metrics from DMS. Initially the test was correct as createCache/destroyCache methods are synchronous
+            // and block test-runner thread for long enough for pending messages to be discarded.
+            // But at some point aforementioned operations were added and implicit assumption the test relies on was broken.
+            boolean pendingMsgsDiscarded = waitPendingMessagesDiscarded(spi);
+            assertTrue(pendingMsgsDiscarded);
 
             stopGrid(1);
 
@@ -2056,6 +2129,8 @@ public class TcpDiscoverySelfTest extends GridCommonAbstractTest {
         }
         finally {
             stopAllGrids();
+
+            metricsEnabled = true;
         }
     }
 
@@ -2137,7 +2212,8 @@ public class TcpDiscoverySelfTest extends GridCommonAbstractTest {
             assertEquals("Expected items in marshaller discovery data: 2, actual: "
                     + TestTcpDiscoveryMarshallerDataSpi.marshalledItems,
                     2, TestTcpDiscoveryMarshallerDataSpi.marshalledItems);
-        } finally {
+        }
+        finally {
             stopAllGrids();
         }
     }
@@ -2201,11 +2277,30 @@ public class TcpDiscoverySelfTest extends GridCommonAbstractTest {
      */
     @Test
     public void testFailedNodeRestoreConnection() throws Exception {
+        checkRestoreConnection(false);
+
+        setLoggerDebugLevel();
+
+        checkRestoreConnection(true);
+    }
+
+    /** @throws Exception If failed.*/
+    private void checkRestoreConnection(boolean logMsgExpected) throws Exception {
+        testLog = new ListeningTestLogger(log);
+
+        LogListener lsnr = LogListener
+            .matches(Pattern.compile("Failed to ping node \\[.*\\]\\. Reached the timeout"))
+            .build();
+
+        testLog.registerListener(lsnr);
+
         try {
             TestRestoreConnectedSpi.startTest = false;
 
             for (int i = 1; i < 5; i++) {
-                TestRestoreConnectedSpi spi = new TestRestoreConnectedSpi(3);
+                TestRestoreConnectedSpi spi = new TestRestoreConnectedSpi(() ->
+                    discoMap.get(getTestIgniteInstanceName(3)).locNode.discoveryPort()
+                );
 
                 spi.setConnectionRecoveryTimeout(0);
 
@@ -2231,6 +2326,8 @@ public class TcpDiscoverySelfTest extends GridCommonAbstractTest {
                     assertEquals(3, node.cluster().nodes().size());
                 }
             }
+
+            assertEquals(logMsgExpected, lsnr.check());
         }
         finally {
             stopAllGrids();
@@ -2244,7 +2341,7 @@ public class TcpDiscoverySelfTest extends GridCommonAbstractTest {
     public void testCheckRingLatency() throws Exception {
         int hops = 1;
 
-        ListeningTestLogger testLog = new ListeningTestLogger(false, log);
+        testLog = new ListeningTestLogger(log);
 
         // We should discard ring check latency on server node.
         LogListener lsnr = LogListener.matches("Latency check has been discarded").times(hops).build();
@@ -2252,7 +2349,7 @@ public class TcpDiscoverySelfTest extends GridCommonAbstractTest {
         testLog.registerListener(lsnr);
 
         try {
-            IgniteEx node = startGrid(getConfiguration("server").setGridLogger(testLog));
+            IgniteEx node = startGrid(getConfiguration("server"));
 
             startGrid(getConfiguration("client").setClientMode(true));
 
@@ -2261,6 +2358,43 @@ public class TcpDiscoverySelfTest extends GridCommonAbstractTest {
             discoverySpi.impl.checkRingLatency(hops);
 
             assertTrue("Check ring latency message wasn't discarded", lsnr.check(1000));
+        }
+        finally {
+            stopAllGrids();
+        }
+    }
+
+    /**
+     * Verifies that {@link TcpDiscoverySpi#getEffectiveNodeAddresses(TcpDiscoveryNode, boolean)}
+     * does not throw NPE when a far node has an unresolved {@link InetSocketAddress}
+     * (i.e., {@code getAddress() == null}) and that such addresses are filtered out.
+     *
+     * @throws Exception If failed.
+     */
+    @Test
+    public void testGetEffectiveNodeAddressesFiltersUnresolvedAddressWithoutNpe() throws Exception {
+        try {
+            IgniteEx ignite1 = startGrid(1);
+            IgniteEx ignite2 = startGrid(2);
+
+            TcpDiscoverySpi spi1 = (TcpDiscoverySpi)ignite1.configuration().getDiscoverySpi();
+
+            TcpDiscoveryNode realNode = (TcpDiscoveryNode)spi1.getNode(ignite2.localNode().id());
+
+            assertNotNull(realNode);
+
+            TcpDiscoveryNode nodeWithUnresolvedAddr = new TestTcpDiscoveryNodeWithUnresolvedAddress(realNode);
+
+            assertNotEquals(ignite1.localNode().id(), nodeWithUnresolvedAddr.id());
+
+            assertTrue("Test node should have at least one unresolved address",
+                nodeWithUnresolvedAddr.socketAddresses().stream().anyMatch(addr -> addr.getAddress() == null));
+
+            // Should not throw NPE; unresolved addresses must be filtered out.
+            LinkedHashSet<InetSocketAddress> effAddrs = spi1.getEffectiveNodeAddresses(nodeWithUnresolvedAddr, false);
+
+            assertTrue("Unresolved address (getAddress() == null) should have been filtered out",
+                effAddrs.stream().noneMatch(addr -> addr.getAddress() == null));
         }
         finally {
             stopAllGrids();
@@ -2337,7 +2471,7 @@ public class TcpDiscoverySelfTest extends GridCommonAbstractTest {
                     DiscoveryDataBag bag = exchange.collect(dataBag);
 
                     if (bag.commonData().containsKey(MARSHALLER_PROC.ordinal()))
-                        marshalledItems = getJavaMappings(getAllMappings(dataBag)).size();
+                        marshalledItems = getJavaMappings(marshallerDataBagItem(dataBag)).size();
 
                     return bag;
                 }
@@ -2346,12 +2480,12 @@ public class TcpDiscoverySelfTest extends GridCommonAbstractTest {
                     exchange.onExchange(dataBag);
                 }
 
-                private List getAllMappings(DiscoveryDataBag bag) {
-                    return (List) bag.commonData().get(MARSHALLER_PROC.ordinal());
+                private MarshallerDataBagItem marshallerDataBagItem(DiscoveryDataBag bag) {
+                    return (MarshallerDataBagItem)bag.commonData().get(MARSHALLER_PROC.ordinal());
                 }
 
-                private Map getJavaMappings(List allMappings) {
-                    return (Map) allMappings.get(JAVA_ID);
+                private Map<Integer, MappedName> getJavaMappings(MarshallerDataBagItem marshallerDataBagItem) {
+                    return marshallerDataBagItem.mappings().get(JAVA_ID);
                 }
             });
         }
@@ -2378,33 +2512,35 @@ public class TcpDiscoverySelfTest extends GridCommonAbstractTest {
         private long sleepEndTime;
 
         /** */
-        private long errNodeOrder;
+        private final Supplier<Integer> errPortSupplier;
 
         /** */
-        private ClusterNode errNext;
+        private int errNextPort;
 
-        /**
-         * @param errNodeOrder
-         */
-        TestRestoreConnectedSpi(long errNodeOrder) {
-            this.errNodeOrder = errNodeOrder;
+        /** */
+        TestRestoreConnectedSpi(Supplier<Integer> errPortSupplier) {
+            this.errPortSupplier = errPortSupplier;
         }
 
         /** {@inheritDoc} */
-        @Override protected void writeToSocket(ClusterNode node,
-            Socket sock,
-            OutputStream out,
+        @Override protected void writeMessage(
+            TcpDiscoveryIoSession ses,
             TcpDiscoveryAbstractMessage msg,
             long timeout) throws IOException, IgniteCheckedException {
-            if (startTest && !(msg instanceof TcpDiscoveryConnectionCheckMessage)) {
-                if (node.order() == errNodeOrder) {
-                    log.info("Fail write on message send [node=" + node.id() + ", msg=" + msg + ']');
+            // Test relies on an error in this thread only.
+            boolean ringMsgWorkerThread = Thread.currentThread().getName().startsWith("tcp-disco-msg-worker");
+
+            if (startTest && !(msg instanceof TcpDiscoveryConnectionCheckMessage) && ringMsgWorkerThread) {
+                int errPort = errPortSupplier.get();
+
+                if (ses.socket().getPort() == errPort) {
+                    log.info("Fail write on message send [port=" + errPort + ", msg=" + msg + ']');
 
                     throw new SocketTimeoutException();
                 }
-                else if (locNode.order() == errNodeOrder) {
+                else if (locNode.discoveryPort() == errPort) {
                     if (sleepEndTime == 0) {
-                        errNext = node;
+                        errNextPort = ses.socket().getPort();
 
                         sleepEndTime = System.currentTimeMillis() + 3000;
                     }
@@ -2425,8 +2561,8 @@ public class TcpDiscoverySelfTest extends GridCommonAbstractTest {
 
                         log.info("Stop sleep on message send: " + msg);
 
-                        if (node.equals(errNext)) {
-                            log.info("Fail write after sleep [node=" + node.id() + ", msg=" + msg + ']');
+                        if (ses.socket().getPort() == errNextPort) {
+                            log.info("Fail write after sleep [port=" + ses.socket().getPort() + ", msg=" + msg + ']');
 
                             throw new SocketTimeoutException();
                         }
@@ -2434,7 +2570,7 @@ public class TcpDiscoverySelfTest extends GridCommonAbstractTest {
                 }
             }
 
-            super.writeToSocket(node, sock, out, msg, timeout);
+            super.writeMessage(ses, msg, timeout);
         }
     }
 
@@ -2452,7 +2588,7 @@ public class TcpDiscoverySelfTest extends GridCommonAbstractTest {
         static volatile boolean checkClientNodeAddFinished;
 
         /** {@inheritDoc} */
-        @Override protected void writeToSocket(Socket sock, OutputStream out,
+        @Override protected void writeMessage(TcpDiscoveryIoSession ses,
             TcpDiscoveryAbstractMessage msg,
             long timeout) throws IOException, IgniteCheckedException {
             if (msg instanceof TcpDiscoveryNodeAddedMessage) {
@@ -2474,7 +2610,7 @@ public class TcpDiscoverySelfTest extends GridCommonAbstractTest {
                 }
             }
 
-            super.writeToSocket(sock, out, msg, timeout);
+            super.writeMessage(ses, msg, timeout);
         }
 
         /**
@@ -2485,8 +2621,8 @@ public class TcpDiscoverySelfTest extends GridCommonAbstractTest {
             if (discoData != null && discoData.size() > 1) {
                 int cnt = 0;
 
-                for (Map<Integer, byte[]> map : discoData.values()) {
-                    if (map.containsKey(GridComponent.DiscoveryDataExchangeType.CACHE_PROC.ordinal()))
+                for (Map<Integer, byte[]> data : discoData.values()) {
+                    if (data.containsKey(GridComponent.DiscoveryDataExchangeType.CACHE_PROC.ordinal()))
                         cnt++;
                 }
 
@@ -2518,7 +2654,7 @@ public class TcpDiscoverySelfTest extends GridCommonAbstractTest {
         private volatile boolean failed;
 
         /** {@inheritDoc} */
-        @Override protected void writeToSocket(Socket sock, OutputStream out,
+        @Override protected void writeMessage(TcpDiscoveryIoSession ses,
             TcpDiscoveryAbstractMessage msg,
             long timeout) throws IOException, IgniteCheckedException {
             boolean add = msgIds.add(msg.id());
@@ -2529,7 +2665,7 @@ public class TcpDiscoverySelfTest extends GridCommonAbstractTest {
                 failed = true;
             }
 
-            super.writeToSocket(sock, out, msg, timeout);
+            super.writeMessage(ses, msg, timeout);
         }
     }
 
@@ -2541,20 +2677,20 @@ public class TcpDiscoverySelfTest extends GridCommonAbstractTest {
         private volatile boolean stopBeforeSndAck;
 
         /** {@inheritDoc} */
-        @Override protected void writeToSocket(Socket sock,
-            OutputStream out,
+        @Override protected void writeMessage(TcpDiscoveryIoSession ses,
             TcpDiscoveryAbstractMessage msg,
             long timeout) throws IOException, IgniteCheckedException {
             if (stopBeforeSndAck) {
                 if (msg instanceof TcpDiscoveryCustomEventMessage) {
                     try {
-                        DiscoveryCustomMessage custMsg = GridTestUtils.getFieldValue(
-                            ((TcpDiscoveryCustomEventMessage)msg).message(marshaller(), U.gridClassLoader()), "delegate");
+                        TcpDiscoveryCustomEventMessage evtMsg = (TcpDiscoveryCustomEventMessage)msg;
+
+                        DiscoveryCustomMessage custMsg = U.unwrapCustomMessage(evtMsg.message());
 
                         if (custMsg instanceof StartRoutineAckDiscoveryMessage) {
                             log.info("Skip message send and stop node: " + msg);
 
-                            sock.close();
+                            ses.socket().close();
 
                             GridTestUtils.runAsync(new Callable<Object>() {
                                 @Override public Object call() throws Exception {
@@ -2573,7 +2709,7 @@ public class TcpDiscoverySelfTest extends GridCommonAbstractTest {
                 }
             }
 
-            super.writeToSocket(sock, out, msg, timeout);
+            super.writeMessage(ses, msg, timeout);
         }
     }
 
@@ -2604,8 +2740,7 @@ public class TcpDiscoverySelfTest extends GridCommonAbstractTest {
         }
 
         /** {@inheritDoc} */
-        @Override protected void writeToSocket(Socket sock,
-            OutputStream out,
+        @Override protected void writeMessage(TcpDiscoveryIoSession ses,
             TcpDiscoveryAbstractMessage msg,
             long timeout) throws IOException, IgniteCheckedException {
             if (stop)
@@ -2616,7 +2751,7 @@ public class TcpDiscoverySelfTest extends GridCommonAbstractTest {
 
                 log.info("IO error on message send [locNode=" + locNode + ", msg=" + msg + ']');
 
-                sock.close();
+                ses.socket().close();
 
                 throw new SocketTimeoutException();
             }
@@ -2626,7 +2761,7 @@ public class TcpDiscoverySelfTest extends GridCommonAbstractTest {
                 failMsg.compareAndSet(false, true)) {
                 log.info("IO error on message send [locNode=" + locNode + ", msg=" + msg + ']');
 
-                sock.close();
+                ses.socket().close();
 
                 throw new SocketTimeoutException();
             }
@@ -2638,7 +2773,7 @@ public class TcpDiscoverySelfTest extends GridCommonAbstractTest {
 
                 log.info("Skip messages send and stop node [locNode=" + locNode + ", msg=" + msg + ']');
 
-                sock.close();
+                ses.socket().close();
 
                 GridTestUtils.runAsync(new Callable<Object>() {
                     @Override public Object call() throws Exception {
@@ -2651,7 +2786,7 @@ public class TcpDiscoverySelfTest extends GridCommonAbstractTest {
                 return;
             }
 
-            super.writeToSocket(sock, out, msg, timeout);
+            super.writeMessage(ses, msg, timeout);
         }
     }
 
@@ -2666,7 +2801,7 @@ public class TcpDiscoverySelfTest extends GridCommonAbstractTest {
         private boolean stop;
 
         /** {@inheritDoc} */
-        @Override protected void writeToSocket(Socket sock, OutputStream out, TcpDiscoveryAbstractMessage msg,
+        @Override protected void writeMessage(TcpDiscoveryIoSession ses, TcpDiscoveryAbstractMessage msg,
             long timeout) throws IOException, IgniteCheckedException {
             if (msg instanceof TcpDiscoveryCustomEventMessage && latch != null) {
                 log.info("Stop node on custom event: " + msg);
@@ -2679,7 +2814,7 @@ public class TcpDiscoverySelfTest extends GridCommonAbstractTest {
             if (stop)
                 return;
 
-            super.writeToSocket(sock, out, msg, timeout);
+            super.writeMessage(ses, msg, timeout);
         }
     }
 
@@ -2700,7 +2835,7 @@ public class TcpDiscoverySelfTest extends GridCommonAbstractTest {
         private boolean debug;
 
         /** {@inheritDoc} */
-        @Override protected void writeToSocket(Socket sock, OutputStream out, TcpDiscoveryAbstractMessage msg,
+        @Override protected void writeMessage(TcpDiscoveryIoSession ses, TcpDiscoveryAbstractMessage msg,
             long timeout) throws IOException, IgniteCheckedException {
             if (msg instanceof TcpDiscoveryNodeAddedMessage) {
                 if (nodeAdded1 != null) {
@@ -2728,7 +2863,7 @@ public class TcpDiscoverySelfTest extends GridCommonAbstractTest {
             if (debug && msg instanceof TcpDiscoveryCustomEventMessage)
                 log.info("--- Send custom event: " + msg);
 
-            super.writeToSocket(sock, out, msg, timeout);
+            super.writeMessage(ses, msg, timeout);
         }
     }
 
@@ -2756,7 +2891,7 @@ public class TcpDiscoverySelfTest extends GridCommonAbstractTest {
         }
 
         /** {@inheritDoc} */
-        @Override protected void writeToSocket(Socket sock, OutputStream out, TcpDiscoveryAbstractMessage msg,
+        @Override protected void writeMessage(TcpDiscoveryIoSession ses, TcpDiscoveryAbstractMessage msg,
             long timeout) throws IOException, IgniteCheckedException {
 
             if (stop) {
@@ -2773,7 +2908,7 @@ public class TcpDiscoverySelfTest extends GridCommonAbstractTest {
 
             }
 
-            super.writeToSocket(sock, out, msg, timeout);
+            super.writeMessage(ses, msg, timeout);
         }
     }
 
@@ -2785,12 +2920,12 @@ public class TcpDiscoverySelfTest extends GridCommonAbstractTest {
         private volatile boolean stop;
 
         /** {@inheritDoc} */
-        @Override protected void writeToSocket(Socket sock, OutputStream out, TcpDiscoveryAbstractMessage msg,
+        @Override protected void writeMessage(TcpDiscoveryIoSession ses, TcpDiscoveryAbstractMessage msg,
             long timeout) throws IOException, IgniteCheckedException {
             if (stop)
                 throw new RuntimeException("Failing ring message worker explicitly");
 
-            super.writeToSocket(sock, out, msg, timeout);
+            super.writeMessage(ses, msg, timeout);
 
             if (msg instanceof TcpDiscoveryNodeAddedMessage)
                 stop = true;
@@ -2817,5 +2952,28 @@ public class TcpDiscoverySelfTest extends GridCommonAbstractTest {
      */
     private Ignite startGridNoOptimize(String igniteInstanceName) throws Exception {
         return G.start(getConfiguration(igniteInstanceName));
+    }
+
+    /** Test node wrapper that injects an unresolved {@link InetSocketAddress} into the addresses list. */
+    private static class TestTcpDiscoveryNodeWithUnresolvedAddress extends TcpDiscoveryNode {
+        /** */
+        public TestTcpDiscoveryNodeWithUnresolvedAddress() {
+            // No-op.
+        }
+
+        /** @param delegate Original node to delegate to. */
+        public TestTcpDiscoveryNodeWithUnresolvedAddress(TcpDiscoveryNode delegate) {
+            super(delegate);
+        }
+
+        /** {@inheritDoc} */
+        @Override public Collection<InetSocketAddress> socketAddresses() {
+            List<InetSocketAddress> addrs = new ArrayList<>(super.socketAddresses());
+
+            // Unlike new InetSocketAddress(host, port), does no DNS lookup, so getAddress() is always null.
+            addrs.add(InetSocketAddress.createUnresolved("unresolved", 47500));
+
+            return addrs;
+        }
     }
 }

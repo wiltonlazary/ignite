@@ -62,7 +62,7 @@ set(SOURCES src/app/application_data_buffer.cpp
         src/protocol_version.cpp
         src/result_page.cpp
         src/row.cpp
-        src/nested_tx_mode.cpp
+        src/engine_mode.cpp
         src/message.cpp
         src/column.cpp
         src/statement.cpp
@@ -77,7 +77,7 @@ if (WIN32)
             os/win/src/system/ui/custom_window.cpp
             os/win/src/system/ui/dsn_configuration_window.cpp
             os/win/src/system/ui/window.cpp
-            project/vs/module.def)
+            module.def)
 endif ()
 
 add_library(${TARGET} SHARED ${SOURCES})
@@ -99,7 +99,7 @@ if (WIN32)
                 
     set_target_properties(${TARGET} PROPERTIES OUTPUT_NAME "ignite.odbc")
 else()
-    target_link_libraries(${TARGET} ignite-common ignite-binary ignite-network)
+    target_link_libraries(${TARGET} ignite-common ignite-binary ignite-network odbcinst)
 endif()
 
 if (WIN32 AND ${WITH_ODBC_MSI})
@@ -156,7 +156,11 @@ endif()
 
 target_include_directories(${TARGET} INTERFACE include)
 
-install(TARGETS ${TARGET} LIBRARY DESTINATION lib)
+install(TARGETS ${TARGET} 
+    RUNTIME DESTINATION bin
+    ARCHIVE DESTINATION lib
+    LIBRARY DESTINATION lib
+)
 
 if (WIN32 AND ${WITH_ODBC_MSI})
    install(FILES ${WIX_INSTALLER_PREFIX}.msi DESTINATION bin)

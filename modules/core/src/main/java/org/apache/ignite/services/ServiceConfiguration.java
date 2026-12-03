@@ -17,8 +17,14 @@
 
 package org.apache.ignite.services;
 
+import java.io.Externalizable;
 import java.io.Serializable;
+import java.util.Arrays;
+import java.util.Collection;
+import org.apache.ignite.IgniteServices;
 import org.apache.ignite.cluster.ClusterNode;
+import org.apache.ignite.configuration.IgniteConfiguration;
+import org.apache.ignite.internal.processors.service.IgniteServiceProcessor;
 import org.apache.ignite.internal.util.tostring.GridToStringExclude;
 import org.apache.ignite.internal.util.typedef.internal.S;
 import org.apache.ignite.lang.IgnitePredicate;
@@ -31,14 +37,14 @@ import org.apache.ignite.lang.IgnitePredicate;
  * <pre name="code" class="java">
  * IgniteConfiguration gridCfg = new IgniteConfiguration();
  *
- * GridServiceConfiguration svcCfg1 = new GridServiceConfiguration();
+ * ServiceConfiguration svcCfg1 = new ServiceConfiguration();
  *
  * svcCfg1.setName("myClusterSingletonService");
  * svcCfg1.setMaxPerNodeCount(1);
  * svcCfg1.setTotalCount(1);
  * svcCfg1.setService(new MyClusterSingletonService());
  *
- * GridServiceConfiguration svcCfg2 = new GridServiceConfiguration();
+ * ServiceConfiguration svcCfg2 = new ServiceConfiguration();
  *
  * svcCfg2.setName("myNodeSingletonService");
  * svcCfg2.setMaxPerNodeCount(1);
@@ -76,6 +82,26 @@ public class ServiceConfiguration implements Serializable {
     /** Node filter. */
     @GridToStringExclude
     protected IgnitePredicate<ClusterNode> nodeFilter;
+
+    /** Enables or disables service statistics. */
+    protected boolean isStatisticsEnabled;
+
+    /** Interceptor. */
+    @GridToStringExclude
+    protected ServiceCallInterceptor[] interceptors;
+
+    /**
+     * Node local start order.
+     * Note:
+     * <p>
+     * In case static service configuration {@link IgniteConfiguration#setServiceConfiguration(ServiceConfiguration...)}
+     * order will be applied on node start.
+     * </p>
+     * <p>
+     * In case deploying by the {@link IgniteServices#deployAll(Collection)}, order will be applied for deployed services.
+     * </p>
+     */
+    protected int locStartOrder;
 
     /**
      * Gets service name.
@@ -256,6 +282,85 @@ public class ServiceConfiguration implements Serializable {
         return this;
     }
 
+    /**
+     * Enables or disables statistics for the service. If enabled, durations of the service's methods invocations are
+     * measured (in nanoseconds) and stored in histograms of metric registry
+     * {@link IgniteServiceProcessor#SERVICE_METRIC_REGISTRY} by service name.
+     * <p>
+     * <b>NOTE:</b> Statistics are collected only with service proxies obtaining by methods like
+     * {@link IgniteServices#serviceProxy(String, Class, boolean)} and won't work for direct reference of local
+     * services which you can get by, for example, {@link IgniteServices#service(String)}.
+     * <p>
+     * <b>NOTE:</b> Statistics are collected only for all service's interfaces except {@link Service} and
+     * {@link Externalizable} if implemented. Statistics are not collected for methods not declared in any interface.
+     *
+     * @param enabled If {@code true}, enables service statistics. Disables otherwise.
+     * @return {@code this} for chaining.
+     */
+    public ServiceConfiguration setStatisticsEnabled(boolean enabled) {
+        isStatisticsEnabled = enabled;
+
+        return this;
+    }
+
+    /**
+     * Tells wheter statistics for this service is enabled.
+     *
+     * @return {@code True}, if statistics for this service will be enabled. {@code False} otherwise.
+     */
+    public boolean isStatisticsEnabled() {
+        return isStatisticsEnabled;
+    }
+
+    /**
+     * Gets service call interceptors.
+     *
+     * @return Service call interceptors.
+     */
+    public ServiceCallInterceptor[] getInterceptors() {
+        return interceptors;
+    }
+
+    /**
+     * Sets service call interceptors.
+     *
+     * @param interceptors Service call interceptors.
+     * @return {@code this} for chaining.
+     */
+    public ServiceConfiguration setInterceptors(ServiceCallInterceptor... interceptors) {
+        this.interceptors = interceptors;
+
+        return this;
+    }
+
+    /**
+     * <p>
+     * In case static service configuration {@link IgniteConfiguration#setServiceConfiguration(ServiceConfiguration...)}
+     * order will be applied on node start.
+     * </p>
+     * <p>
+     * In case deploying by the {@link IgniteServices#deployAll(Collection)}, order will be applied for deployed services.
+     * </p>
+     *
+     * @return Node local start order. Greater value means service started later.
+     */
+    public int getLocalStartOrder() {
+        return locStartOrder;
+    }
+
+    /**
+     * Sets node local start order.
+     * Greater value means service started later.
+     *
+     * @param locStartOrder Node local start order.
+     * @return {@code this} for chaining.
+     */
+    public ServiceConfiguration setLocalStartOrder(int locStartOrder) {
+        this.locStartOrder = locStartOrder;
+
+        return this;
+    }
+
     /** {@inheritDoc} */
     @Override public boolean equals(Object o) {
         if (!equalsIgnoreNodeFilter(o))
@@ -308,7 +413,10 @@ public class ServiceConfiguration implements Serializable {
         if (svc != null ? !svc.getClass().equals(that.svc.getClass()) : that.svc != null)
             return false;
 
-        return true;
+        if (locStartOrder != that.locStartOrder)
+            return false;
+
+        return Arrays.deepEquals(interceptors, that.interceptors);
     }
 
     /** {@inheritDoc} */
@@ -321,6 +429,9 @@ public class ServiceConfiguration implements Serializable {
         String svcCls = svc == null ? "" : svc.getClass().getSimpleName();
         String nodeFilterCls = nodeFilter == null ? "" : nodeFilter.getClass().getSimpleName();
 
-        return S.toString(ServiceConfiguration.class, this, "svcCls", svcCls, "nodeFilterCls", nodeFilterCls);
+        return S.toString(ServiceConfiguration.class, this,
+            "svcCls", svcCls,
+            "nodeFilterCls", nodeFilterCls,
+            "localStartOrder", locStartOrder);
     }
 }

@@ -19,24 +19,19 @@ package org.apache.ignite.cache;
 
 import java.util.Arrays;
 import java.util.Collection;
-import java.util.List;
 import java.util.concurrent.Callable;
-import java.util.stream.Collectors;
 import org.apache.ignite.Ignite;
 import org.apache.ignite.IgniteDataStreamer;
 import org.apache.ignite.cache.affinity.rendezvous.RendezvousAffinityFunction;
 import org.apache.ignite.cluster.ClusterNode;
+import org.apache.ignite.cluster.ClusterState;
 import org.apache.ignite.configuration.CacheConfiguration;
 import org.apache.ignite.configuration.DataRegionConfiguration;
 import org.apache.ignite.configuration.DataStorageConfiguration;
 import org.apache.ignite.configuration.IgniteConfiguration;
 import org.apache.ignite.internal.IgnitionEx;
 import org.apache.ignite.internal.TestRecordingCommunicationSpi;
-import org.apache.ignite.internal.processors.cache.CacheGroupContext;
 import org.apache.ignite.internal.processors.cache.distributed.dht.preloader.GridDhtPartitionDemandMessage;
-import org.apache.ignite.internal.processors.cache.distributed.dht.topology.GridDhtLocalPartition;
-import org.apache.ignite.internal.processors.cache.distributed.dht.topology.GridDhtPartitionState;
-import org.apache.ignite.internal.processors.cache.distributed.dht.topology.GridDhtPartitionTopologyImpl;
 import org.apache.ignite.internal.util.typedef.G;
 import org.apache.ignite.internal.util.typedef.internal.CU;
 import org.apache.ignite.lang.IgniteBiPredicate;
@@ -146,7 +141,7 @@ public class ResetLostPartitionTest extends GridCommonAbstractTest {
     private void doRebalanceAfterPartitionsWereLost(boolean reactivateGridBeforeResetPart) throws Exception {
         startGrids(3);
 
-        grid(0).cluster().active(true);
+        grid(0).cluster().state(ClusterState.ACTIVE);
 
         for (String cacheName : CACHE_NAMES) {
             try (IgniteDataStreamer<Object, Object> st = grid(0).dataStreamer(cacheName)) {
@@ -166,11 +161,11 @@ public class ResetLostPartitionTest extends GridCommonAbstractTest {
 
         // Start node 1 with empty PDS. Rebalance will be started, only sys cache will be rebalanced.
         IgniteConfiguration cfg1 = getConfiguration(getTestIgniteInstanceName(1));
-        TestRecordingCommunicationSpi spi1 = (TestRecordingCommunicationSpi) cfg1.getCommunicationSpi();
+        TestRecordingCommunicationSpi spi1 = (TestRecordingCommunicationSpi)cfg1.getCommunicationSpi();
         spi1.blockMessages(new IgniteBiPredicate<ClusterNode, Message>() {
             @Override public boolean apply(ClusterNode clusterNode, Message msg) {
                 if (msg instanceof GridDhtPartitionDemandMessage) {
-                    GridDhtPartitionDemandMessage msg0 = (GridDhtPartitionDemandMessage) msg;
+                    GridDhtPartitionDemandMessage msg0 = (GridDhtPartitionDemandMessage)msg;
 
                     return msg0.groupId() != CU.cacheId("ignite-sys-cache");
                 }
@@ -215,8 +210,8 @@ public class ResetLostPartitionTest extends GridCommonAbstractTest {
         }
 
         if (reactivateGridBeforeResetPart) {
-            grid(0).cluster().active(false);
-            grid(0).cluster().active(true);
+            grid(0).cluster().state(ClusterState.INACTIVE);
+            grid(0).cluster().state(ClusterState.ACTIVE);
         }
 
         // Try to reset lost partitions.
@@ -238,21 +233,6 @@ public class ResetLostPartitionTest extends GridCommonAbstractTest {
 
         //Rebalance should be successfully finished.
         assertEquals(CACHE_NAMES.length * CACHE_SIZE, averageSizeAroundAllNodes());
-    }
-
-    /**
-     * @param gridNumber Grid number.
-     * @param cacheName Cache name.
-     * @return Partitions states for given cache name.
-     */
-    private List<GridDhtPartitionState> getPartitionsStates(int gridNumber, String cacheName) {
-        CacheGroupContext cgCtx = grid(gridNumber).context().cache().cacheGroup(CU.cacheId(cacheName));
-
-        GridDhtPartitionTopologyImpl top = (GridDhtPartitionTopologyImpl)cgCtx.topology();
-
-        return top.localPartitions().stream()
-            .map(GridDhtLocalPartition::state)
-            .collect(Collectors.toList());
     }
 
     /**

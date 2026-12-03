@@ -18,10 +18,11 @@
 package org.apache.ignite.internal.pagemem.wal.record;
 
 import java.io.File;
-import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
+import org.apache.commons.lang3.builder.EqualsBuilder;
+import org.apache.ignite.cluster.ClusterState;
 import org.apache.ignite.configuration.DataRegionConfiguration;
 import org.apache.ignite.configuration.DataStorageConfiguration;
 import org.apache.ignite.configuration.IgniteConfiguration;
@@ -29,17 +30,14 @@ import org.apache.ignite.internal.IgniteEx;
 import org.apache.ignite.internal.pagemem.FullPageId;
 import org.apache.ignite.internal.pagemem.wal.IgniteWriteAheadLogManager;
 import org.apache.ignite.internal.pagemem.wal.WALIterator;
-import org.apache.ignite.internal.processors.cache.persistence.wal.FileDescriptor;
+import org.apache.ignite.internal.processors.cache.persistence.filename.NodeFileTree;
 import org.apache.ignite.internal.processors.cache.persistence.wal.WALPointer;
-import org.apache.ignite.internal.util.typedef.internal.U;
 import org.apache.ignite.testframework.GridTestUtils;
 import org.apache.ignite.testframework.junits.common.GridCommonAbstractTest;
 import org.apache.ignite.testframework.wal.record.RecordUtils;
 import org.junit.Test;
-import org.mockito.internal.matchers.apachecommons.ReflectionEquals;
 
 import static org.apache.ignite.configuration.DataStorageConfiguration.DFLT_PAGE_SIZE;
-import static org.apache.ignite.internal.processors.cache.persistence.file.FilePageStoreManager.ZIP_SUFFIX;
 
 /**
  * Tests of serialization and deserialization of all WAL record types
@@ -94,11 +92,11 @@ public class WALRecordSerializationTest extends GridCommonAbstractTest {
 
         IgniteEx ignite = startGrid(0);
 
-        ignite.cluster().active(true);
+        ignite.cluster().state(ClusterState.ACTIVE);
 
         WALRecord.RecordType[] recordTypes = WALRecord.RecordType.values();
 
-        List<ReflectionEquals> serializedRecords = new ArrayList<>();
+        List<WALRecord> serializedRecords = new ArrayList<>();
 
         IgniteWriteAheadLogManager wal = ignite.context().cache().context().wal();
 
@@ -108,9 +106,7 @@ public class WALRecordSerializationTest extends GridCommonAbstractTest {
                 WALRecord record = RecordUtils.buildWalRecord(recordType);
 
                 if (RecordUtils.isIncludeIntoLog(record)) {
-                    serializedRecords.add(new ReflectionEquals(record, "prev", "pos",
-                        "updateCounter" //updateCounter for PartitionMetaStateRecord isn't serialized.
-                    ));
+                    serializedRecords.add(record);
 
                     wal.log(record);
                 }
@@ -125,14 +121,20 @@ public class WALRecordSerializationTest extends GridCommonAbstractTest {
 
         stopGrid(0);
 
-        Iterator<ReflectionEquals> serializedIter = serializedRecords.iterator();
-        ReflectionEquals curExpRecord = serializedIter.hasNext() ? serializedIter.next() : null;
+        Iterator<WALRecord> serializedIter = serializedRecords.iterator();
+        WALRecord curExpRecord = serializedIter.hasNext() ? serializedIter.next() : null;
 
         try (WALIterator iter = wal.replay(null)) {
             while (iter.hasNext()) {
                 WALRecord record = iter.nextX().get2();
 
-                if (curExpRecord != null && curExpRecord.matches(record))
+                if (curExpRecord != null && EqualsBuilder.reflectionEquals(
+                        curExpRecord,
+                        record,
+                        "prev",
+                        "pos",
+                        "updateCounter"
+                ))
                     curExpRecord = serializedIter.hasNext() ? serializedIter.next() : null;
             }
         }
@@ -149,11 +151,11 @@ public class WALRecordSerializationTest extends GridCommonAbstractTest {
 
         IgniteEx ignite = startGrid(0);
 
-        ignite.cluster().active(true);
+        ignite.cluster().state(ClusterState.ACTIVE);
 
         WALRecord.RecordType[] recordTypes = WALRecord.RecordType.values();
 
-        List<ReflectionEquals> serializedRecords = new ArrayList<>();
+        List<WALRecord> serializedRecords = new ArrayList<>();
 
         IgniteWriteAheadLogManager wal = ignite.context().cache().context().wal();
 
@@ -166,9 +168,7 @@ public class WALRecordSerializationTest extends GridCommonAbstractTest {
 
                 if (RecordUtils.isIncludeIntoLog(record) && (recordType.purpose() == WALRecord.RecordPurpose.LOGICAL ||
                     recordType == WALRecord.RecordType.CHECKPOINT_RECORD)) {
-                    serializedRecords.add(new ReflectionEquals(record, "prev", "pos",
-                        "updateCounter" //updateCounter for PartitionMetaStateRecord isn't serialized.
-                    ));
+                    serializedRecords.add(record);
 
                     lastPointer = wal.log(record);
                 }
@@ -181,15 +181,9 @@ public class WALRecordSerializationTest extends GridCommonAbstractTest {
             ignite.context().cache().context().database().checkpointReadUnlock();
         }
 
-        String nodeFolderName = ignite.context().pdsFolderResolver().resolveFolders().folderName();
-        File nodeArchiveDir = Paths.get(
-            U.resolveWorkDirectory(U.defaultWorkDirectory(), "db", false).getAbsolutePath(),
-            "wal",
-            "archive",
-            nodeFolderName
-        ).toFile();
-        File walSegment = new File(nodeArchiveDir, FileDescriptor.fileName(lastPointer.index()));
-        File walZipSegment = new File(nodeArchiveDir, FileDescriptor.fileName(lastPointer.index()) + ZIP_SUFFIX);
+        NodeFileTree ft = ignite.context().pdsFolderResolver().fileTree();
+        File walSegment = ft.walArchiveSegment(lastPointer.index());
+        File walZipSegment = ft.zipWalArchiveSegment(lastPointer.index());
 
         // Spam WAL to move all data records to compressible WAL zone.
         for (int i = 0; i < WAL_SEGMENT_SIZE / DFLT_PAGE_SIZE * 2; i++)
@@ -212,14 +206,20 @@ public class WALRecordSerializationTest extends GridCommonAbstractTest {
 
         stopGrid(0);
 
-        Iterator<ReflectionEquals> serializedIter = serializedRecords.iterator();
-        ReflectionEquals curExpRecord = serializedIter.hasNext() ? serializedIter.next() : null;
+        Iterator<WALRecord> serializedIter = serializedRecords.iterator();
+        WALRecord curExpRecord = serializedIter.hasNext() ? serializedIter.next() : null;
 
         try (WALIterator iter = wal.replay(null)) {
             while (iter.hasNext()) {
                 WALRecord record = iter.nextX().get2();
 
-                if (curExpRecord != null && curExpRecord.matches(record))
+                if (curExpRecord != null && EqualsBuilder.reflectionEquals(
+                        curExpRecord,
+                        record,
+                        "prev",
+                        "pos",
+                        "updateCounter"
+                ))
                     curExpRecord = serializedIter.hasNext() ? serializedIter.next() : null;
             }
         }

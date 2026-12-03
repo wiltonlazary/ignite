@@ -109,7 +109,6 @@ BOOST_AUTO_TEST_CASE(SqlFieldsQueryDefaults)
     BOOST_CHECK(!qry.IsCollocated());
     BOOST_CHECK(!qry.IsDistributedJoins());
     BOOST_CHECK(!qry.IsEnforceJoinOrder());
-    BOOST_CHECK(!qry.IsLazy());
 }
 
 BOOST_AUTO_TEST_CASE(SqlFieldsQuerySetGet)
@@ -127,7 +126,16 @@ BOOST_AUTO_TEST_CASE(SqlFieldsQuerySetGet)
     qry.SetCollocated(true);
     qry.SetDistributedJoins(true);
     qry.SetEnforceJoinOrder(true);
-    qry.SetLazy(true);
+
+    qry.SetUpdateBatchSize(42);
+
+    std::vector<int32_t> parts;
+    parts.push_back(1);
+    parts.push_back(4);
+    parts.push_back(90);
+    parts.push_back(12432);
+
+    qry.SetPartitions(parts);
 
     BOOST_CHECK_EQUAL(qry.GetSql(), sql);
     BOOST_CHECK_EQUAL(qry.GetTimeout(), 1000);
@@ -139,7 +147,12 @@ BOOST_AUTO_TEST_CASE(SqlFieldsQuerySetGet)
     BOOST_CHECK(qry.IsCollocated());
     BOOST_CHECK(qry.IsDistributedJoins());
     BOOST_CHECK(qry.IsEnforceJoinOrder());
-    BOOST_CHECK(qry.IsLazy());
+
+    BOOST_CHECK_EQUAL(qry.GetUpdateBatchSize(), 42);
+
+    std::vector<int32_t> partsOut = qry.GetPartitions();
+
+    BOOST_CHECK_EQUAL_COLLECTIONS(parts.begin(), parts.end(), partsOut.begin(), partsOut.end());
 }
 
 BOOST_AUTO_TEST_SUITE_END()
@@ -210,6 +223,7 @@ void CheckRowEqualsValue(QueryFieldsRow& row, const ignite::TestType& val)
  *
  * @param seed Seed to generate value.
  */
+IGNORE_SIGNED_OVERFLOW
 ignite::TestType MakeCustomTestValue(int32_t seed)
 {
     ignite::TestType val;
@@ -525,7 +539,8 @@ BOOST_AUTO_TEST_CASE(TestInsertNull)
  */
 BOOST_AUTO_TEST_CASE(TestSqlStateOnErrors)
 {
-    CheckSqlStateForQuery("select * from \"UnknownCache\".UNKNOWN_TABLE", "42000");
+    // Unknown schema is reported as SCHEMA_NOT_FOUND, whose SQL state maps to SqlStateCode.INTERNAL_ERROR.
+    CheckSqlStateForQuery("select * from \"UnknownCache\".UNKNOWN_TABLE", "50000");
     CheckSqlStateForQuery("select * from UNKNOWN_TABLE", "42000");
     CheckSqlStateForQuery("insert into \"cacheAllFields\".TestType(_key) values(null)", "22004");
     CheckSqlStateForQuery("insert into \"cacheAllFields\".TestType(_key) values('abc')", "0700B");

@@ -23,7 +23,7 @@ import java.io.ObjectInput;
 import java.io.ObjectOutput;
 import org.apache.ignite.cache.query.QueryMetrics;
 import org.apache.ignite.internal.processors.metric.GridMetricManager;
-import org.apache.ignite.internal.processors.metric.MetricRegistry;
+import org.apache.ignite.internal.processors.metric.MetricRegistryImpl;
 import org.apache.ignite.internal.processors.metric.impl.AtomicLongMetric;
 import org.apache.ignite.internal.processors.metric.impl.LongAdderMetric;
 import org.apache.ignite.internal.processors.metric.impl.MetricUtils;
@@ -57,16 +57,16 @@ public class GridCacheQueryMetricsAdapter implements QueryMetrics {
      * @param isNear Is near flag.
      */
     public GridCacheQueryMetricsAdapter(GridMetricManager mmgr, String cacheName, boolean isNear) {
-        MetricRegistry mreg = mmgr.registry(MetricUtils.cacheMetricsRegistryName(cacheName, isNear));
+        MetricRegistryImpl mreg = mmgr.registry(MetricUtils.cacheMetricsRegistryName(cacheName, isNear));
 
-        minTime = mreg.longMetric("QueryMinimalTime", null);
+        minTime = mreg.longMetric("QueryMinimalTime", "Minimum execution time of queries, in milliseconds.");
         minTime.value(Long.MAX_VALUE);
 
-        maxTime = mreg.longMetric("QueryMaximumTime", null);
-        sumTime = mreg.longAdderMetric("QuerySumTime", null);
-        execs = mreg.longAdderMetric("QueryExecuted", null);
-        completed = mreg.longAdderMetric("QueryCompleted", null);
-        fails = mreg.longAdderMetric("QueryFailed", null);
+        maxTime = mreg.longMetric("QueryMaximumTime", "Maximum execution time of queries, in milliseconds.");
+        sumTime = mreg.longAdderMetric("QuerySumTime", "Total execution time of queries, in milliseconds.");
+        execs = mreg.longAdderMetric("QueryExecuted", "Number of executed queries.");
+        completed = mreg.longAdderMetric("QueryCompleted", "Number of completed queries.");
+        fails = mreg.longAdderMetric("QueryFailed", "Number of failed queries.");
     }
 
     /** {@inheritDoc} */

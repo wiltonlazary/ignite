@@ -37,10 +37,10 @@ class ZkDiscoveryCustomEventData extends ZkDiscoveryEventData {
     /** */
     final String evtPath;
 
-    /** Message instance (can be marshalled as part of ZkDiscoveryCustomEventData or stored in separate znode. */
-    DiscoverySpiCustomMessage msg;
+    /** Message (can be marshalled as part of ZkDiscoveryCustomEventData or stored in separate znode. */
+    byte[] msgBytes;
 
-    /** Unmarshalled message. */
+    /** Unmarshalled custom message holder. Can be wrapped with {@link ZkOperationContextAwareCustomMessage}. */
     transient DiscoverySpiCustomMessage resolvedMsg;
 
     /**
@@ -57,17 +57,29 @@ class ZkDiscoveryCustomEventData extends ZkDiscoveryEventData {
         long topVer,
         UUID sndNodeId,
         DiscoverySpiCustomMessage msg,
-        String evtPath)
-    {
+        String evtPath
+    ) {
         super(evtId, ZK_EVT_CUSTOM_EVT, topVer);
 
         assert sndNodeId != null;
         assert msg != null || origEvtId != 0 || !F.isEmpty(evtPath);
 
         this.origEvtId = origEvtId;
-        this.msg = msg;
+        this.resolvedMsg = msg;
         this.sndNodeId = sndNodeId;
         this.evtPath = evtPath;
+    }
+
+    /** */
+    public void marshal(DiscoveryMessageParser parser) {
+        if (resolvedMsg != null)
+            msgBytes = parser.marshalZip(resolvedMsg);
+    }
+
+    /** */
+    public void unmarshal(DiscoveryMessageParser parser) {
+        if (msgBytes != null)
+            resolvedMsg = parser.unmarshalZip(msgBytes);
     }
 
     /**

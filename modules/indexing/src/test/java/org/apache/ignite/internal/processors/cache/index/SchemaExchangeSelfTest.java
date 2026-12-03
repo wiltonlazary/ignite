@@ -19,6 +19,7 @@ package org.apache.ignite.internal.processors.cache.index;
 
 import java.util.Collections;
 import java.util.Map;
+import java.util.Objects;
 import org.apache.ignite.IgniteClientDisconnectedException;
 import org.apache.ignite.IgniteException;
 import org.apache.ignite.Ignition;
@@ -28,7 +29,6 @@ import org.apache.ignite.cluster.ClusterNode;
 import org.apache.ignite.configuration.CacheConfiguration;
 import org.apache.ignite.configuration.IgniteConfiguration;
 import org.apache.ignite.internal.IgniteEx;
-import org.apache.ignite.internal.processors.cache.GridCacheAdapter;
 import org.apache.ignite.internal.processors.cache.GridCacheContext;
 import org.apache.ignite.internal.processors.query.QueryTypeDescriptorImpl;
 import org.apache.ignite.internal.processors.query.QueryUtils;
@@ -437,11 +437,9 @@ public class SchemaExchangeSelfTest extends AbstractSchemaSelfTest {
 
         IgniteEx node2 = startClientNoCache(2);
 
-        GridCacheContext<Object, Object> context0 = node2.context().cache().context().cacheContext(CU.cacheId(CACHE_NAME));
+        GridCacheContext<Object, Object> ctx0 = node2.context().cache().context().cacheContext(CU.cacheId(CACHE_NAME));
         node2.cache(CACHE_NAME);
-        GridCacheContext<Object, Object> context = node2.context().cache().context().cacheContext(CU.cacheId(CACHE_NAME));
-        GridCacheAdapter<Object, Object> entries = node2.context().cache().internalCache(CACHE_NAME);
-        assertTrue(entries.active());
+        GridCacheContext<Object, Object> ctx = node2.context().cache().context().cacheContext(CU.cacheId(CACHE_NAME));
 
         node2.cache(CACHE_NAME);
         assertTypes(node2, ValueClass.class);
@@ -614,7 +612,7 @@ public class SchemaExchangeSelfTest extends AbstractSchemaSelfTest {
         cfg.setClientMode(client);
         cfg.setLocalHost("127.0.0.1");
 
-        if (filterNodeName != null && F.eq(name, filterNodeName))
+        if (filterNodeName != null && Objects.equals(name, filterNodeName))
             cfg.setUserAttributes(Collections.singletonMap("AFF_NODE", true));
 
         IgniteEx res = (IgniteEx)Ignition.start(cfg);

@@ -18,47 +18,32 @@
 package org.apache.ignite.internal;
 
 import java.io.Externalizable;
-import java.io.File;
 import java.io.IOException;
-import java.io.InputStream;
 import java.io.InvalidObjectException;
 import java.io.ObjectInput;
 import java.io.ObjectOutput;
 import java.io.ObjectStreamException;
 import java.io.Serializable;
-import java.io.UncheckedIOException;
 import java.lang.management.ManagementFactory;
-import java.lang.management.RuntimeMXBean;
 import java.lang.reflect.Constructor;
 import java.nio.charset.Charset;
-import java.nio.file.DirectoryStream;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.Paths;
 import java.text.DateFormat;
-import java.text.DecimalFormat;
-import java.text.DecimalFormatSymbols;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Date;
-import java.util.HashMap;
 import java.util.List;
 import java.util.ListIterator;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Properties;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.cache.CacheException;
 import org.apache.ignite.DataRegionMetrics;
 import org.apache.ignite.DataRegionMetricsAdapter;
-import org.apache.ignite.DataStorageMetrics;
-import org.apache.ignite.DataStorageMetricsAdapter;
 import org.apache.ignite.Ignite;
 import org.apache.ignite.IgniteAtomicLong;
 import org.apache.ignite.IgniteAtomicReference;
@@ -87,11 +72,8 @@ import org.apache.ignite.IgniteSystemProperties;
 import org.apache.ignite.IgniteTransactions;
 import org.apache.ignite.Ignition;
 import org.apache.ignite.MemoryMetrics;
-import org.apache.ignite.PersistenceMetrics;
 import org.apache.ignite.cache.affinity.Affinity;
-import org.apache.ignite.cluster.BaselineNode;
 import org.apache.ignite.cluster.ClusterGroup;
-import org.apache.ignite.cluster.ClusterMetrics;
 import org.apache.ignite.cluster.ClusterNode;
 import org.apache.ignite.cluster.ClusterState;
 import org.apache.ignite.compute.ComputeJob;
@@ -99,37 +81,38 @@ import org.apache.ignite.configuration.AtomicConfiguration;
 import org.apache.ignite.configuration.BinaryConfiguration;
 import org.apache.ignite.configuration.CacheConfiguration;
 import org.apache.ignite.configuration.CollectionConfiguration;
-import org.apache.ignite.configuration.DataRegionConfiguration;
-import org.apache.ignite.configuration.DataStorageConfiguration;
 import org.apache.ignite.configuration.IgniteConfiguration;
-import org.apache.ignite.configuration.MemoryConfiguration;
 import org.apache.ignite.configuration.NearCacheConfiguration;
 import org.apache.ignite.events.EventType;
-import org.apache.ignite.internal.binary.BinaryEnumCache;
 import org.apache.ignite.internal.binary.BinaryMarshaller;
 import org.apache.ignite.internal.binary.BinaryUtils;
 import org.apache.ignite.internal.cache.query.index.IndexProcessor;
+import org.apache.ignite.internal.cache.transform.CacheObjectTransformerProcessor;
 import org.apache.ignite.internal.cluster.ClusterGroupAdapter;
 import org.apache.ignite.internal.cluster.IgniteClusterEx;
 import org.apache.ignite.internal.maintenance.MaintenanceProcessor;
+import org.apache.ignite.internal.management.IgniteCommandRegistry;
 import org.apache.ignite.internal.managers.GridManager;
 import org.apache.ignite.internal.managers.IgniteMBeansManager;
 import org.apache.ignite.internal.managers.checkpoint.GridCheckpointManager;
 import org.apache.ignite.internal.managers.collision.GridCollisionManager;
 import org.apache.ignite.internal.managers.communication.GridIoManager;
+import org.apache.ignite.internal.managers.communication.IgniteMessageFactoryImpl;
 import org.apache.ignite.internal.managers.deployment.GridDeploymentManager;
 import org.apache.ignite.internal.managers.discovery.DiscoveryLocalJoinData;
 import org.apache.ignite.internal.managers.discovery.GridDiscoveryManager;
+import org.apache.ignite.internal.managers.discovery.IgniteDiscoverySpi;
 import org.apache.ignite.internal.managers.encryption.GridEncryptionManager;
 import org.apache.ignite.internal.managers.eventstorage.GridEventStorageManager;
 import org.apache.ignite.internal.managers.failover.GridFailoverManager;
 import org.apache.ignite.internal.managers.indexing.GridIndexingManager;
 import org.apache.ignite.internal.managers.loadbalancer.GridLoadBalancerManager;
 import org.apache.ignite.internal.managers.systemview.GridSystemViewManager;
-import org.apache.ignite.internal.managers.tracing.GridTracingManager;
-import org.apache.ignite.internal.marshaller.optimized.OptimizedMarshaller;
+import org.apache.ignite.internal.managers.systemview.IgniteConfigurationIterable;
+import org.apache.ignite.internal.marshaller.ClassLoaderUtils;
+import org.apache.ignite.internal.plugin.IgniteLogInfoProvider;
+import org.apache.ignite.internal.plugin.IgniteLogInfoProviderImpl;
 import org.apache.ignite.internal.processors.GridProcessor;
-import org.apache.ignite.internal.processors.GridProcessorAdapter;
 import org.apache.ignite.internal.processors.affinity.AffinityTopologyVersion;
 import org.apache.ignite.internal.processors.affinity.GridAffinityProcessor;
 import org.apache.ignite.internal.processors.authentication.IgniteAuthenticationProcessor;
@@ -141,9 +124,6 @@ import org.apache.ignite.internal.processors.cache.GridCacheUtilityKey;
 import org.apache.ignite.internal.processors.cache.IgniteCacheProxy;
 import org.apache.ignite.internal.processors.cache.IgniteInternalCache;
 import org.apache.ignite.internal.processors.cache.binary.CacheObjectBinaryProcessorImpl;
-import org.apache.ignite.internal.processors.cache.mvcc.MvccProcessorImpl;
-import org.apache.ignite.internal.processors.cache.persistence.DataRegion;
-import org.apache.ignite.internal.processors.cache.persistence.IgniteCacheDatabaseSharedManager;
 import org.apache.ignite.internal.processors.cache.persistence.filename.PdsConsistentIdProcessor;
 import org.apache.ignite.internal.processors.cacheobject.IgniteCacheObjectProcessor;
 import org.apache.ignite.internal.processors.closure.GridClosureProcessor;
@@ -163,9 +143,7 @@ import org.apache.ignite.internal.processors.localtask.DurableBackgroundTasksPro
 import org.apache.ignite.internal.processors.marshaller.GridMarshallerMappingProcessor;
 import org.apache.ignite.internal.processors.metastorage.persistence.DistributedMetaStorageImpl;
 import org.apache.ignite.internal.processors.metric.GridMetricManager;
-import org.apache.ignite.internal.processors.metric.MetricRegistry;
 import org.apache.ignite.internal.processors.nodevalidation.DiscoveryNodeValidationProcessor;
-import org.apache.ignite.internal.processors.nodevalidation.OsDiscoveryNodeValidationProcessor;
 import org.apache.ignite.internal.processors.odbc.ClientListenerProcessor;
 import org.apache.ignite.internal.processors.performancestatistics.PerformanceStatisticsProcessor;
 import org.apache.ignite.internal.processors.platform.PlatformNoopProcessor;
@@ -174,41 +152,43 @@ import org.apache.ignite.internal.processors.platform.plugin.PlatformPluginProce
 import org.apache.ignite.internal.processors.plugin.IgnitePluginProcessor;
 import org.apache.ignite.internal.processors.pool.PoolProcessor;
 import org.apache.ignite.internal.processors.port.GridPortProcessor;
-import org.apache.ignite.internal.processors.port.GridPortRecord;
 import org.apache.ignite.internal.processors.query.GridQueryProcessor;
 import org.apache.ignite.internal.processors.resource.GridResourceProcessor;
 import org.apache.ignite.internal.processors.resource.GridSpringResourceContext;
 import org.apache.ignite.internal.processors.rest.GridRestProcessor;
 import org.apache.ignite.internal.processors.rest.IgniteRestProcessor;
+import org.apache.ignite.internal.processors.rollingupgrade.RollingUpgradeProcessor;
 import org.apache.ignite.internal.processors.security.GridSecurityProcessor;
 import org.apache.ignite.internal.processors.security.IgniteSecurity;
 import org.apache.ignite.internal.processors.security.IgniteSecurityProcessor;
 import org.apache.ignite.internal.processors.security.NoOpIgniteSecurityProcessor;
 import org.apache.ignite.internal.processors.segmentation.GridSegmentationProcessor;
-import org.apache.ignite.internal.processors.service.GridServiceProcessor;
 import org.apache.ignite.internal.processors.service.IgniteServiceProcessor;
 import org.apache.ignite.internal.processors.session.GridTaskSessionProcessor;
 import org.apache.ignite.internal.processors.subscription.GridInternalSubscriptionProcessor;
 import org.apache.ignite.internal.processors.task.GridTaskProcessor;
 import org.apache.ignite.internal.processors.timeout.GridTimeoutProcessor;
+import org.apache.ignite.internal.processors.tracing.configuration.NoopTracingConfigurationManager;
 import org.apache.ignite.internal.suggestions.GridPerformanceSuggestions;
 import org.apache.ignite.internal.suggestions.JvmConfigurationSuggestions;
 import org.apache.ignite.internal.suggestions.OsConfigurationSuggestions;
-import org.apache.ignite.internal.util.StripedExecutor;
+import org.apache.ignite.internal.systemview.ConfigurationViewWalker;
+import org.apache.ignite.internal.thread.context.DistributedOperationContext;
 import org.apache.ignite.internal.util.TimeBag;
 import org.apache.ignite.internal.util.future.GridCompoundFuture;
 import org.apache.ignite.internal.util.future.GridFinishedFuture;
 import org.apache.ignite.internal.util.future.GridFutureAdapter;
 import org.apache.ignite.internal.util.future.IgniteFutureImpl;
 import org.apache.ignite.internal.util.lang.GridAbsClosure;
+import org.apache.ignite.internal.util.tostring.GridToStringBuilder;
 import org.apache.ignite.internal.util.tostring.GridToStringExclude;
+import org.apache.ignite.internal.util.tostring.UnsafeToStringFieldDescriptor;
 import org.apache.ignite.internal.util.typedef.C1;
 import org.apache.ignite.internal.util.typedef.CI1;
 import org.apache.ignite.internal.util.typedef.F;
 import org.apache.ignite.internal.util.typedef.X;
 import org.apache.ignite.internal.util.typedef.internal.A;
 import org.apache.ignite.internal.util.typedef.internal.CU;
-import org.apache.ignite.internal.util.typedef.internal.LT;
 import org.apache.ignite.internal.util.typedef.internal.S;
 import org.apache.ignite.internal.util.typedef.internal.SB;
 import org.apache.ignite.internal.util.typedef.internal.U;
@@ -220,32 +200,32 @@ import org.apache.ignite.lang.IgniteProductVersion;
 import org.apache.ignite.lifecycle.LifecycleAware;
 import org.apache.ignite.lifecycle.LifecycleBean;
 import org.apache.ignite.lifecycle.LifecycleEventType;
+import org.apache.ignite.marshaller.Marshaller;
 import org.apache.ignite.marshaller.MarshallerExclusions;
-import org.apache.ignite.marshaller.MarshallerUtils;
-import org.apache.ignite.marshaller.jdk.JdkMarshaller;
+import org.apache.ignite.marshaller.Marshallers;
+import org.apache.ignite.metric.IgniteMetrics;
+import org.apache.ignite.metric.MetricRegistry;
 import org.apache.ignite.plugin.IgnitePlugin;
 import org.apache.ignite.plugin.PluginNotFoundException;
 import org.apache.ignite.plugin.PluginProvider;
+import org.apache.ignite.plugin.extensions.communication.MessageFactory;
+import org.apache.ignite.plugin.extensions.communication.MessageFactoryProvider;
 import org.apache.ignite.spi.IgniteSpi;
 import org.apache.ignite.spi.IgniteSpiVersionCheckException;
-import org.apache.ignite.spi.communication.tcp.TcpCommunicationSpi;
+import org.apache.ignite.spi.discovery.DiscoverySpi;
 import org.apache.ignite.spi.discovery.isolated.IsolatedDiscoverySpi;
 import org.apache.ignite.spi.discovery.tcp.internal.TcpDiscoveryNode;
 import org.apache.ignite.spi.tracing.TracingConfigurationManager;
+import org.apache.ignite.thread.IgniteThread;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
+import static java.util.Collections.singleton;
+import static java.util.Optional.ofNullable;
 import static org.apache.ignite.IgniteSystemProperties.IGNITE_BINARY_MARSHALLER_USE_STRING_SERIALIZATION_VER_2;
-import static org.apache.ignite.IgniteSystemProperties.IGNITE_CONFIG_URL;
-import static org.apache.ignite.IgniteSystemProperties.IGNITE_DAEMON;
-import static org.apache.ignite.IgniteSystemProperties.IGNITE_EVENT_DRIVEN_SERVICE_PROCESSOR_ENABLED;
-import static org.apache.ignite.IgniteSystemProperties.IGNITE_LOG_CLASSPATH_CONTENT_ON_STARTUP;
-import static org.apache.ignite.IgniteSystemProperties.IGNITE_NO_ASCII;
+import static org.apache.ignite.IgniteSystemProperties.IGNITE_DATA_CENTER_ID;
 import static org.apache.ignite.IgniteSystemProperties.IGNITE_OPTIMIZED_MARSHALLER_USE_DEFAULT_SUID;
-import static org.apache.ignite.IgniteSystemProperties.IGNITE_REST_START_ON_CLIENT;
 import static org.apache.ignite.IgniteSystemProperties.IGNITE_SKIP_CONFIGURATION_CONSISTENCY_CHECK;
-import static org.apache.ignite.IgniteSystemProperties.IGNITE_STARVATION_CHECK_INTERVAL;
-import static org.apache.ignite.IgniteSystemProperties.IGNITE_SUCCESS_FILE;
 import static org.apache.ignite.IgniteSystemProperties.getBoolean;
 import static org.apache.ignite.internal.GridKernalState.DISCONNECTED;
 import static org.apache.ignite.internal.GridKernalState.STARTED;
@@ -253,18 +233,16 @@ import static org.apache.ignite.internal.GridKernalState.STARTING;
 import static org.apache.ignite.internal.GridKernalState.STOPPED;
 import static org.apache.ignite.internal.GridKernalState.STOPPING;
 import static org.apache.ignite.internal.IgniteComponentType.COMPRESSION;
+import static org.apache.ignite.internal.IgniteComponentType.QUERY_ENGINE;
 import static org.apache.ignite.internal.IgniteComponentType.SCHEDULE;
 import static org.apache.ignite.internal.IgniteNodeAttributes.ATTR_BUILD_DATE;
 import static org.apache.ignite.internal.IgniteNodeAttributes.ATTR_BUILD_VER;
 import static org.apache.ignite.internal.IgniteNodeAttributes.ATTR_CLIENT_MODE;
 import static org.apache.ignite.internal.IgniteNodeAttributes.ATTR_CONSISTENCY_CHECK_SKIPPED;
-import static org.apache.ignite.internal.IgniteNodeAttributes.ATTR_DAEMON;
+import static org.apache.ignite.internal.IgniteNodeAttributes.ATTR_DATA_CENTER_ID;
 import static org.apache.ignite.internal.IgniteNodeAttributes.ATTR_DATA_STORAGE_CONFIG;
 import static org.apache.ignite.internal.IgniteNodeAttributes.ATTR_DATA_STREAMER_POOL_SIZE;
 import static org.apache.ignite.internal.IgniteNodeAttributes.ATTR_DEPLOYMENT_MODE;
-import static org.apache.ignite.internal.IgniteNodeAttributes.ATTR_DYNAMIC_CACHE_START_ROLLBACK_SUPPORTED;
-import static org.apache.ignite.internal.IgniteNodeAttributes.ATTR_EVENT_DRIVEN_SERVICE_PROCESSOR_ENABLED;
-import static org.apache.ignite.internal.IgniteNodeAttributes.ATTR_IGNITE_FEATURES;
 import static org.apache.ignite.internal.IgniteNodeAttributes.ATTR_IGNITE_INSTANCE_NAME;
 import static org.apache.ignite.internal.IgniteNodeAttributes.ATTR_IPS;
 import static org.apache.ignite.internal.IgniteNodeAttributes.ATTR_JIT_NAME;
@@ -278,26 +256,22 @@ import static org.apache.ignite.internal.IgniteNodeAttributes.ATTR_MARSHALLER;
 import static org.apache.ignite.internal.IgniteNodeAttributes.ATTR_MARSHALLER_COMPACT_FOOTER;
 import static org.apache.ignite.internal.IgniteNodeAttributes.ATTR_MARSHALLER_USE_BINARY_STRING_SER_VER_2;
 import static org.apache.ignite.internal.IgniteNodeAttributes.ATTR_MARSHALLER_USE_DFLT_SUID;
-import static org.apache.ignite.internal.IgniteNodeAttributes.ATTR_MEMORY_CONFIG;
 import static org.apache.ignite.internal.IgniteNodeAttributes.ATTR_NODE_CONSISTENT_ID;
-import static org.apache.ignite.internal.IgniteNodeAttributes.ATTR_OFFHEAP_SIZE;
 import static org.apache.ignite.internal.IgniteNodeAttributes.ATTR_PEER_CLASSLOADING;
-import static org.apache.ignite.internal.IgniteNodeAttributes.ATTR_PHY_RAM;
 import static org.apache.ignite.internal.IgniteNodeAttributes.ATTR_PREFIX;
 import static org.apache.ignite.internal.IgniteNodeAttributes.ATTR_REBALANCE_POOL_SIZE;
 import static org.apache.ignite.internal.IgniteNodeAttributes.ATTR_RESTART_ENABLED;
 import static org.apache.ignite.internal.IgniteNodeAttributes.ATTR_REST_PORT_RANGE;
 import static org.apache.ignite.internal.IgniteNodeAttributes.ATTR_SHUTDOWN_POLICY;
 import static org.apache.ignite.internal.IgniteNodeAttributes.ATTR_SPI_CLASS;
-import static org.apache.ignite.internal.IgniteNodeAttributes.ATTR_TX_CONFIG;
+import static org.apache.ignite.internal.IgniteNodeAttributes.ATTR_TX_AWARE_QUERIES_ENABLED;
+import static org.apache.ignite.internal.IgniteNodeAttributes.ATTR_TX_SERIALIZABLE_ENABLED;
 import static org.apache.ignite.internal.IgniteNodeAttributes.ATTR_USER_NAME;
-import static org.apache.ignite.internal.IgniteVersionUtils.ACK_VER_STR;
-import static org.apache.ignite.internal.IgniteVersionUtils.BUILD_TSTAMP_STR;
 import static org.apache.ignite.internal.IgniteVersionUtils.COPYRIGHT;
-import static org.apache.ignite.internal.IgniteVersionUtils.REV_HASH_STR;
 import static org.apache.ignite.internal.IgniteVersionUtils.VER;
 import static org.apache.ignite.internal.IgniteVersionUtils.VER_STR;
-import static org.apache.ignite.internal.processors.cache.persistence.IgniteCacheDatabaseSharedManager.INTERNAL_DATA_REGION_NAMES;
+import static org.apache.ignite.internal.util.IgniteUtils.validateRamUsage;
+import static org.apache.ignite.lang.IgniteProductVersion.BUILD_TIME_FORMAT;
 import static org.apache.ignite.lifecycle.LifecycleEventType.AFTER_NODE_START;
 import static org.apache.ignite.lifecycle.LifecycleEventType.BEFORE_NODE_START;
 import static org.apache.ignite.mxbean.IgniteMXBean.ACTIVE_DESC;
@@ -382,16 +356,11 @@ public class IgniteKernal implements IgniteEx, Externalizable {
     /** System line separator. */
     public static final String NL = U.nl();
 
-    /** System megabyte. */
-    private static final int MEGABYTE = 1024 * 1024;
+    /** Name of the configuration system view. */
+    public static final String CFG_VIEW = "configuration";
 
-    /**
-     * Default interval of checking thread pool state for the starvation. Will be used only if the
-     * {@link IgniteSystemProperties#IGNITE_STARVATION_CHECK_INTERVAL} system property is not set.
-     * <p>
-     * Value is {@code 30 sec}.
-     */
-    public static final long DFLT_PERIODIC_STARVATION_CHECK_FREQ = 1000 * 30;
+    /** Description of the configuration system view. */
+    public static final String CFG_VIEW_DESC = "Node configuration";
 
     /** Object is used to force completion the previous reconnection attempt. See {@link ReconnectState} for details. */
     private static final Object STOP_RECONNECT = new Object();
@@ -407,11 +376,11 @@ public class IgniteKernal implements IgniteEx, Externalizable {
      */
     public static final long DFLT_LONG_OPERATIONS_DUMP_TIMEOUT = 60_000L;
 
-    /** @see IgniteSystemProperties#IGNITE_EVENT_DRIVEN_SERVICE_PROCESSOR_ENABLED */
-    public static final boolean DFLT_EVENT_DRIVEN_SERVICE_PROCESSOR_ENABLED = true;
-
     /** @see IgniteSystemProperties#IGNITE_LOG_CLASSPATH_CONTENT_ON_STARTUP */
     public static final boolean DFLT_LOG_CLASSPATH_CONTENT_ON_STARTUP = true;
+
+    /** Ignite node information provider. */
+    private final IgniteLogInfoProvider info = loadInfoProvider();
 
     /** Currently used instance of JVM pause detector thread. See {@link LongJVMPauseDetector} for details. */
     private LongJVMPauseDetector longJVMPauseDetector;
@@ -423,6 +392,10 @@ public class IgniteKernal implements IgniteEx, Externalizable {
     /** Helper which registers and unregisters MBeans. */
     @GridToStringExclude
     private IgniteMBeansManager mBeansMgr;
+
+    /** Registry with all management commands known by node. */
+    @GridToStringExclude
+    private final IgniteCommandRegistry cmdReg = new IgniteCommandRegistry();
 
     /** Ignite configuration instance. */
     private IgniteConfiguration cfg;
@@ -439,13 +412,6 @@ public class IgniteKernal implements IgniteEx, Externalizable {
 
     /** Spring context, potentially {@code null}. */
     private GridSpringResourceContext rsrcCtx;
-
-    /**
-     * The instance of scheduled thread pool starvation checker. {@code null} if starvation checks have been
-     * disabled by the value of {@link IgniteSystemProperties#IGNITE_STARVATION_CHECK_INTERVAL} system property.
-     */
-    @GridToStringExclude
-    private GridTimeoutProcessor.CancelableTask starveTask;
 
     /**
      * The instance of scheduled metrics logger. {@code null} means that the metrics loggin have been disabled
@@ -472,6 +438,12 @@ public class IgniteKernal implements IgniteEx, Externalizable {
 
     /** The state object is used when reconnection occurs. See {@link IgniteKernal#onReconnected(boolean)}. */
     private final ReconnectState reconnectState = new ReconnectState();
+
+    /** Core message factory. */
+    private MessageFactory msgFactory;
+
+    /** Distributed operation context. */
+    private DistributedOperationContext distrOpCtx;
 
     /**
      * No-arg constructor is required by externalization.
@@ -500,6 +472,11 @@ public class IgniteKernal implements IgniteEx, Externalizable {
     /** {@inheritDoc} */
     @Override public IgniteCompute compute() {
         return ((ClusterGroupAdapter)ctx.cluster().get().forServers()).compute();
+    }
+
+    /** {@inheritDoc} */
+    @Override public IgniteMetrics metrics() {
+        return ctx.metric().custom();
     }
 
     /** {@inheritDoc} */
@@ -597,13 +574,8 @@ public class IgniteKernal implements IgniteEx, Externalizable {
     }
 
     /** @return String representation of the uptime. */
-    String upTimeFormatted() {
+    public String upTimeFormatted() {
         return X.timeSpan2DHMSM(upTime());
-    }
-
-    /** @return String representation of version of current Ignite instance. */
-    String fullVersion() {
-        return VER_STR + '-' + BUILD_TSTAMP_STR;
     }
 
     /** @return String representation of the checkpoint SPI. */
@@ -641,7 +613,7 @@ public class IgniteKernal implements IgniteEx, Externalizable {
 
             ClusterNode locNode = localNode();
 
-            if (locNode.isClient() || locNode.isDaemon())
+            if (locNode.isClient())
                 return false;
 
             DiscoveryDataClusterState clusterState = ctx.state().clusterState();
@@ -832,7 +804,7 @@ public class IgniteKernal implements IgniteEx, Externalizable {
      * @throws IgniteCheckedException If user threw exception during start.
      */
     private void notifyLifecycleBeans(LifecycleEventType evt) throws IgniteCheckedException {
-        if (!cfg.isDaemon() && cfg.getLifecycleBeans() != null) {
+        if (cfg.getLifecycleBeans() != null) {
             for (LifecycleBean bean : cfg.getLifecycleBeans())
                 if (bean != null) {
                     try {
@@ -865,100 +837,6 @@ public class IgniteKernal implements IgniteEx, Externalizable {
     }
 
     /**
-     * @param clsPathEntry Classpath string to process.
-     * @param clsPathContent StringBuilder to attach path to.
-     */
-    private void ackClassPathEntry(String clsPathEntry, SB clsPathContent) {
-        File clsPathElementFile = new File(clsPathEntry);
-
-        if (clsPathElementFile.isDirectory())
-            clsPathContent.a(clsPathEntry).a(";");
-        else {
-            String extension = clsPathEntry.length() >= 4
-                ? clsPathEntry.substring(clsPathEntry.length() - 4).toLowerCase()
-                : null;
-
-            if (".jar".equals(extension) || ".zip".equals(extension))
-                clsPathContent.a(clsPathEntry).a(";");
-        }
-    }
-
-    /**
-     * @param clsPathEntry Classpath string to process.
-     * @param clsPathContent StringBuilder to attach path to.
-     */
-    private void ackClassPathWildCard(String clsPathEntry, SB clsPathContent) {
-        final int lastSeparatorIdx = clsPathEntry.lastIndexOf(File.separator);
-
-        final int asteriskIdx = clsPathEntry.indexOf('*');
-
-        //just to log possibly incorrent entries to err
-        if (asteriskIdx >= 0 && asteriskIdx < lastSeparatorIdx)
-            throw new RuntimeException("Could not parse classpath entry");
-
-        final int fileMaskFirstIdx = lastSeparatorIdx + 1;
-
-        final String fileMask =
-            (fileMaskFirstIdx >= clsPathEntry.length()) ? "*.jar" : clsPathEntry.substring(fileMaskFirstIdx);
-
-        Path path = Paths.get(lastSeparatorIdx > 0 ? clsPathEntry.substring(0, lastSeparatorIdx) : ".")
-            .toAbsolutePath()
-            .normalize();
-
-        if (lastSeparatorIdx == 0)
-            path = path.getRoot();
-
-        try {
-            DirectoryStream<Path> files =
-                Files.newDirectoryStream(path, fileMask);
-
-            for (Path f : files) {
-                String s = f.toString();
-
-                if (s.toLowerCase().endsWith(".jar"))
-                    clsPathContent.a(f.toString()).a(";");
-            }
-        }
-        catch (IOException e) {
-            throw new UncheckedIOException(e);
-        }
-    }
-
-    /**
-     * Prints the list of {@code *.jar} and {@code *.class} files containing in the classpath.
-     */
-    private void ackClassPathContent() {
-        assert log != null;
-
-        boolean enabled = IgniteSystemProperties.getBoolean(IGNITE_LOG_CLASSPATH_CONTENT_ON_STARTUP,
-            DFLT_LOG_CLASSPATH_CONTENT_ON_STARTUP);
-
-        if (enabled) {
-            String clsPath = System.getProperty("java.class.path", ".");
-
-            String[] clsPathElements = clsPath.split(File.pathSeparator);
-
-            U.log(log, "Classpath value: " + clsPath);
-
-            SB clsPathContent = new SB("List of files containing in classpath: ");
-
-            for (String clsPathEntry : clsPathElements) {
-                try {
-                    if (clsPathEntry.contains("*"))
-                        ackClassPathWildCard(clsPathEntry, clsPathContent);
-                    else
-                        ackClassPathEntry(clsPathEntry, clsPathContent);
-                }
-                catch (Exception e) {
-                    U.warn(log, String.format("Could not log class path entry '%s': %s", clsPathEntry, e.getMessage()));
-                }
-            }
-
-            U.log(log, clsPathContent.toString());
-        }
-    }
-
-    /**
      * @param cfg Ignite configuration to use.
      * @param errHnd Error handler to use for notification about startup problems.
      * @param workerRegistry Worker registry.
@@ -971,8 +849,9 @@ public class IgniteKernal implements IgniteEx, Externalizable {
         WorkersRegistry workerRegistry,
         Thread.UncaughtExceptionHandler hnd,
         TimeBag startTimer
-    )
-        throws IgniteCheckedException {
+    ) throws IgniteCheckedException {
+        initializeToStringBuilder();
+
         gw.compareAndSet(null, new GridKernalGatewayImpl(cfg.getIgniteInstanceName()));
 
         GridKernalGateway gw = this.gw.get();
@@ -1020,35 +899,11 @@ public class IgniteKernal implements IgniteEx, Externalizable {
         log = (GridLoggerProxy)cfg.getGridLogger().getLogger(
             getClass().getName() + (igniteInstanceName != null ? '%' + igniteInstanceName : ""));
 
-        longJVMPauseDetector = new LongJVMPauseDetector(log);
+        longJVMPauseDetector = new LongJVMPauseDetector(igniteInstanceName, log);
 
         longJVMPauseDetector.start();
 
-        RuntimeMXBean rtBean = ManagementFactory.getRuntimeMXBean();
-
-        // Ack various information.
-        ackAsciiLogo();
-        ackConfigUrl();
-        ackConfiguration(cfg);
-        ackDaemon();
-        ackOsInfo();
-        ackLanguageRuntime();
-        ackRemoteManagement();
-        ackLogger();
-        ackVmArguments(rtBean);
-        ackClassPaths(rtBean);
-        ackSystemProperties();
-        ackEnvironmentVariables();
-        ackMemoryConfiguration();
-        ackCacheConfiguration();
-        ackP2pConfiguration();
-        ackRebalanceConfiguration();
-        ackIPv4StackFlagIsSet();
-
-        // Ack 3-rd party licenses location.
-        if (log.isInfoEnabled() && cfg.getIgniteHome() != null)
-            log.info("3-rd party licenses can be found at: " + cfg.getIgniteHome() + File.separatorChar + "libs" +
-                File.separatorChar + "licenses");
+        info.ackKernalInited(log, cfg);
 
         // Check that user attributes are not conflicting
         // with internally reserved names.
@@ -1057,14 +912,7 @@ public class IgniteKernal implements IgniteEx, Externalizable {
                 throw new IgniteCheckedException("User attribute has illegal name: '" + name + "'. Note that all names " +
                     "starting with '" + ATTR_PREFIX + "' are reserved for internal use.");
 
-        // Ack local node user attributes.
-        logNodeUserAttributes();
-
-        // Ack configuration.
-        ackSpis();
-
-        List<PluginProvider> plugins = cfg.getPluginProviders() != null && cfg.getPluginProviders().length > 0 ?
-           Arrays.asList(cfg.getPluginProviders()) : U.allPluginProviders();
+        List<PluginProvider> plugins = U.allPluginProviders(cfg, true);
 
         // Spin out SPIs & managers.
         try {
@@ -1073,17 +921,18 @@ public class IgniteKernal implements IgniteEx, Externalizable {
                 cfg,
                 gw,
                 plugins,
-                MarshallerUtils.classNameFilter(this.getClass().getClassLoader()),
                 workerRegistry,
                 hnd,
                 longJVMPauseDetector
             );
 
+            distrOpCtx = new DistributedOperationContext();
+
             startProcessor(new DiagnosticProcessor(ctx));
 
             mBeansMgr = new IgniteMBeansManager(this);
 
-            cfg.getMarshaller().setContext(ctx.marshallerContext());
+            initializeMarshaller();
 
             startProcessor(new GridInternalSubscriptionProcessor(ctx));
 
@@ -1091,7 +940,7 @@ public class IgniteKernal implements IgniteEx, Externalizable {
 
             startProcessor(clusterProc);
 
-            U.onGridStart();
+            U.onGridStart(igniteInstanceName);
 
             // Start and configure resource processor first as it contains resources used
             // by all other managers and processors.
@@ -1104,7 +953,7 @@ public class IgniteKernal implements IgniteEx, Externalizable {
             startProcessor(rsrcProc);
 
             // Inject resources into lifecycle beans.
-            if (!cfg.isDaemon() && cfg.getLifecycleBeans() != null) {
+            if (cfg.getLifecycleBeans() != null) {
                 for (LifecycleBean bean : cfg.getLifecycleBeans()) {
                     if (bean != null)
                         rsrcProc.inject(bean);
@@ -1143,15 +992,13 @@ public class IgniteKernal implements IgniteEx, Externalizable {
 
             // Start SPI managers.
             // NOTE: that order matters as there are dependencies between managers.
-            try {
-                startManager(new GridTracingManager(ctx, false));
-            }
-            catch (IgniteCheckedException e) {
-                startManager(new GridTracingManager(ctx, true));
-            }
             startManager(new GridMetricManager(ctx));
             startManager(new GridSystemViewManager(ctx));
+
+            initMessageFactory();
+
             startManager(new GridIoManager(ctx));
+
             startManager(new GridCheckpointManager(ctx));
 
             startManager(new GridEventStorageManager(ctx));
@@ -1160,8 +1007,6 @@ public class IgniteKernal implements IgniteEx, Externalizable {
             startManager(new GridFailoverManager(ctx));
             startManager(new GridCollisionManager(ctx));
             startManager(new GridIndexingManager(ctx));
-
-            ackSecurity();
 
             // Assign discovery manager to context before other processors start so they
             // are able to register custom event listener.
@@ -1175,11 +1020,11 @@ public class IgniteKernal implements IgniteEx, Externalizable {
 
             startProcessor(new PdsConsistentIdProcessor(ctx));
 
-            MaintenanceProcessor mntcProcessor = new MaintenanceProcessor(ctx);
+            MaintenanceProcessor mntcProc = new MaintenanceProcessor(ctx);
 
-            startProcessor(mntcProcessor);
+            startProcessor(mntcProc);
 
-            if (mntcProcessor.isMaintenanceMode()) {
+            if (mntcProc.isMaintenanceMode()) {
                 if (log.isInfoEnabled()) {
                     log.info(
                         "Node is being started in maintenance mode. " +
@@ -1207,7 +1052,6 @@ public class IgniteKernal implements IgniteEx, Externalizable {
             try {
                 startProcessor(COMPRESSION.createOptional(ctx));
                 startProcessor(new GridMarshallerMappingProcessor(ctx));
-                startProcessor(new MvccProcessorImpl(ctx));
                 startProcessor(createComponent(DiscoveryNodeValidationProcessor.class, ctx));
                 startProcessor(new GridAffinityProcessor(ctx));
                 startProcessor(createComponent(GridSegmentationProcessor.class, ctx));
@@ -1229,14 +1073,19 @@ public class IgniteKernal implements IgniteEx, Externalizable {
                 }
 
                 startProcessor(new IndexProcessor(ctx));
+
+                if (QUERY_ENGINE.inClassPath())
+                    startProcessor(QUERY_ENGINE.create(ctx, false));
+
                 startProcessor(new GridQueryProcessor(ctx));
                 startProcessor(new ClientListenerProcessor(ctx));
-                startProcessor(createServiceProcessor());
+                startProcessor(new IgniteServiceProcessor(ctx));
                 startProcessor(new GridTaskSessionProcessor(ctx));
                 startProcessor(new GridJobProcessor(ctx));
                 startProcessor(new GridTaskProcessor(ctx));
                 startProcessor((GridProcessor)SCHEDULE.createOptional(ctx));
                 startProcessor(createComponent(IgniteRestProcessor.class, ctx));
+                startProcessor(ctx.ssl());
                 startProcessor(new DataStreamProcessor(ctx));
                 startProcessor(new GridContinuousProcessor(ctx));
                 startProcessor(new DataStructuresProcessor(ctx));
@@ -1245,10 +1094,15 @@ public class IgniteKernal implements IgniteEx, Externalizable {
                 startProcessor(new DistributedConfigurationProcessor(ctx));
                 startProcessor(new DurableBackgroundTasksProcessor(ctx));
 
+                CacheObjectTransformerProcessor transProc = createComponent(CacheObjectTransformerProcessor.class, ctx);
+
+                if (transProc != null)
+                    startProcessor(transProc);
+
                 startTimer.finishGlobalStage("Start processors");
 
                 // Start plugins.
-                for (PluginProvider provider : ctx.plugins().allProviders()) {
+                for (PluginProvider<?> provider : ctx.plugins().allProviders()) {
                     ctx.add(new GridPluginComponent(provider));
 
                     provider.start(ctx.plugins().pluginContextForProvider(provider));
@@ -1289,7 +1143,9 @@ public class IgniteKernal implements IgniteEx, Externalizable {
             }
 
             // All components exept Discovery are started, time to check if maintenance is still needed.
-            mntcProcessor.prepareAndExecuteMaintenance();
+            mntcProc.prepareAndExecuteMaintenance();
+
+            distrOpCtx.finishRegistration();
 
             gw.writeLock();
 
@@ -1351,6 +1207,8 @@ public class IgniteKernal implements IgniteEx, Externalizable {
 
             registerMetrics();
 
+            registerConfigurationSystemView();
+
             ctx.cluster().registerMetrics();
 
             // Register MBeans.
@@ -1371,30 +1229,26 @@ public class IgniteKernal implements IgniteEx, Externalizable {
                 if (comp instanceof GridPluginComponent)
                     continue;
 
-                if (!skipDaemon(comp)) {
-                    try {
-                        comp.onKernalStart(active);
-                    }
-                    catch (IgniteNeedReconnectException e) {
-                        ClusterNode locNode = ctx.discovery().localNode();
+                try {
+                    comp.onKernalStart(active);
+                }
+                catch (IgniteNeedReconnectException e) {
+                    ClusterNode locNode = ctx.discovery().localNode();
 
-                        assert locNode.isClient();
+                    assert locNode.isClient();
 
-                        if (!ctx.discovery().reconnectSupported())
-                            throw new IgniteCheckedException("Client node in forceServerMode " +
-                                "is not allowed to reconnect to the cluster and will be stopped.");
+                    if (log.isDebugEnabled())
+                        log.debug("Failed to start node components on node start, will wait for reconnect: " + e);
 
-                        if (log.isDebugEnabled())
-                            log.debug("Failed to start node components on node start, will wait for reconnect: " + e);
-
-                        recon = true;
-                    }
+                    recon = true;
                 }
             }
 
             // Start plugins.
-            for (PluginProvider provider : ctx.plugins().allProviders())
+            for (PluginProvider<?> provider : ctx.plugins().allProviders())
                 provider.onIgniteStart();
+
+            ctx.plugins().registerSystemView();
 
             if (recon)
                 reconnectState.waitFirstReconnect();
@@ -1427,113 +1281,58 @@ public class IgniteKernal implements IgniteEx, Externalizable {
         // Mark start timestamp.
         startTime = U.currentTimeMillis();
 
-        String intervalStr = IgniteSystemProperties.getString(IGNITE_STARVATION_CHECK_INTERVAL);
-
-        // Start starvation checker if enabled.
-        boolean starveCheck = !isDaemon() && !"0".equals(intervalStr);
-
-        if (starveCheck) {
-            final long interval = F.isEmpty(intervalStr) ? DFLT_PERIODIC_STARVATION_CHECK_FREQ : Long.parseLong(intervalStr);
-
-            starveTask = ctx.timeout().schedule(new Runnable() {
-                /** Last completed task count. */
-                private long lastCompletedCntPub;
-
-                /** Last completed task count. */
-                private long lastCompletedCntSys;
-
-                /** Last completed task count. */
-                private long lastCompletedCntQry;
-
-                @Override public void run() {
-                    if (ctx.pools().getExecutorService() instanceof ThreadPoolExecutor) {
-                        ThreadPoolExecutor exec = (ThreadPoolExecutor)ctx.pools().getExecutorService();
-
-                        lastCompletedCntPub = checkPoolStarvation(exec, lastCompletedCntPub, "public");
-                    }
-
-                    if (ctx.pools().getSystemExecutorService() instanceof ThreadPoolExecutor) {
-                        ThreadPoolExecutor exec = (ThreadPoolExecutor)ctx.pools().getSystemExecutorService();
-
-                        lastCompletedCntSys = checkPoolStarvation(exec, lastCompletedCntSys, "system");
-                    }
-
-                    if (ctx.pools().getQueryExecutorService() instanceof ThreadPoolExecutor) {
-                        ThreadPoolExecutor exec = (ThreadPoolExecutor)ctx.pools().getQueryExecutorService();
-
-                        lastCompletedCntQry = checkPoolStarvation(exec, lastCompletedCntQry, "query");
-                    }
-
-                    if (ctx.pools().getStripedExecutorService() != null)
-                        ctx.pools().getStripedExecutorService().detectStarvation();
-                }
-
-                /**
-                 * @param exec Thread pool executor to check.
-                 * @param lastCompletedCnt Last completed tasks count.
-                 * @param pool Pool name for message.
-                 * @return Current completed tasks count.
-                 */
-                private long checkPoolStarvation(
-                    ThreadPoolExecutor exec,
-                    long lastCompletedCnt,
-                    String pool
-                ) {
-                    long completedCnt = exec.getCompletedTaskCount();
-
-                    // If all threads are active and no task has completed since last time and there is
-                    // at least one waiting request, then it is possible starvation.
-                    if (exec.getPoolSize() == exec.getActiveCount() && completedCnt == lastCompletedCnt &&
-                        !exec.getQueue().isEmpty())
-                        LT.warn(
-                            log,
-                            "Possible thread pool starvation detected (no task completed in last " +
-                                interval + "ms, is " + pool + " thread pool size large enough?)");
-
-                    return completedCnt;
-                }
-            }, interval, interval);
-        }
-
+        Ignite g = this;
         long metricsLogFreq = cfg.getMetricsLogFrequency();
 
         if (metricsLogFreq > 0) {
-            metricsLogTask = ctx.timeout().schedule(new Runnable() {
-                private final DecimalFormat dblFmt = doubleFormat();
-
-                @Override public void run() {
-                    ackNodeMetrics(
-                        dblFmt,
-                        ctx.pools().getExecutorService(),
-                        ctx.pools().getSystemExecutorService(),
-                        ctx.pools().getStripedExecutorService(),
-                        ctx.pools().customExecutors()
-                    );
+            metricsLogTask = ctx.timeout().schedule(() -> {
+                try {
+                    info.ackNodeBasicMetrics(log, g);
+                    info.ackNodeDataStorageMetrics(log, g);
+                    info.ackNodeMemoryStatisticsMetrics(log, g);
+                }
+                catch (IgniteClientDisconnectedException ignore) {
+                    // No-op.
                 }
             }, metricsLogFreq, metricsLogFreq);
         }
 
-        ctx.performance().add("Disable assertions (remove '-ea' from JVM options)", !U.assertionsEnabled());
+        info.ackKernalStarted(log, this);
 
-        ctx.performance().logSuggestions(log, igniteInstanceName);
-
-        U.quietAndInfo(log, "To start Console Management & Monitoring run ignitevisorcmd.{sh|bat}");
-
-        if (!IgniteSystemProperties.getBoolean(IgniteSystemProperties.IGNITE_QUIET, true))
-            ackClassPathContent();
-
-        ackStart(rtBean);
-
-        if (!isDaemon())
-            ctx.discovery().ackTopology(ctx.discovery().localJoin().joinTopologyVersion().topologyVersion(),
-                EventType.EVT_NODE_JOINED, localNode());
+        ctx.discovery().ackTopology(ctx.discovery().localJoin().joinTopologyVersion().topologyVersion(),
+            EventType.EVT_NODE_JOINED, localNode());
 
         startTimer.finishGlobalStage("Await exchange");
     }
 
     /** */
-    private static DecimalFormat doubleFormat() {
-        return new DecimalFormat("#.##", DecimalFormatSymbols.getInstance(Locale.US));
+    private void initMessageFactory() throws IgniteCheckedException {
+        MessageFactoryProvider[] msgs = ctx.plugins().extensions(MessageFactoryProvider.class);
+
+        List<MessageFactoryProvider> compMsgs = new ArrayList<>();
+
+        compMsgs.add(new CoreMessagesProvider());
+
+        for (IgniteComponentType compType : IgniteComponentType.values()) {
+            MessageFactoryProvider f = compType.messageFactory();
+
+            if (f != null)
+                compMsgs.add(f);
+        }
+
+        DiscoverySpi discoSpi = ctx.config().getDiscoverySpi();
+
+        if (discoSpi instanceof IgniteDiscoverySpi) {
+            MessageFactoryProvider discoMsgs = ((IgniteDiscoverySpi)discoSpi).messageFactoryProvider();
+
+            if (discoMsgs != null)
+                compMsgs.add(discoMsgs);
+        }
+
+        if (!compMsgs.isEmpty())
+            msgs = F.concat(msgs, compMsgs.toArray(new MessageFactoryProvider[compMsgs.size()]));
+
+        msgFactory = new IgniteMessageFactoryImpl(msgs);
     }
 
     /**
@@ -1553,52 +1352,6 @@ public class IgniteKernal implements IgniteEx, Externalizable {
     }
 
     /**
-     * Create description of an executor service for logging.
-     *
-     * @param execSvcName Name of the service.
-     * @param execSvc Service to create a description for.
-     */
-    private String createExecutorDescription(String execSvcName, ExecutorService execSvc) {
-        int poolSize = 0;
-        int poolActiveThreads = 0;
-        int poolQSize = 0;
-
-        if (execSvc instanceof ThreadPoolExecutor) {
-            ThreadPoolExecutor exec = (ThreadPoolExecutor)execSvc;
-
-            poolSize = exec.getPoolSize();
-            poolActiveThreads = Math.min(poolSize, exec.getActiveCount());
-            poolQSize = exec.getQueue().size();
-        }
-        else if (execSvc instanceof StripedExecutor) {
-            StripedExecutor exec = (StripedExecutor) execSvc;
-
-            poolSize = exec.stripesCount();
-            poolActiveThreads = exec.activeStripesCount();
-            poolQSize = exec.queueSize();
-        }
-
-        int poolIdleThreads = poolSize - poolActiveThreads;
-
-        return execSvcName + " [active=" + poolActiveThreads + ", idle=" + poolIdleThreads + ", qSize=" + poolQSize + "]";
-    }
-
-    /**
-     * Creates service processor depend on {@link IgniteSystemProperties#IGNITE_EVENT_DRIVEN_SERVICE_PROCESSOR_ENABLED}.
-     *
-     * @return The service processor. See {@link IgniteServiceProcessor} for details.
-     */
-    private GridProcessorAdapter createServiceProcessor() {
-        final boolean srvcProcMode = getBoolean(IGNITE_EVENT_DRIVEN_SERVICE_PROCESSOR_ENABLED,
-            DFLT_EVENT_DRIVEN_SERVICE_PROCESSOR_ENABLED);
-
-        if (srvcProcMode)
-            return new IgniteServiceProcessor(ctx);
-
-        return new GridServiceProcessor(ctx);
-    }
-
-    /**
      * Validates common configuration parameters.
      *
      * @param cfg Ignite configuration to validate.
@@ -1610,7 +1363,6 @@ public class IgniteKernal implements IgniteEx, Externalizable {
             A.notNull(cfg.getMBeanServer(), "cfg.getMBeanServer()");
 
         A.notNull(cfg.getGridLogger(), "cfg.getGridLogger()");
-        A.notNull(cfg.getMarshaller(), "cfg.getMarshaller()");
         A.notNull(cfg.getUserAttributes(), "cfg.getUserAttributes()");
 
         // All SPIs should be non-null.
@@ -1646,44 +1398,36 @@ public class IgniteKernal implements IgniteEx, Externalizable {
     /**
      * Checks whether physical RAM is not exceeded.
      */
-    @SuppressWarnings("ConstantConditions")
     private void checkPhysicalRam() {
-        long ram = ctx.discovery().localNode().attribute(ATTR_PHY_RAM);
+        String validationResult = validateRamUsage(ctx);
 
-        if (ram != -1) {
-            String macs = ctx.discovery().localNode().attribute(ATTR_MACS);
+        if (validationResult != null)
+            U.quietAndWarn(log, validationResult);
+    }
 
-            long totalHeap = 0;
-            long totalOffheap = 0;
+    /** */
+    private void initializeMarshaller() {
+        if (!BinaryMarshaller.available()) {
+            String msg = "Standard BinaryMarshaller can't be used on this JVM. " +
+                "Switch to HotSpot JVM or reach out Apache Ignite community for recommendations.";
 
-            for (ClusterNode node : ctx.discovery().allNodes()) {
-                if (macs.equals(node.attribute(ATTR_MACS))) {
-                    long heap = node.metrics().getHeapMemoryMaximum();
-                    Long offheap = node.<Long>attribute(ATTR_OFFHEAP_SIZE);
+            U.warn(log, msg);
 
-                    if (heap != -1)
-                        totalHeap += heap;
-
-                    if (offheap != null)
-                        totalOffheap += offheap;
-                }
-            }
-
-            long total = totalHeap + totalOffheap;
-
-            if (total < 0)
-                total = Long.MAX_VALUE;
-
-            // 4GB or 20% of available memory is expected to be used by OS and user applications
-            long safeToUse = ram - Math.max(4L << 30, (long)(ram * 0.2));
-
-            if (total > safeToUse) {
-                U.quietAndWarn(log, "Nodes started on local machine require more than 80% of physical RAM what can " +
-                    "lead to significant slowdown due to swapping (please decrease JVM heap size, data region " +
-                    "size or checkpoint buffer size) [required=" + (total >> 20) + "MB, available=" +
-                    (ram >> 20) + "MB]");
-            }
+            throw new IgniteException(msg);
         }
+
+        Marshaller marsh = ctx.marshaller();
+
+        marsh.setContext(ctx.marshallerContext());
+        marsh.nodeName(ctx.igniteInstanceName());
+    }
+
+    /** */
+    private void initializeToStringBuilder() {
+        if (!BinaryMarshaller.available())
+            return;
+
+        GridToStringBuilder.fldDescFactory = UnsafeToStringFieldDescriptor::new;
     }
 
     /**
@@ -1703,9 +1447,6 @@ public class IgniteKernal implements IgniteEx, Externalizable {
 
         if (cfg.getIncludeEventTypes() != null && cfg.getIncludeEventTypes().length != 0)
             perf.add("Disable grid events (remove 'includeEventTypes' from configuration)");
-
-        if (BinaryMarshaller.available() && (cfg.getMarshaller() != null && !(cfg.getMarshaller() instanceof BinaryMarshaller)))
-            perf.add("Use default binary marshaller (do not set 'marshaller' explicitly)");
     }
 
     /**
@@ -1793,21 +1534,19 @@ public class IgniteKernal implements IgniteEx, Externalizable {
         // Stick in some system level attributes
         add(ATTR_JIT_NAME, U.getCompilerMx() == null ? "" : U.getCompilerMx().getName());
         add(ATTR_BUILD_VER, VER_STR);
-        add(ATTR_BUILD_DATE, BUILD_TSTAMP_STR);
-        add(ATTR_MARSHALLER, cfg.getMarshaller().getClass().getName());
+        add(ATTR_BUILD_DATE, BUILD_TIME_FORMAT.format(VER.buildTime()));
+        add(ATTR_MARSHALLER, ctx.marshaller().getClass().getName());
         add(ATTR_MARSHALLER_USE_DFLT_SUID,
-            getBoolean(IGNITE_OPTIMIZED_MARSHALLER_USE_DEFAULT_SUID, OptimizedMarshaller.USE_DFLT_SUID));
+            getBoolean(IGNITE_OPTIMIZED_MARSHALLER_USE_DEFAULT_SUID, Marshallers.USE_DFLT_SUID));
         add(ATTR_LATE_AFFINITY_ASSIGNMENT, cfg.isLateAffinityAssignment());
 
-        if (cfg.getMarshaller() instanceof BinaryMarshaller) {
-            add(ATTR_MARSHALLER_COMPACT_FOOTER, cfg.getBinaryConfiguration() == null ?
-                BinaryConfiguration.DFLT_COMPACT_FOOTER :
-                cfg.getBinaryConfiguration().isCompactFooter());
+        add(ATTR_MARSHALLER_COMPACT_FOOTER, cfg.getBinaryConfiguration() == null ?
+            BinaryConfiguration.DFLT_COMPACT_FOOTER :
+            cfg.getBinaryConfiguration().isCompactFooter());
 
-            add(ATTR_MARSHALLER_USE_BINARY_STRING_SER_VER_2,
-                getBoolean(IGNITE_BINARY_MARSHALLER_USE_STRING_SERIALIZATION_VER_2,
-                    BinaryUtils.USE_STR_SERIALIZATION_VER_2));
-        }
+        add(ATTR_MARSHALLER_USE_BINARY_STRING_SER_VER_2,
+            getBoolean(IGNITE_BINARY_MARSHALLER_USE_STRING_SERIALIZATION_VER_2,
+                BinaryUtils.USE_STR_SERIALIZATION_VER_2));
 
         add(ATTR_USER_NAME, System.getProperty("user.name"));
         add(ATTR_IGNITE_INSTANCE_NAME, igniteInstanceName);
@@ -1817,7 +1556,7 @@ public class IgniteKernal implements IgniteEx, Externalizable {
         add(ATTR_SHUTDOWN_POLICY, cfg.getShutdownPolicy().index());
 
         add(ATTR_DEPLOYMENT_MODE, cfg.getDeploymentMode());
-        add(ATTR_LANG_RUNTIME, getLanguage());
+        add(ATTR_LANG_RUNTIME, U.language(U.resolveClassLoader(cfg)));
 
         add(ATTR_JVM_PID, U.jvmPid());
 
@@ -1842,10 +1581,6 @@ public class IgniteKernal implements IgniteEx, Externalizable {
         // Add it to attributes.
         add(ATTR_JVM_ARGS, jvmArgs.toString());
 
-        // Check daemon system property and override configuration if it's set.
-        if (isDaemon())
-            add(ATTR_DAEMON, "true");
-
         // In case of the parsing error, JMX remote disabled or port not being set
         // node attribute won't be set.
         if (isJmxRemoteEnabled()) {
@@ -1867,18 +1602,17 @@ public class IgniteKernal implements IgniteEx, Externalizable {
         if (cfg.getConnectorConfiguration() != null)
             add(ATTR_REST_PORT_RANGE, cfg.getConnectorConfiguration().getPortRange());
 
-        // Whether rollback of dynamic cache start is supported or not.
-        // This property is added because of backward compatibility.
-        add(ATTR_DYNAMIC_CACHE_START_ROLLBACK_SUPPORTED, Boolean.TRUE);
-
         // Save data storage configuration.
-        addDataStorageConfigurationAttributes();
+        add(ATTR_DATA_STORAGE_CONFIG, ctx.marshallerContext().jdkMarshaller().marshal(cfg.getDataStorageConfiguration()));
 
         // Save transactions configuration.
-        add(ATTR_TX_CONFIG, cfg.getTransactionConfiguration());
+        add(ATTR_TX_SERIALIZABLE_ENABLED, cfg.getTransactionConfiguration().isTxSerializableEnabled());
+        add(ATTR_TX_AWARE_QUERIES_ENABLED, cfg.getTransactionConfiguration().isTxAwareQueriesEnabled());
 
-        // Supported features.
-        add(ATTR_IGNITE_FEATURES, IgniteFeatures.allFeatures());
+        if (IgniteSystemProperties.getString(IGNITE_DATA_CENTER_ID) != null)
+            add(ATTR_DATA_CENTER_ID, IgniteSystemProperties.getString(IGNITE_DATA_CENTER_ID));
+        else if (userAttrs != null && userAttrs.get(IGNITE_DATA_CENTER_ID) != null)
+            add(ATTR_DATA_CENTER_ID, (Serializable)userAttrs.get(IGNITE_DATA_CENTER_ID));
 
         // Stick in SPI versions and classes attributes.
         addSpiAttributes(cfg.getCollisionSpi());
@@ -1889,7 +1623,6 @@ public class IgniteKernal implements IgniteEx, Externalizable {
         addSpiAttributes(cfg.getCheckpointSpi());
         addSpiAttributes(cfg.getLoadBalancingSpi());
         addSpiAttributes(cfg.getDeploymentSpi());
-        addSpiAttributes(cfg.getTracingSpi());
 
         // Set user attributes for this node.
         if (cfg.getUserAttributes() != null) {
@@ -1901,28 +1634,6 @@ public class IgniteKernal implements IgniteEx, Externalizable {
                 ctx.addNodeAttribute(e.getKey(), e.getValue());
             }
         }
-
-        ctx.addNodeAttribute(ATTR_EVENT_DRIVEN_SERVICE_PROCESSOR_ENABLED,
-            ctx.service() instanceof IgniteServiceProcessor);
-    }
-
-    /**
-     * @throws IgniteCheckedException If duplicated SPI name found.
-     */
-    private void addDataStorageConfigurationAttributes() throws IgniteCheckedException {
-        MemoryConfiguration memCfg = cfg.getMemoryConfiguration();
-
-        // Save legacy memory configuration if it's present.
-        if (memCfg != null) {
-            // Page size initialization is suspended, see IgniteCacheDatabaseSharedManager#checkPageSize.
-            // We should copy initialized value from new configuration.
-            memCfg.setPageSize(cfg.getDataStorageConfiguration().getPageSize());
-
-            add(ATTR_MEMORY_CONFIG, memCfg);
-        }
-
-        // Save data storage configuration.
-        add(ATTR_DATA_STORAGE_CONFIG, new JdkMarshaller().marshal(cfg.getDataStorageConfiguration()));
     }
 
     /**
@@ -1949,8 +1660,7 @@ public class IgniteKernal implements IgniteEx, Externalizable {
         ctx.add(mgr);
 
         try {
-            if (!skipDaemon(mgr))
-                mgr.start();
+            mgr.start();
         }
         catch (IgniteCheckedException e) {
             U.error(log, "Failed to start manager: " + mgr, e);
@@ -1967,518 +1677,16 @@ public class IgniteKernal implements IgniteEx, Externalizable {
         ctx.add(proc);
 
         try {
-            if (!skipDaemon(proc))
-                proc.start();
+            proc.start();
         }
         catch (IgniteCheckedException e) {
             throw new IgniteCheckedException("Failed to start processor: " + proc, e);
         }
     }
 
-    /**
-     * @param helper Helper to attach to kernal context.
-     */
-    private void addHelper(Object helper) {
-        ctx.addHelper(helper);
-    }
-
-    /**
-     * Gets "on" or "off" string for given boolean value.
-     *
-     * @param b Boolean value to convert.
-     * @return Result string.
-     */
-    private String onOff(boolean b) {
-        return b ? "on" : "off";
-    }
-
-    /**
-     * @return {@code true} if the REST processor is enabled, {@code false} the otherwise.
-     */
-    private boolean isRestEnabled() {
-        assert cfg != null;
-
-        return cfg.getConnectorConfiguration() != null &&
-            // By default rest processor doesn't start on client nodes.
-            (!isClientNode() || (isClientNode() && IgniteSystemProperties.getBoolean(IGNITE_REST_START_ON_CLIENT)));
-    }
-
-    /**
-     * @return {@code True} if node client or daemon otherwise {@code false}.
-     */
-    private boolean isClientNode() {
-        return cfg.isClientMode() || cfg.isDaemon();
-    }
-
-    /**
-     * Acks remote management.
-     */
-    private void ackRemoteManagement() {
-        assert log != null;
-
-        if (!log.isInfoEnabled())
-            return;
-
-        SB sb = new SB();
-
-        sb.a("Remote Management [");
-
-        boolean on = isJmxRemoteEnabled();
-
-        sb.a("restart: ").a(onOff(isRestartEnabled())).a(", ");
-        sb.a("REST: ").a(onOff(isRestEnabled())).a(", ");
-        sb.a("JMX (");
-        sb.a("remote: ").a(onOff(on));
-
-        if (on) {
-            sb.a(", ");
-
-            sb.a("port: ").a(System.getProperty("com.sun.management.jmxremote.port", "<n/a>")).a(", ");
-            sb.a("auth: ").a(onOff(Boolean.getBoolean("com.sun.management.jmxremote.authenticate"))).a(", ");
-
-            // By default SSL is enabled, that's why additional check for null is needed.
-            // See http://docs.oracle.com/javase/6/docs/technotes/guides/management/agent.html
-            sb.a("ssl: ").a(onOff(Boolean.getBoolean("com.sun.management.jmxremote.ssl") ||
-                System.getProperty("com.sun.management.jmxremote.ssl") == null));
-        }
-
-        sb.a(")");
-
-        sb.a(']');
-
-        log.info(sb.toString());
-    }
-
-    /**
-     * Acks configuration URL.
-     */
-    private void ackConfigUrl() {
-        assert log != null;
-
-        if (log.isInfoEnabled())
-            log.info("Config URL: " + System.getProperty(IGNITE_CONFIG_URL, "n/a"));
-    }
-
-    /**
-     * @param cfg Ignite configuration to ack.
-     */
-    private void ackConfiguration(IgniteConfiguration cfg) {
-        assert log != null;
-
-        if (log.isInfoEnabled())
-            log.info(cfg.toString());
-    }
-
-    /**
-     * Acks Logger configuration.
-     */
-    private void ackLogger() {
-        assert log != null;
-
-        if (log.isInfoEnabled())
-            log.info("Logger: " + log.getLoggerInfo());
-    }
-
-    /**
-     * Acks ASCII-logo. Thanks to http://patorjk.com/software/taag
-     */
-    private void ackAsciiLogo() {
-        assert log != null;
-
-        if (System.getProperty(IGNITE_NO_ASCII) == null) {
-            String ver = "ver. " + ACK_VER_STR;
-
-            // Big thanks to: http://patorjk.com/software/taag
-            // Font name "Small Slant"
-            if (log.isInfoEnabled()) {
-                log.info(NL + NL +
-                    ">>>    __________  ________________  " + NL +
-                    ">>>   /  _/ ___/ |/ /  _/_  __/ __/  " + NL +
-                    ">>>  _/ // (7 7    // /  / / / _/    " + NL +
-                    ">>> /___/\\___/_/|_/___/ /_/ /___/   " + NL +
-                    ">>> " + NL +
-                    ">>> " + ver + NL +
-                    ">>> " + COPYRIGHT + NL +
-                    ">>> " + NL +
-                    ">>> Ignite documentation: " + "http://" + SITE + NL
-                );
-            }
-
-            if (log.isQuiet()) {
-                U.quiet(false,
-                    "   __________  ________________ ",
-                    "  /  _/ ___/ |/ /  _/_  __/ __/ ",
-                    " _/ // (7 7    // /  / / / _/   ",
-                    "/___/\\___/_/|_/___/ /_/ /___/  ",
-                    "",
-                    ver,
-                    COPYRIGHT,
-                    "",
-                    "Ignite documentation: " + "http://" + SITE,
-                    "",
-                    "Quiet mode.");
-
-                String fileName = log.fileName();
-
-                if (fileName != null)
-                    U.quiet(false, "  ^-- Logging to file '" + fileName + '\'');
-
-                U.quiet(false, "  ^-- Logging by '" + log.getLoggerInfo() + '\'');
-
-                U.quiet(false,
-                    "  ^-- To see **FULL** console log here add -DIGNITE_QUIET=false or \"-v\" to ignite.{sh|bat}",
-                    "");
-            }
-        }
-    }
-
-    /**
-     * Prints start info.
-     *
-     * @param rtBean Java runtime bean.
-     */
-    private void ackStart(RuntimeMXBean rtBean) {
-        ClusterNode locNode = localNode();
-
-        if (log.isQuiet()) {
-            U.quiet(false, "");
-
-            U.quiet(false, "Ignite node started OK (id=" + U.id8(locNode.id()) +
-                (F.isEmpty(igniteInstanceName) ? "" : ", instance name=" + igniteInstanceName) + ')');
-        }
-
-        if (log.isInfoEnabled()) {
-            String ack = "Ignite ver. " + VER_STR + '#' + BUILD_TSTAMP_STR + "-sha1:" + REV_HASH_STR;
-
-            String dash = U.dash(ack.length());
-
-            SB sb = new SB();
-
-            for (GridPortRecord rec : ctx.ports().records())
-                sb.a(rec.protocol()).a(":").a(rec.port()).a(" ");
-
-            String str =
-                NL + NL +
-                    ">>> " + dash + NL +
-                    ">>> " + ack + NL +
-                    ">>> " + dash + NL +
-                    ">>> OS name: " + U.osString() + NL +
-                    ">>> CPU(s): " + locNode.metrics().getTotalCpus() + NL +
-                    ">>> Heap: " + U.heapSize(locNode, 2) + "GB" + NL +
-                    ">>> VM name: " + rtBean.getName() + NL +
-                    (igniteInstanceName == null ? "" : ">>> Ignite instance name: " + igniteInstanceName + NL) +
-                    ">>> Local node [" +
-                    "ID=" + locNode.id().toString().toUpperCase() +
-                    ", order=" + locNode.order() + ", clientMode=" + ctx.clientNode() +
-                    "]" + NL +
-                    ">>> Local node addresses: " + U.addressesAsString(locNode) + NL +
-                    ">>> Local ports: " + sb + NL;
-
-            log.info(str);
-        }
-
-        if (ctx.state().clusterState().state() == ClusterState.INACTIVE) {
-            U.quietAndInfo(log, ">>> Ignite cluster is in INACTIVE state (limited functionality available). " +
-                "Use control.(sh|bat) script or IgniteCluster.state(ClusterState.ACTIVE) to change the state.");
-        }
-    }
-
-    /**
-     * Logs out OS information.
-     */
-    private void ackOsInfo() {
-        assert log != null;
-
-        if (log.isQuiet())
-            U.quiet(false, "OS: " + U.osString());
-
-        if (log.isInfoEnabled()) {
-            log.info("OS: " + U.osString());
-            log.info("OS user: " + System.getProperty("user.name"));
-
-            int jvmPid = U.jvmPid();
-
-            log.info("PID: " + (jvmPid == -1 ? "N/A" : jvmPid));
-        }
-    }
-
-    /**
-     * Logs out language runtime.
-     */
-    private void ackLanguageRuntime() {
-        assert log != null;
-
-        if (log.isQuiet())
-            U.quiet(false, "VM information: " + U.jdkString());
-
-        if (log.isInfoEnabled()) {
-            log.info("Language runtime: " + getLanguage());
-            log.info("VM information: " + U.jdkString());
-            log.info("VM total memory: " + U.heapSize(2) + "GB");
-        }
-    }
-
-    /**
-     * Logs out node metrics.
-     *
-     * @param dblFmt Decimal format.
-     * @param execSvc Executor service.
-     * @param sysExecSvc System executor service.
-     * @param customExecSvcs Custom named executors.
-     */
-    private void ackNodeMetrics(DecimalFormat dblFmt,
-        ExecutorService execSvc,
-        ExecutorService sysExecSvc,
-        ExecutorService stripedExecSvc,
-        Map<String, ? extends ExecutorService> customExecSvcs
-    ) {
-        if (!log.isInfoEnabled())
-            return;
-
-        try {
-            ClusterMetrics m = cluster().localNode().metrics();
-
-            int localCpus = m.getTotalCpus();
-            double cpuLoadPct = m.getCurrentCpuLoad() * 100;
-            double avgCpuLoadPct = m.getAverageCpuLoad() * 100;
-            double gcPct = m.getCurrentGcCpuLoad() * 100;
-
-            // Heap params.
-            long heapUsed = m.getHeapMemoryUsed();
-            long heapMax = m.getHeapMemoryMaximum();
-
-            long heapUsedInMBytes = heapUsed / MEGABYTE;
-            long heapCommInMBytes = m.getHeapMemoryCommitted() / MEGABYTE;
-
-            double freeHeapPct = heapMax > 0 ? ((double)((heapMax - heapUsed) * 100)) / heapMax : -1;
-
-            int hosts = 0;
-            int servers = 0;
-            int clients = 0;
-            int cpus = 0;
-
-            try {
-                ClusterMetrics metrics = cluster().metrics();
-
-                Collection<ClusterNode> nodes0 = cluster().nodes();
-
-                hosts = U.neighborhood(nodes0).size();
-                servers = cluster().forServers().nodes().size();
-                clients = cluster().forClients().nodes().size();
-                cpus = metrics.getTotalCpus();
-            }
-            catch (IgniteException ignore) {
-                // No-op.
-            }
-
-            String dataStorageInfo = dataStorageReport(ctx.cache().context().database(), dblFmt, true);
-
-            String id = U.id8(localNode().id());
-
-            AffinityTopologyVersion topVer = ctx.discovery().topologyVersionEx();
-
-            ClusterNode locNode = ctx.discovery().localNode();
-
-            String networkDetails = "";
-
-            if (!F.isEmpty(cfg.getLocalHost()))
-                networkDetails += ", localHost=" + cfg.getLocalHost();
-
-            if (locNode instanceof TcpDiscoveryNode)
-                networkDetails += ", discoPort=" + ((TcpDiscoveryNode)locNode).discoveryPort();
-
-            if (cfg.getCommunicationSpi() instanceof TcpCommunicationSpi)
-                networkDetails += ", commPort=" + ((TcpCommunicationSpi)cfg.getCommunicationSpi()).boundPort();
-
-            SB msg = new SB();
-
-            msg.nl()
-                .a("Metrics for local node (to disable set 'metricsLogFrequency' to 0)").nl()
-                .a("    ^-- Node [id=").a(id).a(name() != null ? ", name=" + name() : "").a(", uptime=")
-                .a(upTimeFormatted()).a("]").nl()
-                .a("    ^-- Cluster [hosts=").a(hosts).a(", CPUs=").a(cpus).a(", servers=").a(servers)
-                .a(", clients=").a(clients).a(", topVer=").a(topVer.topologyVersion())
-                .a(", minorTopVer=").a(topVer.minorTopologyVersion()).a("]").nl()
-                .a("    ^-- Network [addrs=").a(locNode.addresses()).a(networkDetails).a("]").nl()
-                .a("    ^-- CPU [CPUs=").a(localCpus).a(", curLoad=").a(dblFmt.format(cpuLoadPct))
-                .a("%, avgLoad=").a(dblFmt.format(avgCpuLoadPct)).a("%, GC=").a(dblFmt.format(gcPct)).a("%]").nl()
-                .a("    ^-- Heap [used=").a(dblFmt.format(heapUsedInMBytes))
-                .a("MB, free=").a(dblFmt.format(freeHeapPct))
-                .a("%, comm=").a(dblFmt.format(heapCommInMBytes)).a("MB]").nl()
-                .a(dataStorageInfo)
-                .a("    ^-- Outbound messages queue [size=").a(m.getOutboundMessagesQueueSize()).a("]").nl()
-                .a("    ^-- ").a(createExecutorDescription("Public thread pool", execSvc)).nl()
-                .a("    ^-- ").a(createExecutorDescription("System thread pool", sysExecSvc)).nl()
-                .a("    ^-- ").a(createExecutorDescription("Striped thread pool", stripedExecSvc));
-
-            if (customExecSvcs != null) {
-                for (Map.Entry<String, ? extends ExecutorService> entry : customExecSvcs.entrySet())
-                    msg.nl().a("    ^-- ").a(createExecutorDescription(entry.getKey(), entry.getValue()));
-            }
-
-            log.info(msg.toString());
-
-            ctx.cache().context().database().dumpStatistics(log);
-        }
-        catch (IgniteClientDisconnectedException ignore) {
-            // No-op.
-        }
-    }
-
     /** */
-    public static String dataStorageReport(IgniteCacheDatabaseSharedManager db, boolean includeMemoryStatistics) {
-        return dataStorageReport(db, doubleFormat(), includeMemoryStatistics);
-    }
-
-    /** */
-    private static String dataStorageReport(IgniteCacheDatabaseSharedManager db, DecimalFormat dblFmt,
-        boolean includeMemoryStatistics) {
-        // Off-heap params.
-        Collection<DataRegion> regions = db.dataRegions();
-
-        SB dataRegionsInfo = new SB();
-
-        long loadedPages = 0;
-        long offHeapUsedSummary = 0;
-        long offHeapMaxSummary = 0;
-        long offHeapCommSummary = 0;
-        long pdsUsedSummary = 0;
-
-        boolean persistenceEnabled = false;
-
-        if (!F.isEmpty(regions)) {
-            for (DataRegion region : regions) {
-                DataRegionConfiguration regCfg = region.config();
-
-                long pagesCnt = region.pageMemory().loadedPages();
-
-                long offHeapUsed = region.pageMemory().systemPageSize() * pagesCnt;
-                long offHeapInit = regCfg.getInitialSize();
-                long offHeapMax = regCfg.getMaxSize();
-                long offHeapComm = region.metrics().getOffHeapSize();
-
-                long offHeapUsedInMBytes = offHeapUsed / MEGABYTE;
-                long offHeapMaxInMBytes = offHeapMax / MEGABYTE;
-                long offHeapCommInMBytes = offHeapComm / MEGABYTE;
-                long offHeapInitInMBytes = offHeapInit / MEGABYTE;
-
-                double freeOffHeapPct = offHeapMax > 0 ?
-                    ((double)((offHeapMax - offHeapUsed) * 100)) / offHeapMax : -1;
-
-                offHeapUsedSummary += offHeapUsed;
-                offHeapMaxSummary += offHeapMax;
-                offHeapCommSummary += offHeapComm;
-                loadedPages += pagesCnt;
-
-                String type = "user";
-
-                try {
-                    if (region == db.dataRegion(null))
-                        type = "default";
-                    else if (INTERNAL_DATA_REGION_NAMES.contains(regCfg.getName()))
-                        type = "internal";
-                }
-                catch (IgniteCheckedException ice) {
-                    // Should never happen
-                    ice.printStackTrace();
-                }
-
-                dataRegionsInfo.a("    ^--   ")
-                    .a(regCfg.getName()).a(" region [type=").a(type)
-                    .a(", persistence=").a(regCfg.isPersistenceEnabled())
-                    .a(", lazyAlloc=").a(regCfg.isLazyMemoryAllocation()).a(',').nl()
-                    .a("      ...  ")
-                    .a("initCfg=").a(dblFmt.format(offHeapInitInMBytes))
-                    .a("MB, maxCfg=").a(dblFmt.format(offHeapMaxInMBytes))
-                    .a("MB, usedRam=").a(dblFmt.format(offHeapUsedInMBytes))
-                    .a("MB, freeRam=").a(dblFmt.format(freeOffHeapPct))
-                    .a("%, allocRam=").a(dblFmt.format(offHeapCommInMBytes)).a("MB");
-
-                if (regCfg.isPersistenceEnabled()) {
-                    long pdsUsed = region.metrics().getTotalAllocatedSize();
-                    long pdsUsedInMBytes = pdsUsed / MEGABYTE;
-
-                    pdsUsedSummary += pdsUsed;
-
-                    dataRegionsInfo.a(", allocTotal=").a(dblFmt.format(pdsUsedInMBytes)).a("MB");
-
-                    persistenceEnabled = true;
-                }
-
-                dataRegionsInfo.a(']').nl();
-            }
-        }
-
-        SB info = new SB();
-
-        if (includeMemoryStatistics) {
-            long offHeapUsedInMBytes = offHeapUsedSummary / MEGABYTE;
-            long offHeapCommInMBytes = offHeapCommSummary / MEGABYTE;
-
-            double freeOffHeapPct = offHeapMaxSummary > 0 ?
-                ((double)((offHeapMaxSummary - offHeapUsedSummary) * 100)) / offHeapMaxSummary : -1;
-
-            info.a("    ^-- Off-heap memory [used=").a(dblFmt.format(offHeapUsedInMBytes))
-                .a("MB, free=").a(dblFmt.format(freeOffHeapPct))
-                .a("%, allocated=").a(dblFmt.format(offHeapCommInMBytes)).a("MB]").nl()
-                .a("    ^-- Page memory [pages=").a(loadedPages).a("]").nl();
-        }
-
-        info.a(dataRegionsInfo);
-
-        if (persistenceEnabled) {
-            long pdsUsedMBytes = pdsUsedSummary / MEGABYTE;
-
-            info.a("    ^-- Ignite persistence [used=").a(dblFmt.format(pdsUsedMBytes)).a("MB]").nl();
-        }
-
-        return info.toString();
-    }
-
-    /**
-     * @return Language runtime.
-     */
-    private String getLanguage() {
-        boolean scala = false;
-        boolean groovy = false;
-        boolean clojure = false;
-
-        for (StackTraceElement elem : Thread.currentThread().getStackTrace()) {
-            String s = elem.getClassName().toLowerCase();
-
-            if (s.contains("scala")) {
-                scala = true;
-
-                break;
-            }
-            else if (s.contains("groovy")) {
-                groovy = true;
-
-                break;
-            }
-            else if (s.contains("clojure")) {
-                clojure = true;
-
-                break;
-            }
-        }
-
-        if (scala) {
-            try (InputStream in = getClass().getResourceAsStream("/library.properties")) {
-                Properties props = new Properties();
-
-                if (in != null)
-                    props.load(in);
-
-                return "Scala ver. " + props.getProperty("version.number", "<unknown>");
-            }
-            catch (Exception ignore) {
-                return "Scala ver. <unknown>";
-            }
-        }
-
-        // How to get Groovy and Clojure version at runtime?!?
-        return groovy ? "Groovy" : clojure ? "Clojure" : U.jdkName() + " ver. " + U.jdkVersion();
+    public void dataStorageReport() {
+        info.ackNodeDataStorageMetrics(log, this);
     }
 
     /**
@@ -2542,8 +1750,7 @@ public class IgniteKernal implements IgniteEx, Externalizable {
                 GridComponent comp = it.previous();
 
                 try {
-                    if (!skipDaemon(comp))
-                        comp.onKernalStop(cancel);
+                    comp.onKernalStop(cancel);
                 }
                 catch (Throwable e) {
                     errOnStop = true;
@@ -2554,9 +1761,6 @@ public class IgniteKernal implements IgniteEx, Externalizable {
                         throw e;
                 }
             }
-
-            if (starveTask != null)
-                starveTask.close();
 
             if (metricsLogTask != null)
                 metricsLogTask.close();
@@ -2612,12 +1816,10 @@ public class IgniteKernal implements IgniteEx, Externalizable {
                 GridComponent comp = it.previous();
 
                 try {
-                    if (!skipDaemon(comp)) {
-                        comp.stop(cancel);
+                    comp.stop(cancel);
 
-                        if (log.isDebugEnabled())
-                            log.debug("Component stopped: " + comp);
-                    }
+                    if (log.isDebugEnabled())
+                        log.debug("Component stopped: " + comp);
                 }
                 catch (Throwable e) {
                     errOnStop = true;
@@ -2636,9 +1838,9 @@ public class IgniteKernal implements IgniteEx, Externalizable {
             notifyLifecycleBeansEx(LifecycleEventType.AFTER_NODE_STOP);
 
             // Clean internal class/classloader caches to avoid stopped contexts held in memory.
-            U.clearClassCache();
+            ClassLoaderUtils.clearClassCache();
             MarshallerExclusions.clearCache();
-            BinaryEnumCache.clear();
+            BinaryUtils.binariesFactory.clearCache();
 
             gw.writeLock();
 
@@ -2649,52 +1851,7 @@ public class IgniteKernal implements IgniteEx, Externalizable {
                 gw.writeUnlock();
             }
 
-            // Ack stop.
-            if (log.isQuiet()) {
-                String nodeName = igniteInstanceName == null ? "" : "name=" + igniteInstanceName + ", ";
-
-                if (!errOnStop)
-                    U.quiet(false, "Ignite node stopped OK [" + nodeName + "uptime=" +
-                        X.timeSpan2DHMSM(U.currentTimeMillis() - startTime) + ']');
-                else
-                    U.quiet(true, "Ignite node stopped wih ERRORS [" + nodeName + "uptime=" +
-                        X.timeSpan2DHMSM(U.currentTimeMillis() - startTime) + ']');
-            }
-
-            if (log.isInfoEnabled())
-                if (!errOnStop) {
-                    String ack = "Ignite ver. " + VER_STR + '#' + BUILD_TSTAMP_STR + "-sha1:" + REV_HASH_STR +
-                        " stopped OK";
-
-                    String dash = U.dash(ack.length());
-
-                    log.info(NL + NL +
-                        ">>> " + dash + NL +
-                        ">>> " + ack + NL +
-                        ">>> " + dash + NL +
-                        (igniteInstanceName == null ? "" : ">>> Ignite instance name: " + igniteInstanceName + NL) +
-                        ">>> Grid uptime: " + X.timeSpan2DHMSM(U.currentTimeMillis() - startTime) +
-                        NL +
-                        NL);
-                }
-                else {
-                    String ack = "Ignite ver. " + VER_STR + '#' + BUILD_TSTAMP_STR + "-sha1:" + REV_HASH_STR +
-                        " stopped with ERRORS";
-
-                    String dash = U.dash(ack.length());
-
-                    log.info(NL + NL +
-                        ">>> " + ack + NL +
-                        ">>> " + dash + NL +
-                        (igniteInstanceName == null ? "" : ">>> Ignite instance name: " + igniteInstanceName + NL) +
-                        ">>> Grid uptime: " + X.timeSpan2DHMSM(U.currentTimeMillis() - startTime) +
-                        NL +
-                        ">>> See log above for detailed error message." + NL +
-                        ">>> Note that some errors during stop can prevent grid from" + NL +
-                        ">>> maintaining correct topology since this node may have" + NL +
-                        ">>> not exited grid properly." + NL +
-                        NL);
-                }
+            info.ackKernalStopped(log, this, errOnStop);
 
             try {
                 U.onGridStop();
@@ -2741,65 +1898,13 @@ public class IgniteKernal implements IgniteEx, Externalizable {
     }
 
     /**
-     * Prints all system properties in debug mode.
-     */
-    private void ackSystemProperties() {
-        assert log != null;
-
-        if (log.isDebugEnabled() && S.includeSensitive())
-            for (Map.Entry<Object, Object> entry : IgniteSystemProperties.snapshot().entrySet())
-                log.debug("System property [" + entry.getKey() + '=' + entry.getValue() + ']');
-    }
-
-    /**
-     * Prints all user attributes in info mode.
-     */
-    private void logNodeUserAttributes() {
-        assert log != null;
-
-        if (log.isInfoEnabled())
-            for (Map.Entry<?, ?> attr : cfg.getUserAttributes().entrySet())
-                log.info("Local node user attribute [" + attr.getKey() + '=' + attr.getValue() + ']');
-    }
-
-    /**
-     * Prints all environment variables in debug mode.
-     */
-    private void ackEnvironmentVariables() {
-        assert log != null;
-
-        if (log.isDebugEnabled())
-            for (Map.Entry<?, ?> envVar : System.getenv().entrySet())
-                log.debug("Environment variable [" + envVar.getKey() + '=' + envVar.getValue() + ']');
-    }
-
-    /**
-     * Acks daemon mode status.
-     */
-    private void ackDaemon() {
-        assert log != null;
-
-        if (log.isInfoEnabled())
-            log.info("Daemon mode: " + (isDaemon() ? "on" : "off"));
-    }
-
-    /**
-     * @return {@code True} is this node is daemon.
-     */
-    private boolean isDaemon() {
-        assert cfg != null;
-
-        return cfg.isDaemon() || IgniteSystemProperties.getBoolean(IGNITE_DAEMON);
-    }
-
-    /**
      * Whether or not remote JMX management is enabled for this node. Remote JMX management is enabled when the
      * following system property is set: <ul> <li>{@code com.sun.management.jmxremote}</li> </ul>
      *
      * @return {@code True} if remote JMX management is enabled - {@code false} otherwise.
      */
     @Override public boolean isJmxRemoteEnabled() {
-        return System.getProperty("com.sun.management.jmxremote") != null;
+        return U.isJmxRemoteEnabled();
     }
 
     /**
@@ -2811,200 +1916,7 @@ public class IgniteKernal implements IgniteEx, Externalizable {
      * @see Ignition#restart(boolean)
      */
     @Override public boolean isRestartEnabled() {
-        return System.getProperty(IGNITE_SUCCESS_FILE) != null;
-    }
-
-    /**
-     * Prints all configuration properties in info mode and SPIs in debug mode.
-     */
-    private void ackSpis() {
-        assert log != null;
-
-        if (log.isDebugEnabled()) {
-            log.debug("+-------------+");
-            log.debug("START SPI LIST:");
-            log.debug("+-------------+");
-            log.debug("Grid checkpoint SPI     : " + Arrays.toString(cfg.getCheckpointSpi()));
-            log.debug("Grid collision SPI      : " + cfg.getCollisionSpi());
-            log.debug("Grid communication SPI  : " + cfg.getCommunicationSpi());
-            log.debug("Grid deployment SPI     : " + cfg.getDeploymentSpi());
-            log.debug("Grid discovery SPI      : " + cfg.getDiscoverySpi());
-            log.debug("Grid event storage SPI  : " + cfg.getEventStorageSpi());
-            log.debug("Grid failover SPI       : " + Arrays.toString(cfg.getFailoverSpi()));
-            log.debug("Grid load balancing SPI : " + Arrays.toString(cfg.getLoadBalancingSpi()));
-        }
-    }
-
-    /**
-     * Acknowledge that the rebalance configuration properties are setted correctly.
-     *
-     * @throws IgniteCheckedException If rebalance configuration validation fail.
-     */
-    private void ackRebalanceConfiguration() throws IgniteCheckedException {
-        if (cfg.isClientMode()) {
-            if (cfg.getRebalanceThreadPoolSize() != IgniteConfiguration.DFLT_REBALANCE_THREAD_POOL_SIZE)
-                U.warn(log, "Setting the rebalance pool size has no effect on the client mode");
-        }
-        else {
-            if (cfg.getRebalanceThreadPoolSize() < 1)
-                throw new IgniteCheckedException("Rebalance thread pool size minimal allowed value is 1. " +
-                    "Change IgniteConfiguration.rebalanceThreadPoolSize property before next start.");
-
-            if (cfg.getRebalanceBatchesPrefetchCount() < 1)
-                throw new IgniteCheckedException("Rebalance batches prefetch count minimal allowed value is 1. " +
-                    "Change IgniteConfiguration.rebalanceBatchesPrefetchCount property before next start.");
-
-            if (cfg.getRebalanceBatchSize() <= 0)
-                throw new IgniteCheckedException("Rebalance batch size must be greater than zero. " +
-                    "Change IgniteConfiguration.rebalanceBatchSize property before next start.");
-
-            if (cfg.getRebalanceThrottle() < 0)
-                throw new IgniteCheckedException("Rebalance throttle can't have negative value. " +
-                    "Change IgniteConfiguration.rebalanceThrottle property before next start.");
-
-            if (cfg.getRebalanceTimeout() < 0)
-                throw new IgniteCheckedException("Rebalance message timeout can't have negative value. " +
-                    "Change IgniteConfiguration.rebalanceTimeout property before next start.");
-
-            for (CacheConfiguration ccfg : cfg.getCacheConfiguration()) {
-                if (ccfg.getRebalanceBatchesPrefetchCount() < 1)
-                    throw new IgniteCheckedException("Rebalance batches prefetch count minimal allowed value is 1. " +
-                        "Change CacheConfiguration.rebalanceBatchesPrefetchCount property before next start. " +
-                        "[cache=" + ccfg.getName() + "]");
-            }
-        }
-    }
-
-    /**
-     * Acknowledge the Ignite configuration related to the data storage.
-     */
-    private void ackMemoryConfiguration() {
-        DataStorageConfiguration memCfg = cfg.getDataStorageConfiguration();
-
-        if (memCfg == null)
-            return;
-
-        U.log(log, "System cache's DataRegion size is configured to " +
-            (memCfg.getSystemRegionInitialSize() / (1024 * 1024)) + " MB. " +
-            "Use DataStorageConfiguration.systemRegionInitialSize property to change the setting.");
-    }
-
-    /**
-     * Acknowledge all caches configurations presented in the IgniteConfiguration.
-     */
-    private void ackCacheConfiguration() {
-        CacheConfiguration[] cacheCfgs = cfg.getCacheConfiguration();
-
-        if (cacheCfgs == null || cacheCfgs.length == 0)
-            U.warn(log, "Cache is not configured - in-memory data grid is off.");
-        else {
-            SB sb = new SB();
-
-            HashMap<String, ArrayList<String>> memPlcNamesMapping = new HashMap<>();
-
-            for (CacheConfiguration c : cacheCfgs) {
-                String cacheName = U.maskName(c.getName());
-
-                String memPlcName = c.getDataRegionName();
-
-                if (CU.isSystemCache(cacheName))
-                    memPlcName = "sysMemPlc";
-                else if (memPlcName == null && cfg.getDataStorageConfiguration() != null)
-                    memPlcName = cfg.getDataStorageConfiguration().getDefaultDataRegionConfiguration().getName();
-
-                if (!memPlcNamesMapping.containsKey(memPlcName))
-                    memPlcNamesMapping.put(memPlcName, new ArrayList<String>());
-
-                ArrayList<String> cacheNames = memPlcNamesMapping.get(memPlcName);
-
-                cacheNames.add(cacheName);
-            }
-
-            for (Map.Entry<String, ArrayList<String>> e : memPlcNamesMapping.entrySet()) {
-                sb.a("in '").a(e.getKey()).a("' dataRegion: [");
-
-                for (String s : e.getValue())
-                    sb.a("'").a(s).a("', ");
-
-                sb.d(sb.length() - 2, sb.length()).a("], ");
-            }
-
-            U.log(log, "Configured caches [" + sb.d(sb.length() - 2, sb.length()).toString() + ']');
-        }
-    }
-
-    /**
-     * Acknowledge configuration related to the peer class loading.
-     */
-    private void ackP2pConfiguration() {
-        assert cfg != null;
-
-        if (cfg.isPeerClassLoadingEnabled())
-            U.warn(
-                log,
-                "Peer class loading is enabled (disable it in production for performance and " +
-                    "deployment consistency reasons)");
-    }
-
-    /**
-     * Prints security status.
-     */
-    private void ackSecurity() {
-        assert log != null;
-
-        U.quietAndInfo(log, "Security status [authentication=" + onOff(ctx.security().enabled())
-            + ", sandbox=" + onOff(ctx.security().sandbox().enabled())
-            + ", tls/ssl=" + onOff(ctx.config().getSslContextFactory() != null) + ']');
-    }
-
-    /**
-     * Prints out VM arguments and IGNITE_HOME in info mode.
-     *
-     * @param rtBean Java runtime bean.
-     */
-    private void ackVmArguments(RuntimeMXBean rtBean) {
-        assert log != null;
-
-        // Ack IGNITE_HOME and VM arguments.
-        if (log.isInfoEnabled() && S.includeSensitive()) {
-            log.info("IGNITE_HOME=" + cfg.getIgniteHome());
-            log.info("VM arguments: " + rtBean.getInputArguments());
-        }
-    }
-
-    /**
-     * Prints out class paths in debug mode.
-     *
-     * @param rtBean Java runtime bean.
-     */
-    private void ackClassPaths(RuntimeMXBean rtBean) {
-        assert log != null;
-
-        // Ack all class paths.
-        if (log.isDebugEnabled()) {
-            try {
-                log.debug("Boot class path: " + rtBean.getBootClassPath());
-                log.debug("Class path: " + rtBean.getClassPath());
-                log.debug("Library path: " + rtBean.getLibraryPath());
-            }
-            catch (Exception ignore) {
-                // No-op: ignore for Java 9+ and non-standard JVMs.
-            }
-        }
-    }
-
-    /**
-     * Prints warning if 'java.net.preferIPv4Stack=true' is not set.
-     */
-    private void ackIPv4StackFlagIsSet() {
-        boolean preferIPv4 = Boolean.valueOf(System.getProperty("java.net.preferIPv4Stack"));
-
-        if (!preferIPv4) {
-            assert log != null;
-
-            U.quietAndWarn(log, "Please set system property '-Djava.net.preferIPv4Stack=true' " +
-                "to avoid possible problems in mixed environments.");
-        }
+        return U.isRestartEnabled();
     }
 
     /**
@@ -3022,10 +1934,10 @@ public class IgniteKernal implements IgniteEx, Externalizable {
 
         if (cfg.getConnectorConfiguration() != null) {
             objs.add(cfg.getConnectorConfiguration().getMessageInterceptor());
-            objs.add(cfg.getConnectorConfiguration().getSslContextFactory());
+            objs.add(cfg.getConnectorConfiguration().getSslFactory());
         }
 
-        objs.add(cfg.getMarshaller());
+        objs.add(ctx.marshaller());
         objs.add(cfg.getGridLogger());
         objs.add(cfg.getMBeanServer());
 
@@ -3059,32 +1971,6 @@ public class IgniteKernal implements IgniteEx, Externalizable {
             checkClusterState();
 
             return ctx.checkpoint().removeCheckpoint(key);
-        }
-        finally {
-            unguard();
-        }
-    }
-
-    /** {@inheritDoc} */
-    @Override public boolean eventUserRecordable(int type) {
-        guard();
-
-        try {
-            return ctx.event().isUserRecordable(type);
-        }
-        finally {
-            unguard();
-        }
-    }
-
-    /** {@inheritDoc} */
-    @Override public boolean allEventsUserRecordable(int[] types) {
-        A.notNull(types, "types");
-
-        guard();
-
-        try {
-            return ctx.event().isAllUserRecordable(types);
         }
         finally {
             unguard();
@@ -3182,8 +2068,7 @@ public class IgniteKernal implements IgniteEx, Externalizable {
 
             ctx.cache().dynamicStartCaches(cacheCfgs,
                 true,
-                true,
-                false).get();
+                true).get();
 
             List<IgniteCache> createdCaches = new ArrayList<>(cacheCfgs.size());
 
@@ -3278,8 +2163,7 @@ public class IgniteKernal implements IgniteEx, Externalizable {
 
             ctx.cache().dynamicStartCaches(cacheCfgs,
                 false,
-                true,
-                false).get();
+                true).get();
 
             List<IgniteCache> createdCaches = new ArrayList<>(cacheCfgs.size());
 
@@ -3504,7 +2388,7 @@ public class IgniteKernal implements IgniteEx, Externalizable {
         try {
             checkClusterState();
 
-            return ctx.cache().dynamicDestroyCache(cacheName, sql, checkThreadTx, false, null);
+            return ctx.cache().dynamicDestroyCache(cacheName, sql, checkThreadTx);
         }
         finally {
             unguard();
@@ -3772,19 +2656,7 @@ public class IgniteKernal implements IgniteEx, Externalizable {
 
     /** {@inheritDoc} */
     @Override public void active(boolean active) {
-        cluster().active(active);
-    }
-
-    /** */
-    private Collection<BaselineNode> baselineNodes() {
-        Collection<ClusterNode> srvNodes = cluster().forServers().nodes();
-
-        ArrayList baselineNodes = new ArrayList(srvNodes.size());
-
-        for (ClusterNode clN : srvNodes)
-            baselineNodes.add(clN);
-
-        return baselineNodes;
+        cluster().state(active ? ClusterState.ACTIVE : ClusterState.INACTIVE);
     }
 
     /** {@inheritDoc} */
@@ -3829,27 +2701,14 @@ public class IgniteKernal implements IgniteEx, Externalizable {
     }
 
     /** {@inheritDoc} */
-    @Override public DataStorageMetrics dataStorageMetrics() {
-        guard();
-
-        try {
-            return ctx.cache().context().database().persistentStoreMetrics();
-        }
-        finally {
-            unguard();
-        }
+    @Deprecated(forRemoval = true)
+    @Override public @NotNull TracingConfigurationManager tracingConfiguration() {
+        return NoopTracingConfigurationManager.INSTANCE;
     }
 
     /** {@inheritDoc} */
-    @Override public @NotNull TracingConfigurationManager tracingConfiguration() {
-        guard();
-
-        try {
-            return ctx.tracing().configuration();
-        }
-        finally {
-            unguard();
-        }
+    @Override public Ignite withApplicationAttributes(Map<String, String> attrs) {
+        return new IgniteApplicationAttributesAware(this, attrs);
     }
 
     /** {@inheritDoc} */
@@ -3870,11 +2729,6 @@ public class IgniteKernal implements IgniteEx, Externalizable {
     /** {@inheritDoc} */
     @Nullable @Override public MemoryMetrics memoryMetrics(String memPlcName) {
         return DataRegionMetricsAdapter.valueOf(dataRegionMetrics(memPlcName));
-    }
-
-    /** {@inheritDoc} */
-    @Override public PersistenceMetrics persistentStoreMetrics() {
-        return DataStorageMetricsAdapter.valueOf(dataStorageMetrics());
     }
 
     /** {@inheritDoc} */
@@ -4077,6 +2931,28 @@ public class IgniteKernal implements IgniteEx, Externalizable {
         }
     }
 
+    /** {@inheritDoc} */
+    @Override public <T> IgniteSet<T> set(String name, int cacheId, boolean collocated, boolean separated) throws IgniteException {
+        guard();
+
+        try {
+            checkClusterState();
+
+            return ctx.dataStructures().set(name, cacheId, collocated, separated);
+        }
+        catch (IgniteCheckedException e) {
+            throw U.convertException(e);
+        }
+        finally {
+            unguard();
+        }
+    }
+
+    /** {@inheritDoc} */
+    @Override public IgniteCommandRegistry commandsRegistry() {
+        return cmdReg;
+    }
+
     /**
      * The {@code ctx.gateway().readLock()} is used underneath.
      */
@@ -4104,8 +2980,18 @@ public class IgniteKernal implements IgniteEx, Externalizable {
         if (!ctx.state().publicApiActiveState(true)) {
             throw new IgniteException("Can not perform the operation because the cluster is inactive. Note, that " +
                 "the cluster is considered inactive by default if Ignite Persistent Store is used to let all the nodes " +
-                "join the cluster. To activate the cluster call Ignite.active(true).");
+                "join the cluster. To activate the cluster call Ignite.cluster().state(ClusterState.ACTIVE).");
         }
+    }
+
+    /** @return Core message factory. */
+    MessageFactory messageFactory() {
+        return msgFactory;
+    }
+
+    /** @return Distributed operation context. */
+    DistributedOperationContext distributedOperationContext() {
+        return distrOpCtx;
     }
 
     /**
@@ -4147,8 +3033,7 @@ public class IgniteKernal implements IgniteEx, Externalizable {
             GridComponent comp = it.previous();
 
             try {
-                if (!skipDaemon(comp))
-                    comp.onDisconnected(userFut);
+                comp.onDisconnected(userFut);
             }
             catch (IgniteCheckedException e) {
                 err = e;
@@ -4227,11 +3112,11 @@ public class IgniteKernal implements IgniteEx, Externalizable {
 
                             reconnectState.firstReconnectFut.onDone(e);
 
-                            new Thread(() -> {
+                            new IgniteThread(igniteInstanceName, "node-stopper", () -> {
                                 U.error(log, "Stopping the node after a failed reconnect attempt.");
 
                                 close();
-                            }, "node-stopper").start();
+                            }).start();
                         }
                         else {
                             assert ctx.discovery().reconnectSupported();
@@ -4285,7 +3170,7 @@ public class IgniteKernal implements IgniteEx, Externalizable {
             return (T)new CacheObjectBinaryProcessorImpl(ctx);
 
         if (cls.equals(DiscoveryNodeValidationProcessor.class))
-            return (T)new OsDiscoveryNodeValidationProcessor(ctx);
+            return (T)new RollingUpgradeProcessor(ctx);
 
         if (cls.equals(IGridClusterStateProcessor.class))
             return (T)new GridClusterStateProcessor(ctx);
@@ -4295,6 +3180,9 @@ public class IgniteKernal implements IgniteEx, Externalizable {
 
         if (cls.equals(IgniteRestProcessor.class))
             return (T)new GridRestProcessor(ctx);
+
+        if (cls.equals(CacheObjectTransformerProcessor.class))
+            return null;
 
         Class<T> implCls = null;
 
@@ -4340,6 +3228,20 @@ public class IgniteKernal implements IgniteEx, Externalizable {
     }
 
     /**
+     * @return Loaded info provider.
+     */
+    private static IgniteLogInfoProvider loadInfoProvider() {
+        try {
+            return ofNullable(F.first(U.loadService(IgniteLogInfoProvider.class))).orElse(new IgniteLogInfoProviderImpl());
+        }
+        catch (Throwable t) {
+            U.error(null, t.getMessage());
+        }
+
+        return new IgniteLogInfoProviderImpl();
+    }
+
+    /**
      * @param cls Component interface.
      * @return Name of component implementation class for open source edition.
      */
@@ -4368,14 +3270,6 @@ public class IgniteKernal implements IgniteEx, Externalizable {
         catch (IllegalStateException e) {
             throw U.withCause(new InvalidObjectException(e.getMessage()), e);
         }
-    }
-
-    /**
-     * @param comp Grid component.
-     * @return {@code true} if node running in daemon mode and component marked by {@code SkipDaemon} annotation.
-     */
-    private boolean skipDaemon(GridComponent comp) {
-        return ctx.isDaemon() && U.hasAnnotation(comp.getClass(), SkipDaemon.class);
     }
 
     /** Dumps debug information for the current node. */
@@ -4410,24 +3304,16 @@ public class IgniteKernal implements IgniteEx, Externalizable {
         }
     }
 
-    /**
-     * @param node Node.
-     * @param payload Message payload.
-     * @param procFromNioThread If {@code true} message is processed from NIO thread.
-     * @return Response future.
-     */
-    public IgniteInternalFuture sendIoTest(ClusterNode node, byte[] payload, boolean procFromNioThread) {
-        return ctx.io().sendIoTest(node, payload, procFromNioThread);
-    }
-
-    /**
-     * @param nodes Nodes.
-     * @param payload Message payload.
-     * @param procFromNioThread If {@code true} message is processed from NIO thread.
-     * @return Response future.
-     */
-    public IgniteInternalFuture sendIoTest(List<ClusterNode> nodes, byte[] payload, boolean procFromNioThread) {
-        return ctx.io().sendIoTest(nodes, payload, procFromNioThread);
+    /** Registers configuration system view. */
+    private void registerConfigurationSystemView() {
+        ctx.systemView().registerInnerCollectionView(
+            CFG_VIEW,
+            CFG_VIEW_DESC,
+            new ConfigurationViewWalker(),
+            singleton(ctx.config()),
+            IgniteConfigurationIterable::new,
+            (cfg, view) -> view
+        );
     }
 
     /**
@@ -4439,7 +3325,7 @@ public class IgniteKernal implements IgniteEx, Externalizable {
 
         MetricRegistry reg = ctx.metric().registry(GridMetricManager.IGNITE_METRICS);
 
-        reg.register("fullVersion", this::fullVersion, String.class, FULL_VER_DESC);
+        reg.register("fullVersion", VER::toString, String.class, FULL_VER_DESC);
         reg.register("copyright", () -> COPYRIGHT, String.class, COPYRIGHT_DESC);
 
         reg.register("startTimestampFormatted", this::startTimeFormatted, String.class,

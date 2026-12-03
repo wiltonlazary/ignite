@@ -16,33 +16,34 @@
  */
 package org.apache.ignite.internal.commandline.cache.distribution;
 
-import java.io.IOException;
-import java.io.ObjectInput;
-import java.io.ObjectOutput;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
-import org.apache.ignite.internal.util.typedef.internal.U;
-import org.apache.ignite.internal.visor.VisorDataTransferObject;
+import org.apache.ignite.internal.Order;
+import org.apache.ignite.internal.dto.IgniteDataTransferObject;
 
 /**
  * DTO for CacheDistributionTask, contains information about node
  */
-public class CacheDistributionNode extends VisorDataTransferObject {
+public class CacheDistributionNode extends IgniteDataTransferObject {
     /** */
     private static final long serialVersionUID = 0L;
 
     /** Node identifier. */
-    private UUID nodeId;
+    @Order(0)
+    UUID nodeId;
 
     /** Network addresses. */
-    private String addrs;
+    @Order(1)
+    String addrs;
 
     /** User attribute in result. */
-    private Map<String, String> userAttrs;
+    @Order(2)
+    Map<String, String> userAttrs;
 
     /** Information about groups. */
-    private List<CacheDistributionGroup> groups;
+    @Order(3)
+    List<CacheDistributionGroup> groups;
 
     /** Default constructor. */
     public CacheDistributionNode() {
@@ -106,22 +107,4 @@ public class CacheDistributionNode extends VisorDataTransferObject {
     public void setGroups(List<CacheDistributionGroup> groups) {
         this.groups = groups;
     }
-
-    /** {@inheritDoc} */
-    @Override protected void writeExternalData(ObjectOutput out) throws IOException {
-        U.writeUuid(out, nodeId);
-        U.writeString(out, addrs);
-        U.writeMap(out, userAttrs);
-        U.writeCollection(out, groups);
-    }
-
-    /** {@inheritDoc} */
-    @Override protected void readExternalData(byte protoVer,
-        ObjectInput in) throws IOException, ClassNotFoundException {
-        nodeId = U.readUuid(in);
-        addrs = U.readString(in);
-        userAttrs = U.readMap(in);
-        groups = U.readList(in);
-    }
-
 }

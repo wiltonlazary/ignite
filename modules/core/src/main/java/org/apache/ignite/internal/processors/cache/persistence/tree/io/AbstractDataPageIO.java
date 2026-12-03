@@ -192,13 +192,13 @@ public abstract class AbstractDataPageIO<T extends Storable> extends PageIO impl
     public static final int ITEMS_OFF = FIRST_ENTRY_OFF + 2;
 
     /** */
-    private static final int ITEM_SIZE = 2;
+    public static final int ITEM_SIZE = 2;
 
     /** */
-    private static final int PAYLOAD_LEN_SIZE = 2;
+    public static final int PAYLOAD_LEN_SIZE = 2;
 
     /** */
-    private static final int LINK_SIZE = 8;
+    public static final int LINK_SIZE = 8;
 
     /** */
     private static final int FRAGMENTED_FLAG = 0b10000000_00000000;
@@ -238,6 +238,8 @@ public abstract class AbstractDataPageIO<T extends Storable> extends PageIO impl
      * @param freeListPageId Free list page ID.
      */
     public void setFreeListPageId(long pageAddr, long freeListPageId) {
+        assertPageType(pageAddr);
+
         PageUtils.putLong(pageAddr, FREE_LIST_PAGE_ID_OFF, freeListPageId);
     }
 
@@ -295,6 +297,7 @@ public abstract class AbstractDataPageIO<T extends Storable> extends PageIO impl
      */
     private void setFirstEntryOffset(long pageAddr, int dataOff, int pageSize) {
         assert dataOff >= ITEMS_OFF + ITEM_SIZE && dataOff <= pageSize : dataOff;
+        assertPageType(pageAddr);
 
         PageUtils.putShort(pageAddr, FIRST_ENTRY_OFF, (short)dataOff);
     }
@@ -314,8 +317,14 @@ public abstract class AbstractDataPageIO<T extends Storable> extends PageIO impl
      */
     private void setRealFreeSpace(long pageAddr, int freeSpace, int pageSize) {
         assert freeSpace == actualFreeSpace(pageAddr, pageSize) : freeSpace + " != " + actualFreeSpace(pageAddr, pageSize);
+        assertPageType(pageAddr);
 
         PageUtils.putShort(pageAddr, FREE_SPACE_OFF, (short)freeSpace);
+    }
+
+    /** {@inheritDoc} */
+    @Override public int getFreeSpace(int pageSize, long pageAddr) {
+        return getFreeSpace(pageAddr);
     }
 
     /**
@@ -364,6 +373,7 @@ public abstract class AbstractDataPageIO<T extends Storable> extends PageIO impl
      */
     private void setDirectCount(long pageAddr, int cnt) {
         assert checkCount(cnt) : cnt;
+        assertPageType(pageAddr);
 
         PageUtils.putByte(pageAddr, DIRECT_CNT_OFF, (byte)cnt);
     }
@@ -387,16 +397,18 @@ public abstract class AbstractDataPageIO<T extends Storable> extends PageIO impl
     /**
      * @param pageAddr Page address.
      * @param c Closure.
-     * @param <T> Closure return type.
+     * @param <U> Closure return type.
      * @return Collection of closure results for all items in page.
      * @throws IgniteCheckedException In case of error in closure body.
      */
-    public <T> List<T> forAllItems(long pageAddr, CC<T> c) throws IgniteCheckedException {
+    public <U> List<U> forAllItems(long pageAddr, CC<U> c) throws IgniteCheckedException {
+        assertPageType(pageAddr);
+
         long pageId = getPageId(pageAddr);
 
         int cnt = getDirectCount(pageAddr);
 
-        List<T> res = new ArrayList<>(cnt);
+        List<U> res = new ArrayList<>(cnt);
 
         for (int i = 0; i < cnt; i++) {
             long link = PageIdUtils.link(pageId, i);
@@ -636,23 +648,6 @@ public abstract class AbstractDataPageIO<T extends Storable> extends PageIO impl
 
     /**
      * @param pageAddr Page address.
-     * @param itemId Item to position on.
-     * @param pageSize Page size.
-     * @param reqLen Required payload length.
-     * @return Offset to start of actual fragment data.
-     */
-    public int getPayloadOffset(final long pageAddr, final int itemId, final int pageSize, int reqLen) {
-        int dataOff = getDataOffset(pageAddr, itemId, pageSize);
-
-        int payloadSize = getPageEntrySize(pageAddr, dataOff, 0);
-
-        assert payloadSize >= reqLen : payloadSize;
-
-        return dataOff + PAYLOAD_LEN_SIZE + (isFragmented(pageAddr, dataOff) ? LINK_SIZE : 0);
-    }
-
-    /**
-     * @param pageAddr Page address.
      * @param idx Item index.
      * @return Item.
      */
@@ -666,6 +661,8 @@ public abstract class AbstractDataPageIO<T extends Storable> extends PageIO impl
      * @param item Item.
      */
     private void setItem(long pageAddr, int idx, short item) {
+        assertPageType(pageAddr);
+
         PageUtils.putShort(pageAddr, itemOffset(idx), item);
     }
 
@@ -779,10 +776,11 @@ public abstract class AbstractDataPageIO<T extends Storable> extends PageIO impl
     }
 
     /**
+     * In-place single-page row update.
+     *
      * @param pageAddr Page address.
      * @param itemId Item ID.
      * @param pageSize Page size.
-     * @param payload Row data.
      * @param row Row.
      * @param rowSize Row size.
      * @return {@code True} if entry is not fragmented.
@@ -792,23 +790,108 @@ public abstract class AbstractDataPageIO<T extends Storable> extends PageIO impl
         final long pageAddr,
         int itemId,
         int pageSize,
-        @Nullable byte[] payload,
-        @Nullable T row,
-        final int rowSize) throws IgniteCheckedException {
+        T row,
+        final int rowSize
+    ) throws IgniteCheckedException {
         assert checkIndex(itemId) : itemId;
-        assert row != null ^ payload != null;
+        assertPageType(pageAddr);
 
         final int dataOff = getDataOffset(pageAddr, itemId, pageSize);
 
         if (isFragmented(pageAddr, dataOff))
             return false;
 
-        if (row != null)
-            writeRowData(pageAddr, dataOff, rowSize, row, false);
-        else
-            writeRowData(pageAddr, dataOff, payload);
+        writeRowData(pageAddr, dataOff, rowSize, row, false);
 
         return true;
+    }
+
+    /**
+     * In-place row update. Modifies only entry payload, keeps size and next fragment link.
+     *
+     * @param pageAddr Page address.
+     * @param itemId Item ID.
+     * @param pageSize Page size.
+     * @param payload Row data.
+     */
+    public void updateRow(
+        final long pageAddr,
+        int itemId,
+        int pageSize,
+        byte[] payload
+    ) {
+        assert checkIndex(itemId) : itemId;
+        assertPageType(pageAddr);
+
+        int dataOff = getDataOffset(pageAddr, itemId, pageSize);
+
+        boolean fragmented = isFragmented(pageAddr, dataOff);
+
+        assert getPageEntrySize(pageAddr, dataOff, 0) == payload.length : "Unexpected payload length [" +
+            "stored=" + getPageEntrySize(pageAddr, dataOff, 0) + ", updated=" + payload.length + ']';
+
+        PageUtils.putBytes(pageAddr, dataOff + PAYLOAD_LEN_SIZE + (fragmented ? LINK_SIZE : 0), payload);
+    }
+
+    /**
+     * In-place fragmented row update.
+     *
+     * @param pageAddr Page address.
+     * @param itemId Item ID.
+     * @param pageSize Page size.
+     * @param row Row.
+     * @param needPayload If modified payload required (to write WAL records).
+     * @return Next page and payload if needed, or {@code null} for last page if no payload needed.
+     * @throws IgniteCheckedException If failed.
+     */
+    public @Nullable DataPageUpdateResult updateRowFragment(
+        PageMemory pageMem,
+        long pageAddr,
+        int itemId,
+        int pageSize,
+        T row,
+        int written,
+        boolean needPayload
+    ) throws IgniteCheckedException {
+        assert checkIndex(itemId) : itemId;
+        assertPageType(pageAddr);
+
+        int dataOff = getDataOffset(pageAddr, itemId, pageSize);
+
+        // Due to different write formats this method can't be used for non-fragmented rows.
+        assert isFragmented(pageAddr, dataOff);
+
+        long nextLink = getNextFragmentLink(pageAddr, dataOff);
+        int payloadSize = getPageEntrySize(pageAddr, dataOff, 0);
+
+        ByteBuffer pageBuf = pageMem.pageBuffer(pageAddr);
+        pageBuf.position(dataOff + PAYLOAD_LEN_SIZE + LINK_SIZE);
+        pageBuf.limit(pageBuf.position() + payloadSize);
+
+        byte[] modifiedPayload = null;
+
+        if (needPayload) {
+            ByteBuffer buf = ByteBuffer.allocate(payloadSize).order(pageBuf.order());
+
+            writeFragmentData(row, buf, written, payloadSize);
+
+            buf.rewind();
+
+            boolean modified = buf.compareTo(pageBuf) != 0;
+
+            if (modified) {
+                pageBuf.put(buf);
+                modifiedPayload = buf.array();
+            }
+        }
+        else {
+            writeFragmentData(row, pageBuf, written, payloadSize);
+
+            if (nextLink == 0L)
+                return null;
+        }
+
+        return new DataPageUpdateResult(payloadSize, modifiedPayload, nextLink);
     }
 
     /**
@@ -820,6 +903,7 @@ public abstract class AbstractDataPageIO<T extends Storable> extends PageIO impl
      */
     public long removeRow(long pageAddr, int itemId, int pageSize) throws IgniteCheckedException {
         assert checkIndex(itemId) : itemId;
+        assertPageType(pageAddr);
 
         final int dataOff = getDataOffset(pageAddr, itemId, pageSize);
         final long nextLink = isFragmented(pageAddr, dataOff) ? getNextFragmentLink(pageAddr, dataOff) : 0;
@@ -935,6 +1019,7 @@ public abstract class AbstractDataPageIO<T extends Storable> extends PageIO impl
         final int pageSize
     ) throws IgniteCheckedException {
         assert rowSize <= getFreeSpace(pageAddr) : "can't call addRow if not enough space for the whole row";
+        assertPageType(pageAddr);
 
         int fullEntrySize = getPageEntrySize(rowSize, SHOW_PAYLOAD_LEN | SHOW_ITEM);
 
@@ -965,6 +1050,7 @@ public abstract class AbstractDataPageIO<T extends Storable> extends PageIO impl
         int pageSize
     ) throws IgniteCheckedException {
         assert payload.length <= getFreeSpace(pageAddr) : "can't call addRow if not enough space for the whole row";
+        assertPageType(pageAddr);
 
         int fullEntrySize = getPageEntrySize(payload.length, SHOW_PAYLOAD_LEN | SHOW_ITEM);
 
@@ -995,6 +1081,8 @@ public abstract class AbstractDataPageIO<T extends Storable> extends PageIO impl
         int dataOff,
         int pageSize
     ) {
+        assertPageType(pageAddr);
+
         if (!isEnoughSpace(entryFullSize, dataOff, directCnt, indirectCnt)) {
             dataOff = compactDataEntries(pageAddr, directCnt, pageSize);
 
@@ -1078,6 +1166,8 @@ public abstract class AbstractDataPageIO<T extends Storable> extends PageIO impl
         int rowSize,
         int pageSize
     ) throws IgniteCheckedException {
+        assertPageType(pageAddr);
+
         return addRowFragment(pageMem, pageId, pageAddr, written, rowSize, row.link(), row, null, pageSize);
     }
 
@@ -1098,6 +1188,8 @@ public abstract class AbstractDataPageIO<T extends Storable> extends PageIO impl
         long lastLink,
         int pageSize
     ) throws IgniteCheckedException {
+        assertPageType(pageAddr);
+
         addRowFragment(null, pageId, pageAddr, 0, 0, lastLink, null, payload, pageSize);
     }
 
@@ -1135,16 +1227,6 @@ public abstract class AbstractDataPageIO<T extends Storable> extends PageIO impl
         int payloadSize = payload != null ? payload.length :
             Math.min(rowSize - written, getFreeSpace(pageAddr));
 
-        if (row != null) {
-            int remain = rowSize - written - payloadSize;
-            int hdrSize = row.headerSize();
-
-            // We need page header (i.e. MVCC info) is located entirely on the very first page in chain.
-            // So we force moving it to the next page if it could not fit entirely on this page.
-            if (remain > 0 && remain < hdrSize)
-                payloadSize -= hdrSize - remain;
-        }
-
         int fullEntrySize = getPageEntrySize(payloadSize, SHOW_PAYLOAD_LEN | SHOW_LINK | SHOW_ITEM);
         int dataOff = getDataOffsetForWrite(pageAddr, fullEntrySize, directCnt, indirectCnt, pageSize);
 
@@ -1159,6 +1241,8 @@ public abstract class AbstractDataPageIO<T extends Storable> extends PageIO impl
             buf.putLong(lastLink);
 
             int rowOff = rowSize - written - payloadSize;
+
+            assertPageType(buf);
 
             writeFragmentData(row, buf, rowOff, payloadSize);
         }
@@ -1243,6 +1327,8 @@ public abstract class AbstractDataPageIO<T extends Storable> extends PageIO impl
 
     /** {@inheritDoc} */
     @Override public void compactPage(ByteBuffer page, ByteBuffer out, int pageSize) {
+        assertPageType(page);
+
         // TODO May we compactDataEntries in-place and then copy compacted data to out?
         copyPage(page, out, pageSize);
 
@@ -1275,6 +1361,7 @@ public abstract class AbstractDataPageIO<T extends Storable> extends PageIO impl
         assert page.isDirect();
         assert page.position() == 0;
         assert page.limit() <= pageSize;
+        assertPageType(page);
 
         long pageAddr = bufferAddress(page);
 
@@ -1449,6 +1536,8 @@ public abstract class AbstractDataPageIO<T extends Storable> extends PageIO impl
         int dataOff,
         byte[] payload
     ) {
+        assertPageType(pageAddr);
+
         PageUtils.putShort(pageAddr, dataOff, (short)payload.length);
         dataOff += 2;
 

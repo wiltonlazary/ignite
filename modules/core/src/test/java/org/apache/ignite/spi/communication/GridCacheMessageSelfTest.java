@@ -17,8 +17,6 @@
 
 package org.apache.ignite.spi.communication;
 
-import java.nio.ByteBuffer;
-import java.util.ArrayList;
 import java.util.Collection;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
@@ -30,7 +28,6 @@ import org.apache.ignite.configuration.CacheConfiguration;
 import org.apache.ignite.configuration.IgniteConfiguration;
 import org.apache.ignite.failure.AbstractFailureHandler;
 import org.apache.ignite.failure.FailureContext;
-import org.apache.ignite.internal.GridDirectCollection;
 import org.apache.ignite.internal.IgniteEx;
 import org.apache.ignite.internal.managers.communication.GridIoManager;
 import org.apache.ignite.internal.managers.communication.GridIoPolicy;
@@ -40,13 +37,7 @@ import org.apache.ignite.internal.util.typedef.CI2;
 import org.apache.ignite.plugin.AbstractTestPluginProvider;
 import org.apache.ignite.plugin.ExtensionRegistry;
 import org.apache.ignite.plugin.PluginContext;
-import org.apache.ignite.plugin.extensions.communication.IgniteMessageFactory;
-import org.apache.ignite.plugin.extensions.communication.Message;
-import org.apache.ignite.plugin.extensions.communication.MessageCollectionItemType;
-import org.apache.ignite.plugin.extensions.communication.MessageFactory;
 import org.apache.ignite.plugin.extensions.communication.MessageFactoryProvider;
-import org.apache.ignite.plugin.extensions.communication.MessageReader;
-import org.apache.ignite.plugin.extensions.communication.MessageWriter;
 import org.apache.ignite.testframework.junits.common.GridCommonAbstractTest;
 import org.junit.Test;
 
@@ -121,14 +112,16 @@ public class GridCacheMessageSelfTest extends GridCommonAbstractTest {
             IgniteEx ignite1 = grid(1);
 
             ignite0.context().cache().context().io().addCacheHandler(
-                0, TestBadMessage.class, new CI2<UUID, GridCacheMessage>() {
-                @Override public void apply(UUID nodeId, GridCacheMessage msg) {
-                    throw new RuntimeException("Test bad message exception");
-                }
-            });
+                TestBadMessage.class,
+                new CI2<UUID, GridCacheMessage>() {
+                    @Override public void apply(UUID nodeId, GridCacheMessage msg) {
+                        throw new RuntimeException("Test bad message exception");
+                    }
+                });
 
             ignite1.context().cache().context().io().addCacheHandler(
-                0, TestBadMessage.class, new CI2<UUID, GridCacheMessage>() {
+                TestBadMessage.class,
+                new CI2<UUID, GridCacheMessage>() {
                     @Override public void apply(UUID nodeId, GridCacheMessage msg) {
                         throw new RuntimeException("Test bad message exception");
                     }
@@ -162,20 +155,20 @@ public class GridCacheMessageSelfTest extends GridCommonAbstractTest {
                 try {
                     latch.countDown();
 
-                    Collection<TestMessage1> messages = ((TestMessage) msg).entries();
+                    Collection<TestMessage1> msgs = ((TestMessage)msg).entries();
 
-                    assertEquals(10, messages.size());
+                    assertEquals(10, msgs.size());
 
                     int cnt = 0;
 
-                    for (TestMessage1 msg1 : messages) {
+                    for (TestMessage1 msg1 : msgs) {
                         assertTrue(msg1.body().contains(TEST_BODY));
 
                         int i = Integer.parseInt(msg1.body().substring(TEST_BODY.length() + 1));
 
                         assertEquals(cnt, i);
 
-                        TestMessage2 msg2 = (TestMessage2) msg1.message();
+                        TestMessage2 msg2 = (TestMessage2)msg1.message();
 
                         assertEquals(TEST_BODY + "_" + i + "_2", msg2.body());
 
@@ -183,7 +176,7 @@ public class GridCacheMessageSelfTest extends GridCommonAbstractTest {
 
                         assertEquals(i, msg2.id());
 
-                        GridTestMessage msg3 = (GridTestMessage) msg2.message();
+                        GridTestMessage msg3 = (GridTestMessage)msg2.message();
 
                         assertEquals(cnt, msg3.getMsgId());
 
@@ -219,585 +212,6 @@ public class GridCacheMessageSelfTest extends GridCommonAbstractTest {
     }
 
     /** */
-    private static class TestMessage extends GridCacheMessage {
-        /** */
-        public static final short DIRECT_TYPE = 202;
-
-        /** */
-        @GridDirectCollection(TestMessage1.class)
-        private Collection<TestMessage1> entries = new ArrayList<>();
-
-        /**
-         * @param entry Entry.
-         */
-        public void add(TestMessage1 entry) {
-            entries.add(entry);
-        }
-
-        /** {@inheritDoc} */
-        @Override public int handlerId() {
-            return 0;
-        }
-
-        /** {@inheritDoc} */
-        @Override public boolean cacheGroupMessage() {
-            return false;
-        }
-
-        /** {@inheritDoc} */
-        @Override public boolean addDeploymentInfo() {
-            return false;
-        }
-
-        /**
-         * @return COllection of test messages.
-         */
-        public Collection<TestMessage1> entries() {
-            return entries;
-        }
-
-        /** {@inheritDoc} */
-        @Override public short directType() {
-            return DIRECT_TYPE;
-        }
-
-        /** {@inheritDoc} */
-        @Override public byte fieldsCount() {
-            return 4;
-        }
-
-        /** {@inheritDoc} */
-        @Override public boolean writeTo(ByteBuffer buf, MessageWriter writer) {
-            writer.setBuffer(buf);
-
-            if (!super.writeTo(buf, writer))
-                return false;
-
-            if (!writer.isHeaderWritten()) {
-                if (!writer.writeHeader(directType(), fieldsCount()))
-                    return false;
-
-                writer.onHeaderWritten();
-            }
-
-            switch (writer.state()) {
-                case 3:
-                    if (!writer.writeCollection("entries", entries, MessageCollectionItemType.MSG))
-                        return false;
-
-                    writer.incrementState();
-
-            }
-
-            return true;
-        }
-
-        /** {@inheritDoc} */
-        @Override public boolean readFrom(ByteBuffer buf, MessageReader reader) {
-            reader.setBuffer(buf);
-
-            if (!reader.beforeMessageRead())
-                return false;
-
-            if (!super.readFrom(buf, reader))
-                return false;
-
-            switch (reader.state()) {
-                case 3:
-                    entries = reader.readCollection("entries", MessageCollectionItemType.MSG);
-
-                    if (!reader.isLastRead())
-                        return false;
-
-                    reader.incrementState();
-
-            }
-
-            return true;
-        }
-    }
-
-    /**
-    * Test message class.
-    */
-    static class TestMessage1 extends GridCacheMessage {
-        /** */
-        public static final short DIRECT_TYPE = 203;
-
-        /** Body. */
-        private String body;
-
-        /** */
-        private Message msg;
-
-        /**
-         * @param msg Message.
-         * @param body Message body.
-         */
-        public void init(Message msg, String body) {
-            this.msg = msg;
-            this.body = body;
-        }
-
-        /** {@inheritDoc} */
-        @Override public int handlerId() {
-            return 0;
-        }
-
-        /** {@inheritDoc} */
-        @Override public boolean cacheGroupMessage() {
-            return false;
-        }
-
-        /** {@inheritDoc} */
-        @Override public boolean addDeploymentInfo() {
-            return false;
-        }
-
-        /**
-         * @return Body.
-         */
-        public String body() {
-            return body;
-        }
-
-        /**
-         * @return Message.
-         */
-        public Message message() {
-            return msg;
-        }
-
-        /** {@inheritDoc} */
-        @Override public short directType() {
-            return DIRECT_TYPE;
-        }
-
-        /** {@inheritDoc} */
-        @Override public byte fieldsCount() {
-            return 5;
-        }
-
-        /** {@inheritDoc} */
-        @Override public boolean writeTo(ByteBuffer buf, MessageWriter writer) {
-            writer.setBuffer(buf);
-
-            if (!super.writeTo(buf, writer))
-                return false;
-
-            if (!writer.isHeaderWritten()) {
-                if (!writer.writeHeader(directType(), fieldsCount()))
-                    return false;
-
-                writer.onHeaderWritten();
-            }
-
-            switch (writer.state()) {
-                case 3:
-                    if (!writer.writeString("body", body))
-                        return false;
-
-                    writer.incrementState();
-
-                case 4:
-                    if (!writer.writeMessage("msg", msg))
-                        return false;
-
-                    writer.incrementState();
-
-            }
-
-            return true;
-        }
-
-        /** {@inheritDoc} */
-        @Override public boolean readFrom(ByteBuffer buf, MessageReader reader) {
-            reader.setBuffer(buf);
-
-            if (!reader.beforeMessageRead())
-                return false;
-
-            if (!super.readFrom(buf, reader))
-                return false;
-
-            switch (reader.state()) {
-                case 3:
-                    body = reader.readString("body");
-
-                    if (!reader.isLastRead())
-                        return false;
-
-                    reader.incrementState();
-
-                case 4:
-                    msg = reader.readMessage("msg");
-
-                    if (!reader.isLastRead())
-                        return false;
-
-                    reader.incrementState();
-
-            }
-
-            return true;
-        }
-    }
-
-    /**
-     * Test message class.
-     */
-    static class TestMessage2 extends GridCacheMessage {
-        /** */
-        public static final short DIRECT_TYPE = 201;
-
-        /** Node id. */
-        private UUID nodeId;
-
-        /** Integer field. */
-        private int id;
-
-        /** Body. */
-        private String body;
-
-        /** */
-        private Message msg;
-
-        /**
-         * @param mes Message.
-         */
-        public void init(Message mes, UUID nodeId, int id, String body) {
-            this.nodeId = nodeId;
-            this.id = id;
-            this.msg = mes;
-            this.body = body;
-        }
-
-        /** {@inheritDoc} */
-        @Override public int handlerId() {
-            return 0;
-        }
-
-        /** {@inheritDoc} */
-        @Override public boolean cacheGroupMessage() {
-            return false;
-        }
-
-        /** {@inheritDoc} */
-        @Override public boolean addDeploymentInfo() {
-            return false;
-        }
-
-        /**
-         * @return Body.
-         */
-        public String body() {
-            return body;
-        }
-
-        /**
-         * @return Message.
-         */
-        public Message message() {
-            return msg;
-        }
-
-        /**
-         * @return Node id.
-         */
-        public UUID nodeId() {
-            return nodeId;
-        }
-
-        /**
-         * @return Id.
-         */
-        public int id() {
-            return id;
-        }
-
-        /** {@inheritDoc} */
-        @Override public short directType() {
-            return DIRECT_TYPE;
-        }
-
-        /** {@inheritDoc} */
-        @Override public byte fieldsCount() {
-            return 7;
-        }
-
-        /** {@inheritDoc} */
-        @Override public boolean writeTo(ByteBuffer buf, MessageWriter writer) {
-            writer.setBuffer(buf);
-
-            if (!super.writeTo(buf, writer))
-                return false;
-
-            if (!writer.isHeaderWritten()) {
-                if (!writer.writeHeader(directType(), fieldsCount()))
-                    return false;
-
-                writer.onHeaderWritten();
-            }
-
-            switch (writer.state()) {
-                case 3:
-                    if (!writer.writeUuid("nodeId", nodeId))
-                        return false;
-
-                    writer.incrementState();
-
-                case 4:
-                    if (!writer.writeInt("id", id))
-                        return false;
-
-                    writer.incrementState();
-
-                case 5:
-                    if (!writer.writeString("body", body))
-                        return false;
-
-                    writer.incrementState();
-
-                case 6:
-                    if (!writer.writeMessage("msg", msg))
-                        return false;
-
-                    writer.incrementState();
-            }
-
-            return true;
-        }
-
-        /** {@inheritDoc} */
-        @Override public boolean readFrom(ByteBuffer buf, MessageReader reader) {
-            reader.setBuffer(buf);
-
-            if (!reader.beforeMessageRead())
-                return false;
-
-            if (!super.readFrom(buf, reader))
-                return false;
-
-            switch (reader.state()) {
-                case 3:
-                    nodeId = reader.readUuid("nodeId");
-
-                    if (!reader.isLastRead())
-                        return false;
-
-                    reader.incrementState();
-
-                case 4:
-                    id = reader.readInt("id");
-
-                    if (!reader.isLastRead())
-                        return false;
-
-                    reader.incrementState();
-
-                case 5:
-                    body = reader.readString("body");
-
-                    if (!reader.isLastRead())
-                        return false;
-
-                    reader.incrementState();
-
-                case 6:
-                    msg = reader.readMessage("msg");
-
-                    if (!reader.isLastRead())
-                        return false;
-
-                    reader.incrementState();
-
-            }
-
-            return true;
-        }
-    }
-
-    /**
-     * Test message class.
-     */
-    static class TestBadMessage extends GridCacheMessage {
-        /** */
-        public static final short DIRECT_TYPE = 204;
-
-        /** Node id. */
-        private UUID nodeId;
-
-        /** Integer field. */
-        private int id;
-
-        /** Body. */
-        private String body;
-
-        /** */
-        private Message msg;
-
-        /**
-         * @param mes Message.
-         */
-        public void init(Message mes, UUID nodeId, int id, String body) {
-            this.nodeId = nodeId;
-            this.id = id;
-            this.msg = mes;
-            this.body = body;
-        }
-
-        /** {@inheritDoc} */
-        @Override public int handlerId() {
-            return 0;
-        }
-
-        /** {@inheritDoc} */
-        @Override public boolean cacheGroupMessage() {
-            return false;
-        }
-
-        /** {@inheritDoc} */
-        @Override public boolean addDeploymentInfo() {
-            return false;
-        }
-
-        /**
-         * @return Body.
-         */
-        public String body() {
-            return body;
-        }
-
-        /**
-         * @return Message.
-         */
-        public Message message() {
-            return msg;
-        }
-
-        /**
-         * @return Node id.
-         */
-        public UUID nodeId() {
-            return nodeId;
-        }
-
-        /**
-         * @return Id.
-         */
-        public int id() {
-            return id;
-        }
-
-        /** {@inheritDoc} */
-        @Override public short directType() {
-            return DIRECT_TYPE;
-        }
-
-        /** {@inheritDoc} */
-        @Override public byte fieldsCount() {
-            return 7;
-        }
-
-        /** {@inheritDoc} */
-        @Override public String toString() {
-            throw new RuntimeException("Exception while log message");
-        }
-
-        /** {@inheritDoc} */
-        @Override public boolean writeTo(ByteBuffer buf, MessageWriter writer) {
-            writer.setBuffer(buf);
-
-            if (!super.writeTo(buf, writer))
-                return false;
-
-            if (!writer.isHeaderWritten()) {
-                if (!writer.writeHeader(directType(), fieldsCount()))
-                    return false;
-
-                writer.onHeaderWritten();
-            }
-
-            switch (writer.state()) {
-                case 3:
-                    if (!writer.writeUuid("nodeId", nodeId))
-                        return false;
-
-                    writer.incrementState();
-
-                case 4:
-                    if (!writer.writeInt("id", id))
-                        return false;
-
-                    writer.incrementState();
-
-                case 5:
-                    if (!writer.writeString("body", body))
-                        return false;
-
-                    writer.incrementState();
-
-                case 6:
-                    if (!writer.writeMessage("msg", msg))
-                        return false;
-
-                    writer.incrementState();
-
-            }
-
-            return true;
-        }
-
-        /** {@inheritDoc} */
-        @Override public boolean readFrom(ByteBuffer buf, MessageReader reader) {
-            reader.setBuffer(buf);
-
-            if (!reader.beforeMessageRead())
-                return false;
-
-            if (!super.readFrom(buf, reader))
-                return false;
-
-            switch (reader.state()) {
-                case 3:
-                    nodeId = reader.readUuid("nodeId");
-
-                    if (!reader.isLastRead())
-                        return false;
-
-                    reader.incrementState();
-
-                case 4:
-                    id = reader.readInt("id");
-
-                    if (!reader.isLastRead())
-                        return false;
-
-                    reader.incrementState();
-
-                case 5:
-                    body = reader.readString("body");
-
-                    if (!reader.isLastRead())
-                        return false;
-
-                    reader.incrementState();
-
-                case 6:
-                    msg = reader.readMessage("msg");
-
-                    if (!reader.isLastRead())
-                        return false;
-
-                    reader.incrementState();
-
-            }
-
-            return true;
-        }
-    }
-
-    /** */
     private static class TestFailureHandler extends AbstractFailureHandler {
         /** {@inheritDoc} */
         @Override protected boolean handle(Ignite ignite, FailureContext failureCtx) {
@@ -816,14 +230,12 @@ public class GridCacheMessageSelfTest extends GridCommonAbstractTest {
 
         /** {@inheritDoc} */
         @Override public void initExtensions(PluginContext ctx, ExtensionRegistry registry) {
-            registry.registerExtension(MessageFactory.class, new MessageFactoryProvider() {
-                @Override public void registerAll(IgniteMessageFactory factory) {
-                    factory.register(TestMessage.DIRECT_TYPE, TestMessage::new);
-                    factory.register(GridTestMessage.DIRECT_TYPE, GridTestMessage::new);
-                    factory.register(TestMessage1.DIRECT_TYPE, TestMessage1::new);
-                    factory.register(TestMessage2.DIRECT_TYPE, TestMessage2::new);
-                    factory.register(TestBadMessage.DIRECT_TYPE, TestBadMessage::new);
-                }
+            registry.registerExtension(MessageFactoryProvider.class, factory -> {
+                factory.register(TestMessage.DIRECT_TYPE, new TestMessageSerializer());
+                factory.register(GridTestMessage.DIRECT_TYPE, new GridTestMessageSerializer());
+                factory.register(TestMessage1.DIRECT_TYPE, new TestMessage1Serializer());
+                factory.register(TestMessage2.DIRECT_TYPE, new TestMessage2Serializer());
+                factory.register(TestBadMessage.DIRECT_TYPE, new TestBadMessageSerializer());
             });
         }
     }

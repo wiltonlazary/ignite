@@ -16,6 +16,7 @@
  */
 package org.apache.ignite.internal.processors.cache.distributed.dht.preloader.latch;
 
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashSet;
@@ -47,7 +48,6 @@ import org.apache.ignite.internal.util.lang.GridPlainRunnable;
 import org.apache.ignite.internal.util.tostring.GridToStringExclude;
 import org.apache.ignite.internal.util.tostring.GridToStringInclude;
 import org.apache.ignite.internal.util.typedef.internal.S;
-import org.apache.ignite.lang.IgniteProductVersion;
 import org.jetbrains.annotations.Nullable;
 
 import static org.apache.ignite.events.EventType.EVT_NODE_FAILED;
@@ -58,15 +58,6 @@ import static org.apache.ignite.events.EventType.EVT_NODE_LEFT;
  * Class is responsible to create and manage instances of distributed latches {@link Latch}.
  */
 public class ExchangeLatchManager {
-    /** Version since latch management is available. */
-    private static final IgniteProductVersion VERSION_SINCE = IgniteProductVersion.fromString("2.5.0");
-
-    /**
-     * Exchange latch V2 protocol introduces following optimization: Joining nodes are explicitly excluded from possible
-     * latch participants.
-     */
-    public static final IgniteProductVersion PROTOCOL_V2_VERSION_SINCE = IgniteProductVersion.fromString("2.5.3");
-
     /** Logger. */
     private final IgniteLogger log;
 
@@ -117,7 +108,7 @@ public class ExchangeLatchManager {
         this.discovery = ctx.discovery();
         this.io = ctx.io();
 
-        if (!ctx.clientNode() && !ctx.isDaemon()) {
+        if (!ctx.clientNode()) {
             ctx.io().addMessageListener(GridTopic.TOPIC_EXCHANGE, (nodeId, msg, plc) -> {
                 if (msg instanceof LatchAckMessage)
                     processAck(nodeId, (LatchAckMessage)msg);
@@ -277,14 +268,14 @@ public class ExchangeLatchManager {
      * @return Collection of nodes with at least one cache configured.
      * @throws IgniteException If nodes for the given {@code topVer} cannot be found in the discovery history.
      */
-    private Collection<ClusterNode> aliveNodesForTopologyVer(AffinityTopologyVersion topVer) {
+    Collection<ClusterNode> aliveNodesForTopologyVer(AffinityTopologyVersion topVer) {
         if (topVer == AffinityTopologyVersion.NONE)
             return discovery.aliveServerNodes();
         else {
             Collection<ClusterNode> histNodes = discovery.topology(topVer.topologyVersion());
 
             if (histNodes != null)
-                return histNodes.stream().filter(n -> !n.isClient() && !n.isDaemon() && discovery.alive(n))
+                return histNodes.stream().filter(n -> !n.isClient() && discovery.alive(n))
                     .collect(Collectors.toList());
             else
                 throw new IgniteException("Topology " + topVer + " not found in discovery history. "
@@ -298,17 +289,9 @@ public class ExchangeLatchManager {
      * @return Collection of alive server nodes with latch functionality.
      */
     private Collection<ClusterNode> getLatchParticipants(AffinityTopologyVersion topVer) {
-        Collection<ClusterNode> aliveNodes = aliveNodesForTopologyVer(topVer);
+        List<ClusterNode> participantNodes = new ArrayList<>(aliveNodesForTopologyVer(topVer));
 
-        List<ClusterNode> participantNodes = aliveNodes
-            .stream()
-            .filter(node -> node.version().compareTo(VERSION_SINCE) >= 0)
-            .collect(Collectors.toList());
-
-        if (canSkipJoiningNodes(topVer))
-            return excludeJoinedNodes(participantNodes, topVer);
-
-        return participantNodes;
+        return excludeJoinedNodes(participantNodes, topVer);
     }
 
     /**
@@ -335,30 +318,15 @@ public class ExchangeLatchManager {
 
         List<ClusterNode> applicableNodes = aliveNodes
             .stream()
-            .filter(node -> node.version().compareTo(VERSION_SINCE) >= 0)
             .sorted(Comparator.comparing(ClusterNode::order))
             .collect(Collectors.toList());
 
         if (applicableNodes.isEmpty())
             return null;
 
-        if (canSkipJoiningNodes(topVer))
-            applicableNodes = excludeJoinedNodes(applicableNodes, topVer);
+        applicableNodes = excludeJoinedNodes(applicableNodes, topVer);
 
         return applicableNodes.get(0);
-    }
-
-    /**
-     * Checks that latch manager can use V2 protocol and skip joining nodes from latch participants.
-     *
-     * @param topVer Topology version.
-     * @throws IgniteException If nodes for the given {@code topVer} cannot be found in the discovery history.
-     */
-    public boolean canSkipJoiningNodes(AffinityTopologyVersion topVer) {
-        Collection<ClusterNode> applicableNodes = aliveNodesForTopologyVer(topVer);
-
-        return applicableNodes.stream()
-            .allMatch(node -> node.version().compareTo(PROTOCOL_V2_VERSION_SINCE) >= 0);
     }
 
     /**
@@ -595,7 +563,7 @@ public class ExchangeLatchManager {
             permits = new AtomicInteger(participants.size());
 
             // Send final acks when latch is completed.
-            complete.listen(f -> {
+            complete.listen(() -> {
                 for (ClusterNode node : participants)
                     sendAck(node.id(), latchId(), true);
             });

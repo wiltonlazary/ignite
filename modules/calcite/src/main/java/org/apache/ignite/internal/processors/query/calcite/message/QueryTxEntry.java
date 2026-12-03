@@ -1,0 +1,96 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.ignite.internal.processors.query.calcite.message;
+
+import java.util.Collection;
+import java.util.Comparator;
+import java.util.function.Function;
+import org.apache.ignite.configuration.TransactionConfiguration;
+import org.apache.ignite.internal.Order;
+import org.apache.ignite.internal.processors.cache.CacheObject;
+import org.apache.ignite.internal.processors.cache.KeyCacheObject;
+import org.apache.ignite.internal.processors.cache.version.GridCacheVersion;
+import org.apache.ignite.internal.processors.query.calcite.exec.ExecutionContext;
+import org.apache.ignite.plugin.extensions.communication.AbstractMessage;
+import org.apache.ignite.plugin.extensions.communication.CacheIdAware;
+
+/**
+ * Class to pass to remote nodes transaction changes.
+ *
+ * @see TransactionConfiguration#setTxAwareQueriesEnabled(boolean)
+ * @see ExecutionContext#transactionChanges(Collection)
+ * @see ExecutionContext#transactionChanges(int, int[], Function, Comparator)
+ * @see QueryStartRequest#queryTransactionEntries()
+ */
+public class QueryTxEntry extends AbstractMessage implements CacheIdAware {
+    /** Cache id. */
+    @Order(0)
+    int cacheId;
+
+    /** Entry key. */
+    @Order(1)
+    KeyCacheObject key;
+
+    /** Entry value. */
+    @Order(2)
+    CacheObject val;
+
+    /** Entry version. */
+    @Order(3)
+    GridCacheVersion ver;
+
+    /**
+     * Empty constructor.
+     */
+    public QueryTxEntry() {
+        // No-op.
+    }
+
+    /**
+     * @param cacheId Cache id.
+     * @param key Key.
+     * @param val Value.
+     * @param ver Version.
+     */
+    public QueryTxEntry(int cacheId, KeyCacheObject key, CacheObject val, GridCacheVersion ver) {
+        this.cacheId = cacheId;
+        this.key = key;
+        this.val = val;
+        this.ver = ver;
+    }
+
+    /** {@inheritDoc} */
+    @Override public int cacheId() {
+        return cacheId;
+    }
+
+    /** @return Entry key. */
+    public KeyCacheObject key() {
+        return key;
+    }
+
+    /** @return Entry value. */
+    public CacheObject value() {
+        return val;
+    }
+
+    /** @return Entry version. */
+    public GridCacheVersion version() {
+        return ver;
+    }
+}

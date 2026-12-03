@@ -36,68 +36,95 @@ import java.util.Optional;
 import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
+import java.util.concurrent.TimeUnit;
+import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import org.apache.ignite.Ignite;
 import org.apache.ignite.IgniteCache;
 import org.apache.ignite.IgniteCheckedException;
+import org.apache.ignite.IgniteDataStreamer;
 import org.apache.ignite.IgniteException;
 import org.apache.ignite.IgniteLogger;
+import org.apache.ignite.IgniteSystemProperties;
 import org.apache.ignite.binary.BinaryType;
 import org.apache.ignite.cache.CacheAtomicityMode;
 import org.apache.ignite.cache.CacheMode;
+import org.apache.ignite.cache.affinity.rendezvous.RendezvousAffinityFunction;
 import org.apache.ignite.cache.query.ScanQuery;
 import org.apache.ignite.cache.query.annotations.QuerySqlField;
 import org.apache.ignite.cluster.ClusterState;
 import org.apache.ignite.configuration.CacheConfiguration;
 import org.apache.ignite.configuration.DataRegionConfiguration;
 import org.apache.ignite.configuration.DataStorageConfiguration;
+import org.apache.ignite.configuration.DiskPageCompression;
 import org.apache.ignite.configuration.IgniteConfiguration;
 import org.apache.ignite.internal.GridKernalContext;
 import org.apache.ignite.internal.IgniteEx;
+import org.apache.ignite.internal.IgniteInternalFuture;
 import org.apache.ignite.internal.IgniteInterruptedCheckedException;
 import org.apache.ignite.internal.TestRecordingCommunicationSpi;
 import org.apache.ignite.internal.encryption.AbstractEncryptionTest;
-import org.apache.ignite.internal.managers.discovery.CustomMessageWrapper;
 import org.apache.ignite.internal.managers.discovery.DiscoveryCustomMessage;
+import org.apache.ignite.internal.pagemem.wal.WALIterator;
+import org.apache.ignite.internal.pagemem.wal.record.IncrementalSnapshotFinishRecord;
+import org.apache.ignite.internal.pagemem.wal.record.IncrementalSnapshotStartRecord;
+import org.apache.ignite.internal.pagemem.wal.record.WALRecord;
+import org.apache.ignite.internal.processors.cache.CacheGroupContext;
 import org.apache.ignite.internal.processors.cache.CacheGroupDescriptor;
 import org.apache.ignite.internal.processors.cache.GridCacheSharedContext;
-import org.apache.ignite.internal.processors.cache.persistence.file.FilePageStoreManager;
+import org.apache.ignite.internal.processors.cache.persistence.filename.NodeFileTree;
+import org.apache.ignite.internal.processors.cache.persistence.filename.SharedFileTree;
+import org.apache.ignite.internal.processors.cache.persistence.filename.SnapshotFileTree;
+import org.apache.ignite.internal.processors.cache.persistence.filename.SnapshotFileTree.IncrementalSnapshotFileTree;
 import org.apache.ignite.internal.processors.cache.persistence.partstate.GroupPartitionId;
+import org.apache.ignite.internal.processors.cache.persistence.wal.WALPointer;
 import org.apache.ignite.internal.processors.cache.persistence.wal.crc.FastCrc;
+import org.apache.ignite.internal.processors.cache.persistence.wal.reader.IgniteWalIteratorFactory;
 import org.apache.ignite.internal.processors.marshaller.MappedName;
 import org.apache.ignite.internal.processors.resource.GridSpringResourceContext;
+import org.apache.ignite.internal.util.future.IgniteFutureImpl;
+import org.apache.ignite.internal.util.tostring.GridToStringInclude;
+import org.apache.ignite.internal.util.typedef.F;
 import org.apache.ignite.internal.util.typedef.G;
+import org.apache.ignite.internal.util.typedef.T2;
 import org.apache.ignite.internal.util.typedef.internal.CU;
 import org.apache.ignite.internal.util.typedef.internal.S;
 import org.apache.ignite.internal.util.typedef.internal.U;
+import org.apache.ignite.lang.IgniteBiTuple;
 import org.apache.ignite.lang.IgniteFuture;
 import org.apache.ignite.lang.IgniteFutureCancelledException;
+import org.apache.ignite.lang.IgniteFutureTimeoutException;
 import org.apache.ignite.lang.IgnitePredicate;
+import org.apache.ignite.plugin.AbstractTestPluginProvider;
+import org.apache.ignite.plugin.PluginContext;
 import org.apache.ignite.spi.discovery.DiscoverySpiCustomMessage;
 import org.apache.ignite.spi.discovery.tcp.TcpDiscoverySpi;
+import org.apache.ignite.spi.discovery.tcp.TestTcpDiscoverySpi;
 import org.apache.ignite.spi.encryption.keystore.KeystoreEncryptionSpi;
 import org.apache.ignite.testframework.GridTestUtils;
 import org.apache.ignite.testframework.junits.common.GridCommonAbstractTest;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 
 import static java.nio.file.Files.newDirectoryStream;
+import static org.apache.ignite.IgniteSystemProperties.IGNITE_DEFAULT_DATA_STORAGE_PAGE_SIZE;
+import static org.apache.ignite.IgniteSystemProperties.IGNITE_DEFAULT_DISK_PAGE_COMPRESSION;
+import static org.apache.ignite.cache.affinity.rendezvous.RendezvousAffinityFunction.DFLT_PARTITION_COUNT;
 import static org.apache.ignite.cluster.ClusterState.ACTIVE;
 import static org.apache.ignite.cluster.ClusterState.INACTIVE;
 import static org.apache.ignite.configuration.DataStorageConfiguration.DFLT_PAGE_SIZE;
 import static org.apache.ignite.events.EventType.EVTS_CLUSTER_SNAPSHOT;
-import static org.apache.ignite.internal.processors.cache.persistence.file.FilePageStoreManager.FILE_SUFFIX;
-import static org.apache.ignite.internal.processors.cache.persistence.file.FilePageStoreManager.PART_FILE_PREFIX;
 import static org.apache.ignite.internal.processors.cache.persistence.snapshot.IgniteSnapshotManager.CP_SNAPSHOT_REASON;
-import static org.apache.ignite.internal.processors.cache.persistence.snapshot.IgniteSnapshotManager.DFLT_SNAPSHOT_TMP_DIR;
-import static org.apache.ignite.internal.processors.cache.persistence.snapshot.IgniteSnapshotManager.resolveSnapshotWorkDirectory;
 import static org.apache.ignite.testframework.GridTestUtils.assertThrowsAnyCause;
 import static org.apache.ignite.testframework.GridTestUtils.waitForCondition;
 
@@ -107,13 +134,27 @@ import static org.apache.ignite.testframework.GridTestUtils.waitForCondition;
 @RunWith(Parameterized.class)
 public abstract class AbstractSnapshotSelfTest extends GridCommonAbstractTest {
     /** Default snapshot name. */
-    protected static final String SNAPSHOT_NAME = "testSnapshot";
+    public static final String SNAPSHOT_NAME = "testSnapshot";
 
     /** Number of cache keys to pre-create at node start. */
     protected static final int CACHE_KEYS_RANGE = 1024;
 
+    /** Number of partitions within a snapshot cache group. */
+    protected static final int CACHE_PARTITIONS_COUNT = GridTestUtils.SF.apply(DFLT_PARTITION_COUNT);
+
     /** Timeout in milliseconds to await for snapshot operation being completed. */
     protected static final long TIMEOUT = 15_000;
+
+    /** */
+    protected static final DiskPageCompression DISK_PAGE_COMPRESSION =
+        IgniteSystemProperties.getEnum(IGNITE_DEFAULT_DISK_PAGE_COMPRESSION, DiskPageCompression.DISABLED);
+
+    /** */
+    protected static final int PAGE_SIZE =
+        IgniteSystemProperties.getInteger(IGNITE_DEFAULT_DATA_STORAGE_PAGE_SIZE, DFLT_PAGE_SIZE);
+
+    /** */
+    protected static boolean caseInsensitiveFs;
 
     /** List of collected snapshot test events. */
     protected final List<Integer> locEvts = new CopyOnWriteArrayList<>();
@@ -127,6 +168,9 @@ public abstract class AbstractSnapshotSelfTest extends GridCommonAbstractTest {
     /** Master key name. */
     protected String masterKeyName;
 
+    /** */
+    protected int[] primaries;
+
     /** Cache value builder. */
     protected Function<Integer, Object> valBuilder = String::valueOf;
 
@@ -137,14 +181,46 @@ public abstract class AbstractSnapshotSelfTest extends GridCommonAbstractTest {
         return valBuilder;
     }
 
+    /** */
+    protected @Nullable AbstractTestPluginProvider pluginProvider;
+
     /** Enable encryption of all caches in {@code IgniteConfiguration} before start. */
     @Parameterized.Parameter
     public boolean encryption;
 
+    /** */
+    @Parameterized.Parameter(1)
+    public boolean onlyPrimary;
+
     /** Parameters. */
-    @Parameterized.Parameters(name = "Encryption={0}")
-    public static Iterable<Boolean> encryptionParams() {
-        return Arrays.asList(false, true);
+    @Parameterized.Parameters(name = "encryption={0}, onlyPrimary={1}")
+    public static Collection<Object[]> params() {
+        List<Object[]> res = new ArrayList<>();
+
+        for (boolean enc : encryptionParameters())
+            for (boolean onlyPrimary : new boolean[] {true, false})
+                res.add(new Object[] {enc, onlyPrimary});
+
+        return res;
+    }
+
+    /** */
+    protected static Collection<Boolean> encryptionParameters() {
+        return DISK_PAGE_COMPRESSION != DiskPageCompression.DISABLED
+            ? F.asList(false)
+            : F.asList(false, true);
+    }
+
+    /** {@inheritDoc} */
+    @Override protected void beforeTestsStarted() throws Exception {
+        super.beforeTestsStarted();
+
+        File workDir = new File(U.defaultWorkDirectory());
+
+        assertTrue(workDir.exists());
+
+        caseInsensitiveFs = new File(workDir.getAbsolutePath().toLowerCase()).exists() &&
+            new File(workDir.getAbsolutePath().toUpperCase()).exists();
     }
 
     /** {@inheritDoc} */
@@ -155,20 +231,28 @@ public abstract class AbstractSnapshotSelfTest extends GridCommonAbstractTest {
 
         discoSpi.setIpFinder(((TcpDiscoverySpi)cfg.getDiscoverySpi()).getIpFinder());
 
+        cfg.setDiscoverySpi(discoSpi);
+        cfg.setCommunicationSpi(new TestRecordingCommunicationSpi());
+
         if (dfltCacheCfg != null)
             cfg.setCacheConfiguration(dfltCacheCfg);
 
+        if (cfg.isClientMode())
+            return cfg;
+
+        if (pluginProvider != null)
+            cfg.setPluginProviders(pluginProvider);
+
         return cfg.setConsistentId(igniteInstanceName)
-            .setCommunicationSpi(new TestRecordingCommunicationSpi())
             .setDataStorageConfiguration(new DataStorageConfiguration()
                 .setDefaultDataRegionConfiguration(new DataRegionConfiguration()
-                    .setMaxSize(100L * 1024 * 1024)
+                    .setMaxSize(512L * 1024 * 1024)
                     .setPersistenceEnabled(persistence))
                 .setCheckpointFrequency(3000)
-                .setPageSize(DFLT_PAGE_SIZE))
+                .setPageSize(PAGE_SIZE)
+                .setWalCompactionEnabled(true))
             .setClusterStateOnStart(INACTIVE)
-            .setIncludeEventTypes(EVTS_CLUSTER_SNAPSHOT)
-            .setDiscoverySpi(discoSpi);
+            .setIncludeEventTypes(EVTS_CLUSTER_SNAPSHOT);
     }
 
     /** {@inheritDoc} */
@@ -212,20 +296,43 @@ public abstract class AbstractSnapshotSelfTest extends GridCommonAbstractTest {
                 if (ig.configuration().isClientMode() || !persistence)
                     continue;
 
-                File storeWorkDir = ((FilePageStoreManager)((IgniteEx)ig).context()
-                    .cache().context().pageStore()).workDir();
-
-                Path snpTempDir = Paths.get(storeWorkDir.getAbsolutePath(), DFLT_SNAPSHOT_TMP_DIR);
-
-                assertEquals("Snapshot working directory must be empty at the moment test execution stopped: " + snpTempDir,
-                    0, U.fileCount(snpTempDir));
+                for (File tmpRoot : ((IgniteEx)ig).context().pdsFolderResolver().fileTree().snapshotsTempRoots()) {
+                    assertEquals("Snapshot working directory must be empty at the moment test execution stopped: " + tmpRoot,
+                        0, U.fileCount(tmpRoot.toPath()));
+                }
             }
         }
         finally {
             stopAllGrids();
         }
 
-        cleanPersistenceDir();
+        cleanPersistenceDir(false);
+    }
+
+    /** {@inheritDoc} */
+    @Override protected void cleanPersistenceDir() throws Exception {
+        if (cleanWorkDirectoryFully())
+            return;
+
+        super.cleanPersistenceDir();
+    }
+
+    /**
+     * Cleans everything in the persistent directory, including the snapshot working directory,
+     * custom snapshot paths, and so on.
+     * <p>
+     * If full cleanup is not required, this method might be overridden to return {@code false},
+     * so that the default {@link #cleanPersistenceDir()} will be used.
+     *
+     * @return {@code True} if the cleanup is done, {@code False} if the default cleanup is required.
+     */
+    protected boolean cleanWorkDirectoryFully() throws Exception {
+        try (DirectoryStream<Path> files = newDirectoryStream(Paths.get(U.defaultWorkDirectory()))) {
+            for (Path path : files)
+                U.delete(path);
+        }
+
+        return true;
     }
 
     /**
@@ -239,10 +346,10 @@ public abstract class AbstractSnapshotSelfTest extends GridCommonAbstractTest {
     }
 
     /**
-     * @param ccfg Cache configuration.
+     * @param ccfg Ensures the cache is absent.
      * @throws IgniteCheckedException if failed.
      */
-    protected void ensureCacheAbsent(CacheConfiguration<?, ?> ccfg) throws IgniteCheckedException {
+    protected void ensureCacheAbsent(CacheConfiguration<?, ?> ccfg) throws IgniteCheckedException, InterruptedException {
         String cacheName = ccfg.getName();
 
         for (Ignite ignite : G.allGrids()) {
@@ -261,7 +368,7 @@ public abstract class AbstractSnapshotSelfTest extends GridCommonAbstractTest {
 
             assertTrue("The process has not finished on the node " + kctx.localNodeId(), success);
 
-            File dir = ((FilePageStoreManager)kctx.cache().context().pageStore()).cacheWorkDir(ccfg);
+            File dir = kctx.pdsFolderResolver().fileTree().defaultCacheStorage(ccfg);
 
             String errMsg = String.format("%s, dir=%s, exists=%b, files=%s",
                 ignite.name(), dir, dir.exists(), Arrays.toString(dir.list()));
@@ -277,33 +384,37 @@ public abstract class AbstractSnapshotSelfTest extends GridCommonAbstractTest {
     protected <K, V> CacheConfiguration<K, V> txCacheConfig(CacheConfiguration<K, V> ccfg) {
         return ccfg.setCacheMode(CacheMode.PARTITIONED)
             .setBackups(2)
-            .setAtomicityMode(CacheAtomicityMode.TRANSACTIONAL);
+            .setAtomicityMode(CacheAtomicityMode.TRANSACTIONAL)
+            .setAffinity(new RendezvousAffinityFunction(false, CACHE_PARTITIONS_COUNT))
+            .setEncryptionEnabled(encryption);
     }
 
     /**
      * Calculate CRC for all partition files of specified cache.
      *
-     * @param cacheDir Cache directory to iterate over partition files.
+     * @param cacheDirs Cache directories to iterate over partition files.
      * @return The map of [fileName, checksum].
      */
-    public static Map<String, Integer> calculateCRC32Partitions(File cacheDir) {
-        assert cacheDir.isDirectory() : cacheDir.getAbsolutePath();
-
+    public static Map<String, Integer> calculateCRC32Partitions(File... cacheDirs) {
         Map<String, Integer> result = new HashMap<>();
 
-        try {
-            try (DirectoryStream<Path> partFiles = newDirectoryStream(cacheDir.toPath(),
-                p -> p.toFile().getName().startsWith(PART_FILE_PREFIX) && p.toFile().getName().endsWith(FILE_SUFFIX))
-            ) {
-                for (Path path : partFiles)
-                    result.put(path.toFile().getName(), FastCrc.calcCrc(path.toFile()));
-            }
+        for (File cacheDir : cacheDirs) {
+            assert cacheDir.isDirectory() : cacheDir.getAbsolutePath();
 
-            return result;
+            try {
+                try (DirectoryStream<Path> partFiles = newDirectoryStream(cacheDir.toPath(),
+                    p -> NodeFileTree.partitionFile(p.toFile()) && NodeFileTree.binFile(p.toFile()))
+                ) {
+                    for (Path path : partFiles)
+                        result.put(path.toFile().getName(), FastCrc.calcCrc(path.toFile()));
+                }
+            }
+            catch (IOException e) {
+                throw new IgniteException(e);
+            }
         }
-        catch (IOException e) {
-            throw new IgniteException(e);
-        }
+
+        return result;
     }
 
     /**
@@ -358,23 +469,54 @@ public abstract class AbstractSnapshotSelfTest extends GridCommonAbstractTest {
         Function<Integer, V> factory,
         CacheConfiguration<Integer, V>... ccfgs
     ) throws Exception {
-        for (int g = 0; g < grids; g++)
-            startGrid(optimize(getConfiguration(getTestIgniteInstanceName(g))
-                .setCacheConfiguration(ccfgs)));
+        return startGridsWithCache(grids, keys, factory, (id, cfg) -> cfg.getWorkDirectory(), ccfgs);
+    }
+
+    /**
+     * @param grids Number of ignite instances to start.
+     * @param keys Number of keys to create.
+     * @param factory Factory which produces values.
+     * @param <V> Cache value type.
+     * @return Ignite coordinator instance.
+     * @throws Exception If fails.
+     */
+    protected <V> IgniteEx startGridsWithCache(
+        int grids,
+        int keys,
+        Function<Integer, V> factory,
+        BiFunction<Integer, IgniteConfiguration, String> newWorkDir,
+        CacheConfiguration<Integer, V>... ccfgs
+    ) throws Exception {
+        for (int g = 0; g < grids; g++) {
+            IgniteConfiguration cfg = optimize(getConfiguration(getTestIgniteInstanceName(g))
+                .setCacheConfiguration(ccfgs));
+
+            cfg.setWorkDirectory(newWorkDir.apply(g, cfg));
+
+            startGrid(cfg);
+        }
 
         IgniteEx ig = grid(0);
 
         ig.cluster().baselineAutoAdjustEnabled(false);
         ig.cluster().state(ClusterState.ACTIVE);
 
-        for (int i = 0; i < keys; i++) {
-            for (CacheConfiguration<Integer, V> ccfg : ccfgs)
-                ig.getOrCreateCache(ccfg.getName()).put(i, factory.apply(i));
+        for (CacheConfiguration<Integer, V> ccfg : ccfgs) {
+            try (IgniteDataStreamer<Integer, V> ds = ig.dataStreamer(ccfg.getName())) {
+                for (int i = 0; i < keys; i++)
+                    ds.addData(i, factory.apply(i));
+            }
         }
 
         forceCheckpoint();
 
         ig.events().localListen(e -> locEvts.add(e.type()), EVTS_CLUSTER_SNAPSHOT);
+
+        if (dfltCacheCfg != null) {
+            primaries = ig.cacheNames().contains(dfltCacheCfg.getName())
+                ? ig.affinity(dfltCacheCfg.getName()).primaryPartitions(ig.localNode())
+                : null;
+        }
 
         return ig;
     }
@@ -403,7 +545,7 @@ public abstract class AbstractSnapshotSelfTest extends GridCommonAbstractTest {
      * @throws Exception If fails.
      */
     protected IgniteEx startGridsFromSnapshot(int cnt, String snpName) throws Exception {
-        return startGridsFromSnapshot(cnt, cfg -> resolveSnapshotWorkDirectory(cfg).getAbsolutePath(), snpName, true);
+        return startGridsFromSnapshot(cnt, cfg -> sharedFileTree(cfg).snapshotsRoot(), snpName, true);
     }
 
     /**
@@ -414,7 +556,7 @@ public abstract class AbstractSnapshotSelfTest extends GridCommonAbstractTest {
      * @throws Exception If fails.
      */
     protected IgniteEx startGridsFromSnapshot(int cnt,
-        Function<IgniteConfiguration, String> path,
+        Function<IgniteConfiguration, File> path,
         String snpName,
         boolean activate
     ) throws Exception {
@@ -430,7 +572,7 @@ public abstract class AbstractSnapshotSelfTest extends GridCommonAbstractTest {
      * @throws Exception If fails.
      */
     protected IgniteEx startGridsFromSnapshot(Set<Integer> ids,
-        Function<IgniteConfiguration, String> path,
+        Function<IgniteConfiguration, File> path,
         String snpName,
         boolean activate
     ) throws Exception {
@@ -439,7 +581,7 @@ public abstract class AbstractSnapshotSelfTest extends GridCommonAbstractTest {
         for (Integer i : ids) {
             IgniteConfiguration cfg = optimize(getConfiguration(getTestIgniteInstanceName(i)));
 
-            cfg.setWorkDirectory(Paths.get(path.apply(cfg), snpName).toString());
+            cfg.setWorkDirectory(Paths.get(path.apply(cfg).getAbsolutePath(), snpName).toString());
 
             if (crd == null)
                 crd = startGrid(cfg);
@@ -463,12 +605,32 @@ public abstract class AbstractSnapshotSelfTest extends GridCommonAbstractTest {
      * @throws Exception if failed.
      */
     protected IgniteEx startGridsWithSnapshot(int nodesCnt, int keysCnt, boolean startClient) throws Exception {
+        return startGridsWithSnapshot(nodesCnt, keysCnt, startClient, false);
+    }
+
+    /**
+     * @param nodesCnt Nodes count.
+     * @param keysCnt Number of keys to create.
+     * @param startClient {@code True} to start an additional client node.
+     * @param skipCheck Skip check of snapshot.
+     * @return Ignite coordinator instance.
+     * @throws Exception if failed.
+     */
+    protected IgniteEx startGridsWithSnapshot(
+        int nodesCnt,
+        int keysCnt,
+        boolean startClient,
+        boolean skipCheck
+    ) throws Exception {
         IgniteEx ignite = startGridsWithCache(nodesCnt, keysCnt, valueBuilder(), dfltCacheCfg);
 
         if (startClient)
             ignite = startClientGrid("client");
 
-        ignite.snapshot().createSnapshot(SNAPSHOT_NAME).get(TIMEOUT);
+        snp(ignite).createSnapshot(SNAPSHOT_NAME, null, false, onlyPrimary).get(TIMEOUT);
+
+        if (!skipCheck)
+            checkSnapshot(SNAPSHOT_NAME, null);
 
         ignite.cache(dfltCacheCfg.getName()).destroy();
 
@@ -477,21 +639,130 @@ public abstract class AbstractSnapshotSelfTest extends GridCommonAbstractTest {
         return ignite;
     }
 
+    /** */
+    protected void createAndCheckSnapshot(IgniteEx ig, String snpName) {
+        createAndCheckSnapshot(ig, snpName, null);
+    }
+
+    /** */
+    protected void createAndCheckSnapshot(IgniteEx ig, String snpName, String snpPath) {
+        createAndCheckSnapshot(ig, snpName, snpPath, 0);
+    }
+
+    /** */
+    protected void createAndCheckSnapshot(
+        IgniteEx ig,
+        String snpName,
+        String snpPath,
+        long timeout
+    ) {
+        IgniteFutureImpl<Void> fut = snp(ig).createSnapshot(snpName, snpPath, false, onlyPrimary);
+
+        if (timeout == 0)
+            fut.get();
+        else
+            fut.get(timeout);
+
+        checkSnapshot(snpName, snpPath);
+    }
+
+    /** @param snpName Snapshot name. */
+    protected void checkSnapshot(String snpName, String snpPath) {
+        Map<String, Map<Integer, Integer>> cachesParts = new HashMap<>();
+
+        Predicate<Ignite> filter = node -> !node.configuration().isClientMode() &&
+            node.cluster().currentBaselineTopology()
+                .stream()
+                .anyMatch(n -> Objects.equals(n.consistentId(), node.cluster().localNode().consistentId()));
+
+        int nodesCnt = 0;
+
+        for (Ignite node: G.allGrids()) {
+            if (!filter.test(node))
+                continue;
+
+            nodesCnt++;
+
+            IgniteEx node0 = (IgniteEx)node;
+
+            SnapshotFileTree sft = snapshotFileTree(node0, snpName, snpPath);
+
+            if (!sft.nodeStorage().exists())
+                continue;
+
+            for (File cacheDir : sft.existingCacheDirsWithoutMeta()) {
+                String name = NodeFileTree.cacheName(cacheDir);
+
+                Map<Integer, Integer> cacheParts = cachesParts.computeIfAbsent(name, k -> new HashMap<>());
+
+                File[] parts = cacheDir.listFiles(f -> NodeFileTree.partitionFile(f) && NodeFileTree.binFile(f));
+
+                for (File partFile : parts) {
+                    int part = NodeFileTree.partId(partFile);
+
+                    cacheParts.compute(part, (part0, cnt) -> (cnt == null ? 0 : cnt) + 1);
+                }
+            }
+        }
+
+        assertTrue(nodesCnt > 0);
+
+        for (Map.Entry<String, Map<Integer, Integer>> entry : cachesParts.entrySet()) {
+            String cache = entry.getKey();
+
+            int parts = -1;
+            Integer expPartCopiesInSnp;
+
+            if (onlyPrimary)
+                expPartCopiesInSnp = 1;
+            else {
+                int backups = -1;
+                int affNodes = 0;
+
+                for (Ignite node: G.allGrids()) {
+                    if (!filter.test(node))
+                        continue;
+
+                    CacheGroupContext grpCtx = ((IgniteEx)node).context().cache().cacheGroup(CU.cacheId(cache));
+
+                    if (grpCtx != null) {
+                        backups = grpCtx.config().getBackups();
+                        parts = grpCtx.affinity().partitions();
+
+                        affNodes++;
+                    }
+                }
+
+                assertTrue(backups != -1);
+                assertTrue(parts != -1);
+                assertTrue(affNodes > 0);
+
+                expPartCopiesInSnp = backups == Integer.MAX_VALUE
+                    ? affNodes
+                    : Math.min(backups + 1, affNodes);
+            }
+
+            Map<Integer, Integer> cacheParts = entry.getValue();
+
+            for (int i = 0; i < parts; i++)
+                assertEquals("[cache=" + cache + ", part=" + i + ']', expPartCopiesInSnp, cacheParts.get(i));
+        }
+    }
+
     /**
      * @param ignite Ignite instance.
      * @return Snapshot manager related to given ignite instance.
      */
-    public static IgniteSnapshotManager snp(IgniteEx ignite) {
-        return ignite.context().cache().context().snapshotMgr();
+    public static IgniteSnapshotManager snp(Ignite ignite) {
+        return ((IgniteEx)ignite).context().cache().context().snapshotMgr();
     }
 
     /**
      * @param ignite Ignite instance.
      * @return Directory name for ignite instance.
-     * @throws IgniteCheckedException If fails.
      */
-    public static String folderName(IgniteEx ignite) throws IgniteCheckedException {
-        return ignite.context().pdsFolderResolver().resolveFolders().folderName();
+    public static String folderName(IgniteEx ignite) {
+        return ignite.context().pdsFolderResolver().fileTree().folderName();
     }
 
     /**
@@ -519,32 +790,6 @@ public abstract class AbstractSnapshotSelfTest extends GridCommonAbstractTest {
     }
 
     /**
-     * @param snpName Unique snapshot name.
-     * @param parts Collection of pairs group and appropriate cache partition to be snapshot.
-     * @param snpSndr Sender which used for snapshot sub-task processing.
-     * @return Future which will be completed when snapshot is done.
-     */
-    protected SnapshotFutureTask startLocalSnapshotTask(
-        GridCacheSharedContext<?, ?> cctx,
-        String snpName,
-        Map<Integer, Set<Integer>> parts,
-        SnapshotSender snpSndr
-    ) throws IgniteCheckedException {
-        SnapshotFutureTask snpFutTask = cctx.snapshotMgr().registerSnapshotTask(snpName, cctx.localNodeId(), parts, encryption, snpSndr);
-
-        snpFutTask.start();
-
-        // Snapshot is still in the INIT state. beforeCheckpoint has been skipped
-        // due to checkpoint already running and we need to schedule the next one
-        // right after current will be completed.
-        cctx.database().forceCheckpoint(String.format(CP_SNAPSHOT_REASON, snpName));
-
-        snpFutTask.started().get();
-
-        return snpFutTask;
-    }
-
-    /**
      * @param grids Grids to block snapshot executors.
      * @return Wrapped snapshot executor list.
      */
@@ -552,14 +797,14 @@ public abstract class AbstractSnapshotSelfTest extends GridCommonAbstractTest {
         List<BlockingExecutor> execs = new ArrayList<>();
 
         for (Ignite grid : grids) {
-            IgniteSnapshotManager mgr = snp((IgniteEx)grid);
-            Function<String, SnapshotSender> old = mgr.localSnapshotSenderFactory();
+            IgniteSnapshotManager mgr = snp(grid);
+            Function<SnapshotFileTree, SnapshotSender> old = mgr.localSnapshotSenderFactory();
 
             BlockingExecutor block = new BlockingExecutor(mgr.snapshotExecutorService());
             execs.add(block);
 
-            mgr.localSnapshotSenderFactory((snpName) ->
-                new DelegateSnapshotSender(log, block, old.apply(snpName)));
+            mgr.localSnapshotSenderFactory(sft ->
+                new DelegateSnapshotSender(log, block, old.apply(sft)));
         }
 
         return execs;
@@ -577,6 +822,23 @@ public abstract class AbstractSnapshotSelfTest extends GridCommonAbstractTest {
         IgniteCache<?, ?> cache,
         Consumer<String> snpCanceller
     ) {
+        doSnapshotCancellationTest(false, startCli, srvs, cache, snpCanceller);
+    }
+
+    /**
+     * @param dump Dump flag.
+     * @param startCli Client node to start snapshot.
+     * @param srvs Server nodes.
+     * @param cache Persisted cache.
+     * @param snpCanceller Snapshot cancel closure.
+     */
+    public static void doSnapshotCancellationTest(
+        boolean dump,
+        IgniteEx startCli,
+        List<IgniteEx> srvs,
+        IgniteCache<?, ?> cache,
+        Consumer<String> snpCanceller
+    ) {
         IgniteEx srv = srvs.get(0);
 
         CacheConfiguration<?, ?> ccfg = cache.getConfiguration(CacheConfiguration.class);
@@ -584,11 +846,10 @@ public abstract class AbstractSnapshotSelfTest extends GridCommonAbstractTest {
         assertTrue(CU.isPersistenceEnabled(srv.configuration()));
         assertTrue(CU.isPersistentCache(ccfg, srv.configuration().getDataStorageConfiguration()));
 
-        File snpDir = resolveSnapshotWorkDirectory(srv.configuration());
-
         List<BlockingExecutor> execs = setBlockingSnapshotExecutor(srvs);
 
-        IgniteFuture<Void> fut = startCli.snapshot().createSnapshot(SNAPSHOT_NAME);
+        IgniteFuture<Void> fut = snp(startCli).createSnapshot(SNAPSHOT_NAME, null, null, false,
+            false, dump, false, false, false, false);
 
         for (BlockingExecutor exec : execs)
             exec.waitForBlocked(30_000L);
@@ -600,7 +861,191 @@ public abstract class AbstractSnapshotSelfTest extends GridCommonAbstractTest {
             IgniteFutureCancelledException.class,
             "Execution of snapshot tasks has been cancelled by external process");
 
+        File snpDir = new SharedFileTree(srv.configuration()).snapshotsRoot();
+
         assertEquals("Snapshot directory must be empty due to snapshot cancelled", 0, snpDir.list().length);
+    }
+
+    /** Tests concurrent snapshot operation when snapshot deletion with the same name is active. */
+    protected void doConcurrentSnapshotOperationWhenDeletionIsActive(
+        ExRunnable prepareCluster,
+        ExRunnable concurrentOp,
+        @Nullable Function<Exception, Boolean> errValidator,
+        boolean rerunAtTheEnd
+    ) throws Exception {
+        CountDownLatch delProcInitLatch = new CountDownLatch(1);
+        CountDownLatch delProcProceedLatch = new CountDownLatch(1);
+
+        pluginProvider = new AbstractTestPluginProvider() {
+            @Override public String name() {
+                return "TestSnpMgrProvider";
+            }
+
+            @Override public <T> T createComponent(PluginContext ctx, Class<T> cls) {
+                if (IgniteSnapshotManager.class.isAssignableFrom(cls)) {
+                    return (T)new IgniteSnapshotManager(((IgniteEx)ctx.grid()).context()) {
+                        @Override public T2<Boolean, Boolean> deleteLocalSnapshot(
+                            SnapshotFileTree sft,
+                            boolean scoped,
+                            boolean ignoreErrs
+                        ) {
+                            delProcInitLatch.countDown();
+
+                            try {
+                                assertTrue(delProcProceedLatch.await(getTestTimeout(), TimeUnit.MILLISECONDS));
+                            }
+                            catch (InterruptedException e) {
+                                throw new RuntimeException("Interrupted.", e);
+                            }
+
+                            return super.deleteLocalSnapshot(sft, scoped, ignoreErrs);
+                        }
+                    };
+                }
+
+                return super.createComponent(ctx, cls);
+            }
+        };
+
+        prepareCluster.run();
+
+        IgniteInternalFuture<SnapshotDeleteProcessResult> delFut = snp(grid(0)).deleteSnapshot(SNAPSHOT_NAME, null);
+
+        assertTrue(delProcInitLatch.await(getTestTimeout(), TimeUnit.MILLISECONDS));
+
+        try {
+            concurrentOp.run();
+
+            if (errValidator != null)
+                throw new IllegalStateException("Exception is not thrown.");
+        }
+        catch (Exception e) {
+            if (errValidator == null || !errValidator.apply(e))
+                throw new IllegalStateException("Unexpected exception: " + e.getMessage(), e);
+        }
+
+        delProcProceedLatch.countDown();
+
+        delFut.get(getTestTimeout());
+
+        for (Ignite node : G.allGrids())
+            assertFalse(new SnapshotFileTree(((IgniteEx)node).context(), SNAPSHOT_NAME, null).root().exists());
+
+        if (!rerunAtTheEnd)
+            return;
+
+        assertThrowsAnyCause(
+            null,
+            () -> {
+                concurrentOp.run();
+
+                return null;
+            },
+            IllegalArgumentException.class,
+            "Snapshot does not exists "
+        );
+    }
+
+    /**
+     * @param sft Snapshot file tree.
+     * @param parts Collection of pairs group and appropriate cache partition to be snapshot.
+     * @param snpSndr Sender which used for snapshot sub-task processing.
+     * @return Future which will be completed when snapshot is done.
+     */
+    protected static IgniteInternalFuture<?> startLocalSnapshotTask(
+        GridCacheSharedContext<?, ?> cctx,
+        SnapshotFileTree sft,
+        Map<Integer, Set<Integer>> parts,
+        boolean withMetaStorage,
+        SnapshotSender snpSndr
+    ) throws IgniteCheckedException {
+        AbstractSnapshotFutureTask<?> task = cctx.snapshotMgr().registerSnapshotTask(sft,
+            cctx.localNodeId(),
+            null,
+            parts,
+            withMetaStorage,
+            false,
+            false,
+            false,
+            false,
+            snpSndr
+        );
+
+        if (!(task instanceof SnapshotFutureTask))
+            throw new IgniteCheckedException("Snapshot task hasn't been registered: " + task);
+
+        SnapshotFutureTask snpFutTask = (SnapshotFutureTask)task;
+
+        snpFutTask.start();
+
+        // Snapshot is still in the INIT state. beforeCheckpoint has been skipped
+        // due to checkpoint already running and we need to schedule the next one
+        // right after current will be completed.
+        cctx.database().forceCheckpoint(String.format(CP_SNAPSHOT_REASON, sft.name()));
+
+        snpFutTask.started().get();
+
+        return snpFutTask;
+    }
+
+    /** Checks incremental snapshot exists. */
+    protected boolean checkIncremental(IgniteEx node, String snpName, String snpPath, int incIdx) {
+        IncrementalSnapshotFileTree incSnpFt = snapshotFileTree(node, snpName, snpPath).incrementalSnapshotFileTree(incIdx);
+
+        if (incSnpFt.root().exists()) {
+            checkIncrementalSnapshotWalRecords(node, incSnpFt);
+
+            return true;
+        }
+
+        return false;
+    }
+
+    /** */
+    private void checkIncrementalSnapshotWalRecords(IgniteEx node, IncrementalSnapshotFileTree incSnpFt) {
+        try {
+            IncrementalSnapshotMetadata incSnpMeta = snp(node).readIncrementalSnapshotMetadata(incSnpFt.meta());
+
+            WALIterator it = new IgniteWalIteratorFactory(log).iterator(
+                new IgniteWalIteratorFactory.IteratorParametersBuilder().filesOrDirs(incSnpFt.wal()));
+
+            boolean started = false;
+            boolean finished = false;
+
+            for (IgniteBiTuple<WALPointer, WALRecord> entry: it) {
+                assertFalse("IncrementalSnapshotFinishRecord must be the last record in snapshot", finished);
+
+                WALRecord rec = entry.getValue();
+
+                if (rec.type() == WALRecord.RecordType.INCREMENTAL_SNAPSHOT_START_RECORD) {
+                    if (((IncrementalSnapshotStartRecord)rec).id().equals(incSnpMeta.requestId()))
+                        started = true;
+                }
+
+                if (rec.type() == WALRecord.RecordType.INCREMENTAL_SNAPSHOT_FINISH_RECORD) {
+                    if (((IncrementalSnapshotFinishRecord)rec).id().equals(incSnpMeta.requestId()))
+                        finished = true;
+                }
+            }
+
+            assertTrue(started);
+            assertTrue(finished);
+        }
+        catch (IOException | IgniteCheckedException | IllegalArgumentException e) {
+            assert false : "Unexpected exception while checking segments: " + e;
+        }
+    }
+
+    /** Print thread dump if {@code IgniteFutureTimeoutException} is raised. */
+    protected void runWithLoggedThreadDump(Runnable action) {
+        try {
+            action.run();
+        }
+        catch (IgniteFutureTimeoutException ex) {
+            U.dumpThreads(log);
+
+            throw ex;
+        }
     }
 
     /**
@@ -612,26 +1057,24 @@ public abstract class AbstractSnapshotSelfTest extends GridCommonAbstractTest {
     }
 
     /** */
-    protected static class BlockingCustomMessageDiscoverySpi extends TcpDiscoverySpi {
+    protected static class BlockingCustomMessageDiscoverySpi extends TestTcpDiscoverySpi {
         /** List of messages which have been blocked. */
-        private final List<DiscoverySpiCustomMessage> blocked = new CopyOnWriteArrayList<>();
+        private final List<DiscoveryCustomMessage> blocked = new CopyOnWriteArrayList<>();
 
         /** Discovery custom message filter. */
         private volatile IgnitePredicate<DiscoveryCustomMessage> blockPred;
 
         /** {@inheritDoc} */
         @Override public void sendCustomEvent(DiscoverySpiCustomMessage msg) throws IgniteException {
-            if (msg instanceof CustomMessageWrapper) {
-                DiscoveryCustomMessage msg0 = ((CustomMessageWrapper)msg).delegate();
+            DiscoveryCustomMessage msg0 = U.unwrapCustomMessage(msg);
 
-                if (blockPred != null && blockPred.apply(msg0)) {
-                    blocked.add(msg);
+            if (blockPred != null && blockPred.apply(msg0)) {
+                blocked.add((DiscoveryCustomMessage)msg);
 
-                    if (log.isInfoEnabled())
-                        log.info("Discovery message has been blocked: " + msg0);
+                if (log.isInfoEnabled())
+                    log.info("Discovery message has been blocked: " + msg0);
 
-                    return;
-                }
+                return;
             }
 
             super.sendCustomEvent(msg);
@@ -642,14 +1085,28 @@ public abstract class AbstractSnapshotSelfTest extends GridCommonAbstractTest {
             blockPred = pred;
         }
 
-        /** Unblock and send previously saved discovery custom messages */
+        /** Reassigns blocking predicate and releases current blocked queue. */
+        public synchronized void blockNextAndRelease(IgnitePredicate<DiscoveryCustomMessage> pred) {
+            blockPred = pred;
+
+            releaseBlocked();
+        }
+
+        /** Unblock and send previously saved discovery custom messages. */
         public synchronized void unblock() {
             blockPred = null;
 
-            for (DiscoverySpiCustomMessage msg : blocked)
-                sendCustomEvent(msg);
+            releaseBlocked();
+        }
 
-            blocked.clear();
+        /** Releases the blocked messages. */
+        private void releaseBlocked() {
+            List<DiscoveryCustomMessage> blocked = new CopyOnWriteArrayList<>(this.blocked);
+
+            this.blocked.clear();
+
+            for (DiscoveryCustomMessage msg : blocked)
+                sendCustomEvent(msg);
         }
 
         /**
@@ -659,6 +1116,21 @@ public abstract class AbstractSnapshotSelfTest extends GridCommonAbstractTest {
         public void waitBlocked(long timeout) throws IgniteInterruptedCheckedException {
             GridTestUtils.waitForCondition(() -> !blocked.isEmpty(), timeout);
         }
+
+        /**
+         * @param timeout Timeout to wait blocking messages.
+         * @throws IgniteInterruptedCheckedException If interrupted.
+         */
+        public void waitBlockedSize(int size, long timeout) throws IgniteInterruptedCheckedException {
+            GridTestUtils.waitForCondition(() -> blocked.size() == size, timeout);
+        }
+    }
+
+    /** */
+    @FunctionalInterface
+    protected interface ExRunnable {
+        /** */
+        void run() throws Exception;
     }
 
     /** */
@@ -699,8 +1171,8 @@ public abstract class AbstractSnapshotSelfTest extends GridCommonAbstractTest {
         }
 
         /** {@inheritDoc} */
-        @Override public void sendCacheConfig0(File ccfg, String cacheDirName) {
-            delegate.sendCacheConfig(ccfg, cacheDirName);
+        @Override public void sendCacheConfig0(File ccfgFile, CacheConfiguration<?, ?> ccfg) {
+            delegate.sendCacheConfig(ccfgFile, ccfg);
         }
 
         /** {@inheritDoc} */
@@ -714,13 +1186,13 @@ public abstract class AbstractSnapshotSelfTest extends GridCommonAbstractTest {
         }
 
         /** {@inheritDoc} */
-        @Override public void sendPart0(File part, String cacheDirName, GroupPartitionId pair, Long length) {
-            delegate.sendPart(part, cacheDirName, pair, length);
+        @Override public void sendPart0(File from, File to, @Nullable String storagePath, GroupPartitionId pair, Long length) {
+            delegate.sendPart(from, to, storagePath, pair, length);
         }
 
         /** {@inheritDoc} */
-        @Override public void sendDelta0(File delta, String cacheDirName, GroupPartitionId pair) {
-            delegate.sendDelta(delta, cacheDirName, pair);
+        @Override public void sendDelta0(File delta, File snpPart, GroupPartitionId pair) {
+            delegate.sendDelta(delta, snpPart, pair);
         }
 
         /** {@inheritDoc} */
@@ -736,10 +1208,12 @@ public abstract class AbstractSnapshotSelfTest extends GridCommonAbstractTest {
 
         /** User id. */
         @QuerySqlField(index = true)
-        private final int id;
+        @GridToStringInclude
+        protected final int id;
 
         /** Order value. */
         @QuerySqlField
+        @GridToStringInclude
         protected int balance;
 
         /**

@@ -17,22 +17,19 @@
 
 package org.apache.ignite.internal.processors.cache.distributed.dht;
 
-import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 import org.apache.ignite.IgniteCheckedException;
 import org.apache.ignite.cluster.ClusterNode;
-import org.apache.ignite.internal.GridDirectTransient;
+import org.apache.ignite.internal.Compress;
+import org.apache.ignite.internal.Order;
 import org.apache.ignite.internal.managers.discovery.DiscoCache;
 import org.apache.ignite.internal.processors.affinity.AffinityTopologyVersion;
 import org.apache.ignite.internal.processors.cache.GridCacheGroupIdMessage;
-import org.apache.ignite.internal.processors.cache.GridCacheSharedContext;
 import org.apache.ignite.internal.processors.cache.distributed.dht.preloader.GridDhtPartitionFullMap;
+import org.apache.ignite.internal.util.ErrorMessage;
 import org.apache.ignite.internal.util.typedef.internal.S;
-import org.apache.ignite.internal.util.typedef.internal.U;
-import org.apache.ignite.plugin.extensions.communication.MessageReader;
-import org.apache.ignite.plugin.extensions.communication.MessageWriter;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
@@ -41,34 +38,29 @@ import org.jetbrains.annotations.Nullable;
  */
 public class GridDhtAffinityAssignmentResponse extends GridCacheGroupIdMessage {
     /** */
-    private static final long serialVersionUID = 0L;
-
-    /** */
-    private long futId;
+    @Order(0)
+    long futId;
 
     /** Topology version. */
-    private AffinityTopologyVersion topVer;
+    @Order(1)
+    AffinityTopologyVersion topVer;
 
     /** */
-    @GridDirectTransient
-    private List<List<UUID>> affAssignmentIds;
+    @Order(2)
+    List<List<UUID>> affAssignmentIds;
 
     /** */
-    private byte[] affAssignmentIdsBytes;
+    @Order(3)
+    List<List<UUID>> idealAffAssignment;
 
     /** */
-    @GridDirectTransient
-    private List<List<UUID>> idealAffAssignment;
+    @Order(4)
+    @Compress
+    GridDhtPartitionFullMap partMap;
 
-    /** Affinity assignment bytes. */
-    private byte[] idealAffAssignmentBytes;
-
-    /** */
-    @GridDirectTransient
-    private GridDhtPartitionFullMap partMap;
-
-    /** */
-    private byte[] partBytes;
+    /** Indicates that getting required affinity assignments has been failed. */
+    @Order(5)
+    ErrorMessage affAssignmentErrMsg;
 
     /**
      * Empty constructor.
@@ -208,159 +200,25 @@ public class GridDhtAffinityAssignmentResponse extends GridCacheGroupIdMessage {
         return null;
     }
 
-    /** {@inheritDoc} */
-    @Override public short directType() {
-        return 29;
-    }
-
-    /** {@inheritDoc} */
-    @Override public byte fieldsCount() {
-        return 9;
+    /**
+     * Error that caused failure to get affinity assignments.
+     *
+     * @param err Cause of failure to calculate/get affiniti assignments.
+     */
+    public void affinityAssignmentsError(IgniteCheckedException err) {
+        affAssignmentErrMsg = new ErrorMessage(err);
     }
 
     /**
-     * @param ctx Context.
+     * @return Error that caused failure to get affinity assignments.
      */
-    @Override public void prepareMarshal(GridCacheSharedContext ctx) throws IgniteCheckedException {
-        super.prepareMarshal(ctx);
-
-        assert affAssignmentIds != null;
-
-        affAssignmentIdsBytes = U.marshal(ctx, affAssignmentIds);
-
-        if (idealAffAssignment != null && idealAffAssignmentBytes == null)
-            idealAffAssignmentBytes = U.marshal(ctx, idealAffAssignment);
-
-        if (partMap != null && partBytes == null)
-            partBytes = U.zip(U.marshal(ctx.marshaller(), partMap));
-    }
-
-    /** {@inheritDoc} */
-    @Override public void finishUnmarshal(GridCacheSharedContext ctx, ClassLoader ldr) throws IgniteCheckedException {
-        super.finishUnmarshal(ctx, ldr);
-
-        assert affAssignmentIdsBytes != null;
-
-        ldr = U.resolveClassLoader(ldr, ctx.gridConfig());
-
-        affAssignmentIds = U.unmarshal(ctx, affAssignmentIdsBytes, ldr);
-
-        if (idealAffAssignmentBytes != null && idealAffAssignment == null)
-            idealAffAssignment = U.unmarshal(ctx, idealAffAssignmentBytes, ldr);
-
-        if (partBytes != null && partMap == null)
-            partMap = U.unmarshalZip(ctx.marshaller(), partBytes, U.resolveClassLoader(ldr, ctx.gridConfig()));
+    public @Nullable Throwable affinityAssignmentsError() {
+        return ErrorMessage.error(affAssignmentErrMsg);
     }
 
     /** {@inheritDoc} */
     @Override public boolean addDeploymentInfo() {
         return false;
-    }
-
-    /** {@inheritDoc} */
-    @Override public boolean writeTo(ByteBuffer buf, MessageWriter writer) {
-        writer.setBuffer(buf);
-
-        if (!super.writeTo(buf, writer))
-            return false;
-
-        if (!writer.isHeaderWritten()) {
-            if (!writer.writeHeader(directType(), fieldsCount()))
-                return false;
-
-            writer.onHeaderWritten();
-        }
-
-        switch (writer.state()) {
-            case 4:
-                if (!writer.writeByteArray("affAssignmentIdsBytes", affAssignmentIdsBytes))
-                    return false;
-
-                writer.incrementState();
-
-            case 5:
-                if (!writer.writeLong("futId", futId))
-                    return false;
-
-                writer.incrementState();
-
-            case 6:
-                if (!writer.writeByteArray("idealAffAssignmentBytes", idealAffAssignmentBytes))
-                    return false;
-
-                writer.incrementState();
-
-            case 7:
-                if (!writer.writeByteArray("partBytes", partBytes))
-                    return false;
-
-                writer.incrementState();
-
-            case 8:
-                if (!writer.writeAffinityTopologyVersion("topVer", topVer))
-                    return false;
-
-                writer.incrementState();
-
-        }
-
-        return true;
-    }
-
-    /** {@inheritDoc} */
-    @Override public boolean readFrom(ByteBuffer buf, MessageReader reader) {
-        reader.setBuffer(buf);
-
-        if (!reader.beforeMessageRead())
-            return false;
-
-        if (!super.readFrom(buf, reader))
-            return false;
-
-        switch (reader.state()) {
-            case 4:
-                affAssignmentIdsBytes = reader.readByteArray("affAssignmentIdsBytes");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 5:
-                futId = reader.readLong("futId");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 6:
-                idealAffAssignmentBytes = reader.readByteArray("idealAffAssignmentBytes");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 7:
-                partBytes = reader.readByteArray("partBytes");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 8:
-                topVer = reader.readAffinityTopologyVersion("topVer");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-        }
-
-        return reader.afterMessageRead(GridDhtAffinityAssignmentResponse.class);
     }
 
     /** {@inheritDoc} */

@@ -31,6 +31,7 @@ import org.apache.ignite.IgniteCheckedException;
 import org.apache.ignite.ShutdownPolicy;
 import org.apache.ignite.cache.CacheAtomicityMode;
 import org.apache.ignite.cache.affinity.rendezvous.RendezvousAffinityFunction;
+import org.apache.ignite.cluster.ClusterState;
 import org.apache.ignite.configuration.CacheConfiguration;
 import org.apache.ignite.configuration.DataRegionConfiguration;
 import org.apache.ignite.configuration.DataStorageConfiguration;
@@ -42,7 +43,6 @@ import org.apache.ignite.internal.IgniteEx;
 import org.apache.ignite.internal.IgniteInternalFuture;
 import org.apache.ignite.internal.IgniteInterruptedCheckedException;
 import org.apache.ignite.internal.IgnitionEx;
-import org.apache.ignite.internal.managers.discovery.CustomMessageWrapper;
 import org.apache.ignite.internal.managers.discovery.DiscoveryCustomMessage;
 import org.apache.ignite.internal.pagemem.FullPageId;
 import org.apache.ignite.internal.pagemem.PageIdAllocator;
@@ -56,16 +56,14 @@ import org.apache.ignite.internal.processors.cache.persistence.file.FileIO;
 import org.apache.ignite.internal.processors.cache.persistence.file.FileIODecorator;
 import org.apache.ignite.internal.processors.cache.persistence.file.FileIOFactory;
 import org.apache.ignite.internal.processors.cache.persistence.file.RandomAccessFileIOFactory;
+import org.apache.ignite.internal.processors.cache.persistence.filename.NodeFileTree;
 import org.apache.ignite.internal.processors.cache.persistence.metastorage.MetaStorage;
 import org.apache.ignite.internal.processors.cache.persistence.pagemem.PageMemoryImpl;
-import org.apache.ignite.internal.processors.cache.persistence.partstate.PartitionAllocationMap;
 import org.apache.ignite.internal.processors.cluster.ChangeGlobalStateMessage;
 import org.apache.ignite.internal.util.typedef.internal.CU;
 import org.apache.ignite.internal.util.typedef.internal.S;
 import org.apache.ignite.internal.util.typedef.internal.U;
 import org.apache.ignite.lang.IgnitePredicate;
-import org.apache.ignite.spi.discovery.DiscoverySpi;
-import org.apache.ignite.spi.discovery.DiscoverySpiCustomMessage;
 import org.apache.ignite.spi.discovery.tcp.TcpDiscoverySpi;
 import org.apache.ignite.spi.discovery.tcp.messages.TcpDiscoveryAbstractMessage;
 import org.apache.ignite.spi.discovery.tcp.messages.TcpDiscoveryCustomEventMessage;
@@ -88,7 +86,7 @@ public class IgniteSequentialNodeCrashRecoveryTest extends GridCommonAbstractTes
     private FailureHandler failureHnd;
 
     /** */
-    private DiscoverySpi discoverySpi;
+    private TcpDiscoverySpi discoverySpi;
 
     /** {@inheritDoc} */
     @Override protected IgniteConfiguration getConfiguration(String igniteInstanceName) throws Exception {
@@ -106,7 +104,7 @@ public class IgniteSequentialNodeCrashRecoveryTest extends GridCommonAbstractTes
             dsCfg.setFileIOFactory(fileIoFactory);
 
         if (discoverySpi != null)
-            cfg.setDiscoverySpi(discoverySpi);
+            cfg.setDiscoverySpi(discoverySpi.setIpFinder(((TcpDiscoverySpi)cfg.getDiscoverySpi()).getIpFinder()));
 
         cfg
             .setDataStorageConfiguration(dsCfg)
@@ -141,7 +139,7 @@ public class IgniteSequentialNodeCrashRecoveryTest extends GridCommonAbstractTes
     public void testCrashOnCheckpointAfterLogicalRecovery() throws Exception {
         IgniteEx g = startGrid(0);
 
-        g.cluster().active(true);
+        g.cluster().state(ClusterState.ACTIVE);
 
         g.getOrCreateCache(new CacheConfiguration<>("cache")
             .setAtomicityMode(CacheAtomicityMode.TRANSACTIONAL)
@@ -241,8 +239,8 @@ public class IgniteSequentialNodeCrashRecoveryTest extends GridCommonAbstractTes
         dbMgr.checkpointReadLock();
         try {
             //Moving free list pages to offheap.
-            for (CacheGroupContext group : g.context().cache().cacheGroups()) {
-                ((GridCacheOffheapManager)group.offheap()).onMarkCheckpointBegin(new DummyCheckpointContext());
+            for (CacheGroupContext grp : g.context().cache().cacheGroups()) {
+                ((GridCacheOffheapManager)grp.offheap()).onMarkCheckpointBegin(new DummyCheckpointContext());
             }
         }
         finally {
@@ -302,22 +300,17 @@ public class IgniteSequentialNodeCrashRecoveryTest extends GridCommonAbstractTes
         }
 
         /** {@inheritDoc} */
-        @Override public boolean nextSnapshot() {
-            return false;
-        }
-
-        /** {@inheritDoc} */
         @Override public IgniteInternalFuture<?> finishedStateFut() {
             return null;
         }
 
         /** {@inheritDoc} */
-        @Override public PartitionAllocationMap partitionStatMap() {
-            return null;
+        @Override public void walFlush(boolean flush) {
+            // No-op.
         }
 
         /** {@inheritDoc} */
-        @Override public boolean needToSnapshot(String cacheOrGrpName) {
+        @Override public boolean walFlush() {
             return false;
         }
 
@@ -355,16 +348,16 @@ public class IgniteSequentialNodeCrashRecoveryTest extends GridCommonAbstractTes
 
         /** */
         private DiscoveryCustomMessage extractCustomMessage(TcpDiscoveryCustomEventMessage msg) {
-            DiscoverySpiCustomMessage msgObj = null;
+            DiscoveryCustomMessage msgObj = null;
 
             try {
-                msgObj = msg.message(marshaller(), U.resolveClassLoader(ignite().configuration()));
+                msgObj = (DiscoveryCustomMessage)msg.message();
             }
             catch (Throwable e) {
                 U.error(log, "Failed to unmarshal discovery custom message.", e);
             }
 
-            return ((CustomMessageWrapper)msgObj).delegate();
+            return U.unwrapCustomMessage(msgObj);
         }
 
         /** Unblock discovery custom messages. */
@@ -391,7 +384,7 @@ public class IgniteSequentialNodeCrashRecoveryTest extends GridCommonAbstractTes
         @Override public FileIO create(File file, OpenOption... modes) throws IOException {
             FileIO delegate = new RandomAccessFileIOFactory().create(file, modes);
 
-            if (file.getName().contains("part-"))
+            if (NodeFileTree.partitionFile(file))
                 return new CheckingFileIO(file, delegate, forbiddenPages);
 
             return delegate;

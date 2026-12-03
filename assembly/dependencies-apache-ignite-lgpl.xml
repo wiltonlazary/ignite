@@ -33,7 +33,9 @@
         <moduleSet>
             <includes>
                 <include>${project.groupId}:ignite-spring</include>
+                <include>${project.groupId}:ignite-calcite</include>
                 <include>${project.groupId}:ignite-indexing</include>
+                <include>${project.groupId}:ignite-control-utility</include>
             </includes>
             <sources>
                 <includeModuleDirectory>true</includeModuleDirectory>
@@ -103,6 +105,7 @@
                             <exclude>*-tests.jar</exclude>
                             <exclude>*-javadoc.jar</exclude>
                             <exclude>*-sources.jar</exclude>
+                            <exclude>original-*.jar</exclude>
                         </excludes>
                     </fileSet>
                 </fileSets>
@@ -112,29 +115,37 @@
         <moduleSet>
             <includeSubModules>true</includeSubModules>
             <excludes>
+                <exclude>${project.groupId}:ignite-bom</exclude>
                 <exclude>${project.groupId}:ignite-core</exclude>
+                <exclude>${project.groupId}:ignite-commons</exclude>
+                <exclude>${project.groupId}:ignite-binary-api</exclude>
+                <exclude>${project.groupId}:ignite-binary-impl</exclude>
+                <exclude>${project.groupId}:ignite-thin-client-api</exclude>
+                <exclude>${project.groupId}:ignite-thin-client-impl</exclude>
+                <exclude>${project.groupId}:ignite-nio</exclude>
                 <exclude>${project.groupId}:ignite-clients</exclude>
                 <exclude>${project.groupId}:ignite-spring</exclude>
                 <exclude>${project.groupId}:ignite-tools</exclude>
                 <exclude>${project.groupId}:ignite-extdata-p2p</exclude>
                 <exclude>${project.groupId}:ignite-extdata-uri</exclude>
                 <exclude>${project.groupId}:ignite-extdata-uri-dep</exclude>
+                <exclude>${project.groupId}:ignite-extdata-pluggable</exclude>
                 <exclude>${project.groupId}:ignite-examples</exclude>
+                <exclude>${project.groupId}:ignite-calcite</exclude>
                 <exclude>${project.groupId}:ignite-indexing</exclude>
-                <exclude>${project.groupId}:ignite-visor-console</exclude>
-                <exclude>${project.groupId}:ignite-visor-console_2.10</exclude>
-                <exclude>${project.groupId}:ignite-visor-plugins</exclude>
                 <exclude>${project.groupId}:ignite-codegen</exclude>
-                <exclude>${project.groupId}:ignite-apache-license-gen</exclude>
                 <exclude>${project.groupId}:ignite-appserver-test</exclude>
                 <exclude>${project.groupId}:ignite-websphere-test</exclude>
-                <exclude>${project.groupId}:ignite-cassandra</exclude>
-                <exclude>${project.groupId}:ignite-yardstick</exclude>
                 <exclude>${project.groupId}:ignite-benchmarks</exclude>
                 <exclude>${project.groupId}:ignite-dev-utils</exclude>
                 <exclude>${project.groupId}:ignite-extdata-platform</exclude>
                 <exclude>${project.groupId}:ignite-compatibility</exclude>
+                <exclude>${project.groupId}:ignite-calcite-testing</exclude>
+                <exclude>${project.groupId}:ignite-wire-compatibility-check</exclude>
                 <exclude>${project.groupId}:ignite-sqlline</exclude>
+                <exclude>${project.groupId}:ignite-control-utility</exclude>
+                <exclude>${project.groupId}:ignite-checkstyle</exclude>
+                <exclude>${project.groupId}:ignite-grid-unsafe</exclude>
             </excludes>
             <sources>
                 <includeModuleDirectory>true</includeModuleDirectory>

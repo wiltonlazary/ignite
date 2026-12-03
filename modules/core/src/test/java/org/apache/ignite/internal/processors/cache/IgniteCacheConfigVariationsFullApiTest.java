@@ -95,7 +95,6 @@ import org.junit.Test;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static org.apache.ignite.cache.CacheAtomicityMode.ATOMIC;
 import static org.apache.ignite.cache.CacheAtomicityMode.TRANSACTIONAL;
-import static org.apache.ignite.cache.CacheMode.LOCAL;
 import static org.apache.ignite.cache.CacheMode.PARTITIONED;
 import static org.apache.ignite.cache.CacheMode.REPLICATED;
 import static org.apache.ignite.cache.CachePeekMode.ALL;
@@ -1788,11 +1787,11 @@ public class IgniteCacheConfigVariationsFullApiTest extends IgniteCacheConfigVar
                 for (int i = 0; i < gridCount(); i++)
                     assertNull(jcache(i).localPeek(k1, ONHEAP));
 
-                final EntryProcessor<Object, Object, Object> errProcessor = new FailedEntryProcessor();
+                final EntryProcessor<Object, Object, Object> errProc = new FailedEntryProcessor();
 
                 GridTestUtils.assertThrows(log, new Callable<Void>() {
                     @Override public Void call() throws Exception {
-                        cache.invoke(k1, errProcessor);
+                        cache.invoke(k1, errProc);
 
                         return null;
                     }
@@ -1926,7 +1925,8 @@ public class IgniteCacheConfigVariationsFullApiTest extends IgniteCacheConfigVar
             try {
                 if (f != null)
                     f.get();
-            } catch (Throwable t) {
+            }
+            catch (Throwable t) {
                 assert false : "Unexpected exception " + t;
             }
         }
@@ -2472,7 +2472,7 @@ public class IgniteCacheConfigVariationsFullApiTest extends IgniteCacheConfigVar
         tx = txShouldBeUsed() ? transactions().txStart() : null;
 
         try {
-            assertEquals(1, (int) cache.getAndPutIfAbsentAsync("key2", 3).get());
+            assertEquals(1, (int)cache.getAndPutIfAbsentAsync("key2", 3).get());
 
             if (tx != null)
                 tx.commit();
@@ -3229,10 +3229,10 @@ public class IgniteCacheConfigVariationsFullApiTest extends IgniteCacheConfigVar
             @Override public void run() throws Exception {
                 IgniteCache<String, Object> cache = ignite(0).cache(cacheName());
 
-                Map<String, Object> map = new HashMap<String, Object>() {{
-                    for (int i = 0; i < CNT; i++)
-                        put("key" + i, value(i));
-                }};
+                Map<String, Object> map = new HashMap<>();
+
+                for (int i = 0; i < CNT; i++)
+                    map.put("key" + i, value(i));
 
                 for (Map.Entry<String, Object> e : map.entrySet()) {
                     final String key = e.getKey();
@@ -3299,7 +3299,7 @@ public class IgniteCacheConfigVariationsFullApiTest extends IgniteCacheConfigVar
      */
     @Test
     public void testDeletedEntriesFlag() throws Exception {
-        if (cacheMode() != LOCAL && cacheMode() != REPLICATED) {
+        if (cacheMode() == PARTITIONED) {
             final int cnt = 3;
 
             IgniteCache<String, Integer> cache = jcache();
@@ -4547,13 +4547,6 @@ public class IgniteCacheConfigVariationsFullApiTest extends IgniteCacheConfigVar
 
         IgniteCache srvNodeCache = serverNodeCache();
 
-        if (!isMultiJvmObject(srvNodeCache)) {
-            GridCacheAdapter internalCache = internalCache(srvNodeCache);
-
-            if (internalCache.isLocal())
-                return;
-        }
-
         assert c.get(key) == null;
 
         // Ensure that old TTL and expire time are not longer "visible".
@@ -4631,15 +4624,6 @@ public class IgniteCacheConfigVariationsFullApiTest extends IgniteCacheConfigVar
                     assertEquals(3, jcache(i).localPeek(key3));
             }
         }
-    }
-
-    /**
-     * @param cache Cache.
-     * @param k Key.
-     */
-    private void checkKeyAfterLocalEvict(IgniteCache<String, Integer> cache, String k) {
-        assertNull(cache.localPeek(k, ONHEAP));
-        assertNotNull(cache.localPeek(k, OFFHEAP));
     }
 
     /**
@@ -6055,7 +6039,7 @@ public class IgniteCacheConfigVariationsFullApiTest extends IgniteCacheConfigVar
         };
 
         try {
-            IgniteCache<String, Integer> cache = grid(0).cache(cacheName()).withAllowAtomicOpsInTx();
+            IgniteCache<String, Integer> cache = grid(0).cache(cacheName());
 
             List<String> keys = primaryKeysForCache(0, 2, 1);
 
@@ -6457,12 +6441,12 @@ public class IgniteCacheConfigVariationsFullApiTest extends IgniteCacheConfigVar
         @Override public List<String> call(Ignite ignite, IgniteCache<String, Integer> cache) throws Exception {
             List<String> found = new ArrayList<>();
 
-            Affinity<Object> affinity = ignite.affinity(cache.getName());
+            Affinity<Object> aff = ignite.affinity(cache.getName());
 
             for (int i = startFrom; i < startFrom + 100_000; i++) {
                 String key = "key" + i;
 
-                if (affinity.isPrimary(ignite.cluster().localNode(), key)) {
+                if (aff.isPrimary(ignite.cluster().localNode(), key)) {
                     found.add(key);
 
                     if (found.size() == cnt)
@@ -6540,12 +6524,12 @@ public class IgniteCacheConfigVariationsFullApiTest extends IgniteCacheConfigVar
         @Override public List<Object> call(Ignite ignite, IgniteCache<Object, Object> cache) throws Exception {
             List<Object> found = new ArrayList<>();
 
-            Affinity<Object> affinity = ignite.affinity(cache.getName());
+            Affinity<Object> aff = ignite.affinity(cache.getName());
 
             for (int i = startFrom; i < startFrom + 100_000; i++) {
                 Object key = key(i, mode);
 
-                if (affinity.isPrimary(ignite.cluster().localNode(), key)) {
+                if (aff.isPrimary(ignite.cluster().localNode(), key)) {
                     found.add(key);
 
                     if (found.size() == cnt)

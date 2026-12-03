@@ -17,19 +17,21 @@
 
 package org.apache.ignite.internal.processors.cache.persistence.snapshot;
 
+import java.io.File;
 import java.util.Collections;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.ConcurrentSkipListSet;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
-import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RunnableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 import org.apache.ignite.IgniteCheckedException;
 import org.apache.ignite.IgniteException;
+import org.apache.ignite.configuration.CacheConfiguration;
 import org.apache.ignite.configuration.IgniteConfiguration;
 import org.apache.ignite.internal.IgniteEx;
 import org.apache.ignite.internal.IgniteInternalFuture;
@@ -38,13 +40,11 @@ import org.apache.ignite.internal.processors.cache.distributed.dht.preloader.Par
 import org.apache.ignite.internal.processors.cache.persistence.GridCacheDatabaseSharedManager;
 import org.apache.ignite.internal.processors.cache.persistence.checkpoint.CheckpointListener;
 import org.apache.ignite.internal.processors.metastorage.persistence.DistributedMetaStorageImpl;
-import org.apache.ignite.internal.processors.metastorage.persistence.DmsDataWriterWorker;
+import org.apache.ignite.internal.processors.metastorage.persistence.DmsDataWriter;
 import org.apache.ignite.internal.util.typedef.internal.U;
 import org.apache.ignite.lang.IgniteFuture;
 import org.apache.ignite.testframework.GridTestUtils;
 import org.junit.Test;
-
-import static org.apache.ignite.internal.processors.cache.persistence.snapshot.IgniteSnapshotManager.resolveSnapshotWorkDirectory;
 
 /**
  * Cluster-wide snapshot with distributed metastorage test.
@@ -56,12 +56,15 @@ public class IgniteSnapshotWithMetastorageTest extends AbstractSnapshotSelfTest 
     /** @throws Exception If fails. */
     @Test
     public void testClusterSnapshotWithMetastorage() throws Exception {
-        IgniteEx ignite = startGridsWithCache(2, dfltCacheCfg, CACHE_KEYS_RANGE);
+        CacheConfiguration<Integer, Object> cfg2 = txCacheConfig(new CacheConfiguration<>("test"));
+
+        IgniteEx ignite = startGridsWithCache(2, CACHE_KEYS_RANGE, Integer::new, dfltCacheCfg, cfg2);
+
         startClientGrid();
 
         ignite.context().distributedMetastorage().write("key", "value");
 
-        ignite.snapshot().createSnapshot(SNAPSHOT_NAME).get();
+        createAndCheckSnapshot(ignite, SNAPSHOT_NAME);
 
         stopAllGrids();
 
@@ -90,10 +93,8 @@ public class IgniteSnapshotWithMetastorageTest extends AbstractSnapshotSelfTest 
             }
         }, 3, "dms-updater");
 
-        DmsDataWriterWorker worker = GridTestUtils.getFieldValue(ignite.context().distributedMetastorage(),
-            DistributedMetaStorageImpl.class, "worker");
-        LinkedBlockingQueue<RunnableFuture<?>> queue = GridTestUtils.getFieldValue(worker, DmsDataWriterWorker.class,
-            "updateQueue");
+        DmsDataWriter worker = GridTestUtils.getFieldValue(ignite.context().distributedMetastorage(),
+            DistributedMetaStorageImpl.class, "dataWriter");
 
         RunnableFuture<?> testTask = new FutureTask<>(() -> {
             U.await(latch);
@@ -101,9 +102,9 @@ public class IgniteSnapshotWithMetastorageTest extends AbstractSnapshotSelfTest 
             return null;
         });
 
-        queue.offer(testTask);
+        worker.addToQueue(testTask);
 
-        assertTrue(GridTestUtils.waitForCondition(() -> queue.size() > 10, getTestTimeout()));
+        assertTrue(GridTestUtils.waitForCondition(() -> worker.queueSize() > 10, getTestTimeout()));
 
         ignite.context().cache().context().exchange()
             .registerExchangeAwareComponent(new PartitionsExchangeAware() {
@@ -113,14 +114,14 @@ public class IgniteSnapshotWithMetastorageTest extends AbstractSnapshotSelfTest 
                 }
             });
 
-        ignite.snapshot().createSnapshot(SNAPSHOT_NAME).get();
+        createAndCheckSnapshot(ignite, SNAPSHOT_NAME);
 
         stop.set(true);
         updFut.get();
 
         stopAllGrids();
 
-        Function<IgniteConfiguration, String> pathProv = cfg -> resolveSnapshotWorkDirectory(cfg).getAbsolutePath();
+        Function<IgniteConfiguration, File> pathProv = cfg -> sharedFileTree(cfg).snapshotsRoot();
         Set<String> keySet0 = new TreeSet<>();
         Set<String> keySet1 = new TreeSet<>();
 
@@ -140,7 +141,7 @@ public class IgniteSnapshotWithMetastorageTest extends AbstractSnapshotSelfTest 
     public void testMetastorageUpdateOnSnapshotFail() throws Exception {
         AtomicInteger keyCnt = new AtomicInteger();
         AtomicBoolean stop = new AtomicBoolean();
-        Set<String> writtenKeys = new TreeSet<>();
+        Set<String> writtenKeys = new ConcurrentSkipListSet<>();
 
         IgniteEx ignite = startGridsWithCache(2, dfltCacheCfg, CACHE_KEYS_RANGE);
 
@@ -178,7 +179,7 @@ public class IgniteSnapshotWithMetastorageTest extends AbstractSnapshotSelfTest 
                 }
             });
 
-        IgniteFuture<?> fut = ignite.snapshot().createSnapshot(SNAPSHOT_NAME);
+        IgniteFuture<?> fut = snp(ignite).createSnapshot(SNAPSHOT_NAME, null, false, onlyPrimary);
 
         GridTestUtils.assertThrowsAnyCause(log, fut::get, IgniteCheckedException.class, "Test exception");
 

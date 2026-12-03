@@ -32,7 +32,6 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiFunction;
 import javax.cache.Cache;
 import javax.cache.configuration.CacheEntryListenerConfiguration;
@@ -66,7 +65,6 @@ import org.apache.ignite.internal.processors.cache.IgniteCacheProxy;
 import org.apache.ignite.internal.processors.cache.KeyCacheObject;
 import org.apache.ignite.internal.processors.cache.distributed.dht.atomic.GridDhtAtomicAbstractUpdateFuture;
 import org.apache.ignite.internal.processors.cache.persistence.CacheDataRow;
-import org.apache.ignite.internal.processors.cache.transactions.IgniteInternalTx;
 import org.apache.ignite.internal.processors.continuous.GridContinuousHandler;
 import org.apache.ignite.internal.processors.timeout.GridTimeoutProcessor;
 import org.apache.ignite.internal.util.GridLongList;
@@ -90,9 +88,8 @@ import static javax.cache.event.EventType.REMOVED;
 import static javax.cache.event.EventType.UPDATED;
 import static org.apache.ignite.events.EventType.EVT_CACHE_QUERY_OBJECT_READ;
 import static org.apache.ignite.internal.GridTopic.TOPIC_CACHE;
-import static org.apache.ignite.internal.IgniteFeatures.CONT_QRY_SECURITY_AWARE;
-import static org.apache.ignite.internal.IgniteFeatures.allNodesSupports;
 import static org.apache.ignite.internal.IgniteNodeAttributes.ATTR_CLIENT_MODE;
+import static org.apache.ignite.internal.util.lang.ClusterNodeFunc.nodeForNodeId;
 
 /**
  * Continuous queries manager.
@@ -125,9 +122,6 @@ public class CacheContinuousQueryManager<K, V> extends GridCacheManagerAdapter<K
     /** Internal listeners count. */
     private final AtomicInteger intLsnrCnt = new AtomicInteger();
 
-    /** Query sequence number for message topic. */
-    private final AtomicLong seq = new AtomicLong();
-
     /** JCache listeners. */
     private final ConcurrentMap<CacheEntryListenerConfiguration, JCacheQuery> jCacheLsnrs =
         new ConcurrentHashMap<>();
@@ -158,27 +152,34 @@ public class CacheContinuousQueryManager<K, V> extends GridCacheManagerAdapter<K
 
     /** {@inheritDoc} */
     @Override protected void start0() throws IgniteCheckedException {
+        super.start0();
+
         // Append cache name to the topic.
         topicPrefix = "CONTINUOUS_QUERY" + (cctx.name() == null ? "" : "_" + cctx.name());
-
-        if (cctx.affinityNode()) {
-            cctx.io().addCacheHandler(cctx.cacheId(), CacheContinuousQueryBatchAck.class,
-                new CI2<UUID, CacheContinuousQueryBatchAck>() {
-                    @Override public void apply(UUID uuid, CacheContinuousQueryBatchAck msg) {
-                        CacheContinuousQueryListener lsnr = lsnrs.get(msg.routineId());
-
-                        if (lsnr != null)
-                            lsnr.cleanupOnAck(msg.updateCntrs());
-                    }
-                });
-
-            cancelableTask = cctx.time().schedule(new BackupCleaner(lsnrs, cctx.kernalContext()), BACKUP_ACK_FREQ, BACKUP_ACK_FREQ);
-        }
     }
 
     /** {@inheritDoc} */
     @SuppressWarnings("unchecked")
     @Override protected void onKernalStart0() throws IgniteCheckedException {
+        assert !cctx.isRecoveryMode() : "Registering message handlers in recovery mode [cacheName=" + cctx.name() + ']';
+
+        if (cctx.affinityNode()) {
+            cctx.io().addCacheHandler(
+                cctx.cacheId(),
+                cctx.startTopologyVersion(),
+                CacheContinuousQueryBatchAck.class,
+                new CI2<UUID, CacheContinuousQueryBatchAck>() {
+                    @Override public void apply(UUID uuid, CacheContinuousQueryBatchAck msg) {
+                        CacheContinuousQueryListener lsnr = lsnrs.get(msg.routineId());
+
+                        if (lsnr != null)
+                            lsnr.cleanupOnAck(msg.updateCounters());
+                    }
+                });
+
+            cancelableTask = cctx.time().schedule(new BackupCleaner(lsnrs, cctx.kernalContext()), BACKUP_ACK_FREQ, BACKUP_ACK_FREQ);
+        }
+
         Iterable<CacheEntryListenerConfiguration> cfgs = cctx.config().getCacheEntryListenerConfigurations();
 
         if (cfgs != null) {
@@ -200,16 +201,6 @@ public class CacheContinuousQueryManager<K, V> extends GridCacheManagerAdapter<K
                     log.debug("Failed to stop JCache entry listener: " + e.getMessage());
             }
         }
-    }
-
-    /**
-     * @param tx Transaction.
-     * @return {@code True} if should notify continuous query manager.
-     */
-    public boolean notifyContinuousQueries(@Nullable IgniteInternalTx tx) {
-        return cctx.isLocal() ||
-            cctx.isReplicated() ||
-            (!cctx.isNear() && !(tx != null && tx.onePhaseCommit() && !tx.local()));
     }
 
     /**
@@ -253,15 +244,23 @@ public class CacheContinuousQueryManager<K, V> extends GridCacheManagerAdapter<K
      * @param part Partition number.
      * @param cntr Update counter.
      * @param topVer Topology version.
+     * @param primary Primary partition flag.
      * @return Context.
      */
-    @Nullable public CounterSkipContext skipUpdateCounter(@Nullable CounterSkipContext skipCtx,
+    @Nullable public CounterSkipContext skipUpdateCounter(
+        @Nullable CounterSkipContext skipCtx,
         int part,
         long cntr,
         AffinityTopologyVersion topVer,
-        boolean primary) {
-        for (CacheContinuousQueryListener lsnr : lsnrs.values())
+        boolean primary
+    ) {
+        for (CacheContinuousQueryListener<?, ?> lsnr : lsnrs.values()) {
+            // Local CQs notify listeners directly and do not use skipped-counter mechanism
+            if (lsnr.isLocalOnly())
+                continue;
+
             skipCtx = lsnr.skipUpdateCounter(cctx, skipCtx, part, cntr, topVer, primary);
+        }
 
         return skipCtx;
     }
@@ -386,9 +385,8 @@ public class CacheContinuousQueryManager<K, V> extends GridCacheManagerAdapter<K
         boolean preload,
         long updateCntr,
         @Nullable GridDhtAtomicAbstractUpdateFuture fut,
-        AffinityTopologyVersion topVer)
-        throws IgniteCheckedException
-    {
+        AffinityTopologyVersion topVer
+    ) throws IgniteCheckedException {
         assert key != null;
         assert lsnrCol != null;
 
@@ -416,11 +414,11 @@ public class CacheContinuousQueryManager<K, V> extends GridCacheManagerAdapter<K
                     oldVal = (CacheObject)cctx.unwrapTemporary(oldVal);
 
                     if (oldVal != null)
-                        oldVal.finishUnmarshal(cctx.cacheObjectContext(), cctx.deploy().globalLoader());
+                        oldVal.unmarshal(cctx.cacheObjectContext(), cctx.deploy().globalLoader());
                 }
 
                 if (newVal != null)
-                    newVal.finishUnmarshal(cctx.cacheObjectContext(), cctx.deploy().globalLoader());
+                    newVal.unmarshal(cctx.cacheObjectContext(), cctx.deploy().globalLoader());
 
                 initialized = true;
             }
@@ -429,7 +427,7 @@ public class CacheContinuousQueryManager<K, V> extends GridCacheManagerAdapter<K
                 cctx.cacheId(),
                 evtType,
                 key,
-                (!internal && evtType == REMOVED && lsnr.oldValueRequired()) ? oldVal : newVal,
+                newVal,
                 lsnr.oldValueRequired() ? oldVal : null,
                 lsnr.keepBinary(),
                 partId,
@@ -482,7 +480,7 @@ public class CacheContinuousQueryManager<K, V> extends GridCacheManagerAdapter<K
                         oldVal = (CacheObject)cctx.unwrapTemporary(oldVal);
 
                     if (oldVal != null)
-                        oldVal.finishUnmarshal(cctx.cacheObjectContext(), cctx.deploy().globalLoader());
+                        oldVal.unmarshal(cctx.cacheObjectContext(), cctx.deploy().globalLoader());
 
                     initialized = true;
                 }
@@ -491,7 +489,7 @@ public class CacheContinuousQueryManager<K, V> extends GridCacheManagerAdapter<K
                     cctx.cacheId(),
                     EXPIRED,
                     key,
-                    lsnr.oldValueRequired() ? oldVal : null,
+                    null,
                     lsnr.oldValueRequired() ? oldVal : null,
                     lsnr.keepBinary(),
                     e.partition(),
@@ -528,16 +526,16 @@ public class CacheContinuousQueryManager<K, V> extends GridCacheManagerAdapter<K
         boolean autoUnsubscribe,
         boolean loc,
         final boolean keepBinary,
-        final boolean includeExpired) throws IgniteCheckedException
-    {
+        final boolean includeExpired
+    ) throws IgniteCheckedException {
         IgniteOutClosure<CacheContinuousQueryHandler> clsr;
 
         if (rmtTransFactory != null) {
             clsr = new IgniteOutClosure<CacheContinuousQueryHandler>() {
                 @Override public CacheContinuousQueryHandler apply() {
-                    return new CacheContinuousQueryHandlerV3(
+                    return new CacheContinuousQueryHandler(
                         cctx.name(),
-                        TOPIC_CACHE.topic(topicPrefix, cctx.localNodeId(), seq.getAndIncrement()),
+                        nextRoutineTopic(),
                         locTransLsnr,
                         securityAwareFilterFactory(rmtFilterFactory),
                         securityAwareTransformerFactory(rmtTransFactory),
@@ -551,9 +549,9 @@ public class CacheContinuousQueryManager<K, V> extends GridCacheManagerAdapter<K
         else if (rmtFilterFactory != null) {
             clsr = new IgniteOutClosure<CacheContinuousQueryHandler>() {
                 @Override public CacheContinuousQueryHandler apply() {
-                    return new CacheContinuousQueryHandlerV2(
+                    return new CacheContinuousQueryHandler(
                         cctx.name(),
-                        TOPIC_CACHE.topic(topicPrefix, cctx.localNodeId(), seq.getAndIncrement()),
+                        nextRoutineTopic(),
                         locLsnr,
                         securityAwareFilterFactory(rmtFilterFactory),
                         true,
@@ -571,7 +569,7 @@ public class CacheContinuousQueryManager<K, V> extends GridCacheManagerAdapter<K
 
                     return new CacheContinuousQueryHandler(
                         cctx.name(),
-                        TOPIC_CACHE.topic(topicPrefix, cctx.localNodeId(), seq.getAndIncrement()),
+                        nextRoutineTopic(),
                         locLsnr,
                         securityAwareFilter(rmtFilter),
                         true,
@@ -609,16 +607,15 @@ public class CacheContinuousQueryManager<K, V> extends GridCacheManagerAdapter<K
         final boolean loc,
         final boolean notifyExisting,
         final boolean ignoreClassNotFound,
-        final boolean sync)
-        throws IgniteCheckedException
-    {
+        final boolean sync
+    ) throws IgniteCheckedException {
         return executeQuery0(
             locLsnr,
             new IgniteOutClosure<CacheContinuousQueryHandler>() {
                 @Override public CacheContinuousQueryHandler apply() {
                     return new CacheContinuousQueryHandler(
                         cctx.name(),
-                        TOPIC_CACHE.topic(topicPrefix, cctx.localNodeId(), seq.getAndIncrement()),
+                        nextRoutineTopic(),
                         locLsnr,
                         rmtFilter,
                         true,
@@ -648,6 +645,12 @@ public class CacheContinuousQueryManager<K, V> extends GridCacheManagerAdapter<K
             if (log.isDebugEnabled())
                 log.debug("Failed to stop internal continuous query: " + e.getMessage());
         }
+    }
+
+    /** @return Ordered-notifications topic for a new routine, unique within the lifetime of this node. */
+    private Object nextRoutineTopic() {
+        return TOPIC_CACHE.topic(topicPrefix, cctx.localNodeId(),
+            cctx.kernalContext().continuous().nextRoutineTopicSequence());
     }
 
     /**
@@ -729,8 +732,8 @@ public class CacheContinuousQueryManager<K, V> extends GridCacheManagerAdapter<K
         boolean notifyExisting,
         boolean loc,
         final boolean keepBinary,
-        boolean onStart) throws IgniteCheckedException
-    {
+        boolean onStart
+    ) throws IgniteCheckedException {
         cctx.checkSecurity(SecurityPermission.CACHE_READ);
 
         int taskNameHash = !internal && cctx.kernalContext().security().enabled() ?
@@ -740,17 +743,14 @@ public class CacheContinuousQueryManager<K, V> extends GridCacheManagerAdapter<K
 
         final CacheContinuousQueryHandler hnd = clsr.apply();
 
-        boolean locOnly = cctx.isLocal() || loc;
-
         hnd.taskNameHash(taskNameHash);
         hnd.skipPrimaryCheck(skipPrimaryCheck);
         hnd.notifyExisting(notifyExisting);
         hnd.internal(internal);
         hnd.keepBinary(keepBinary);
-        hnd.localOnly(locOnly);
+        hnd.localOnly(loc);
 
-        IgnitePredicate<ClusterNode> pred = (loc || cctx.config().getCacheMode() == CacheMode.LOCAL)
-            ? F.nodeForNodeId(cctx.localNodeId())
+        IgnitePredicate<ClusterNode> pred = loc ? nodeForNodeId(cctx.localNodeId())
             : new IsAllPredicate<>(cctx.group().nodeFilter(), new AttributeNodeFilter(ATTR_CLIENT_MODE, false));
 
         assert pred != null : cctx.config();
@@ -760,13 +760,13 @@ public class CacheContinuousQueryManager<K, V> extends GridCacheManagerAdapter<K
         try {
             id = cctx.kernalContext().continuous().startRoutine(
                 hnd,
-                locOnly,
+                loc,
                 bufSize,
                 timeInterval,
                 autoUnsubscribe,
                 pred).get();
 
-            if (hnd.isQuery() && cctx.userCache() && !locOnly && !onStart)
+            if (hnd.isQuery() && cctx.userCache() && !loc && !onStart)
                 hnd.waitTopologyFuture(cctx.kernalContext());
         }
         catch (NodeStoppingException e) {
@@ -789,9 +789,7 @@ public class CacheContinuousQueryManager<K, V> extends GridCacheManagerAdapter<K
                 cctx.cacheId(),
                 true,
                 true,
-                AffinityTopologyVersion.NONE,
-                null,
-                null);
+                AffinityTopologyVersion.NONE);
 
             locLsnr.onUpdated(new Iterable<CacheEntryEvent>() {
                 @Override public Iterator<CacheEntryEvent> iterator() {
@@ -893,10 +891,10 @@ public class CacheContinuousQueryManager<K, V> extends GridCacheManagerAdapter<K
 
         GridKernalContext ctx = cctx.kernalContext();
 
-        if (ctx.security().enabled() && allNodesSupports(ctx.discovery().allNodes(), CONT_QRY_SECURITY_AWARE)) {
-            final UUID subjectId = ctx.security().securityContext().subject().id();
+        if (ctx.security().enabled()) {
+            final UUID subjId = ctx.security().securityContext().subject().id();
 
-            return f.apply(subjectId, component);
+            return f.apply(subjId, component);
         }
 
         return component;
@@ -1002,7 +1000,7 @@ public class CacheContinuousQueryManager<K, V> extends GridCacheManagerAdapter<K
                         lsnr.onRegister();
 
                         if (lsnrCnt.get() == 1) {
-                            if (grp.sharedGroup() && !cctx.isLocal())
+                            if (grp.sharedGroup())
                                 grp.addCacheWithContinuousQuery(cctx);
                         }
                     }
@@ -1041,7 +1039,7 @@ public class CacheContinuousQueryManager<K, V> extends GridCacheManagerAdapter<K
                 if ((lsnr = lsnrs.remove(id)) != null) {
                     int cnt = lsnrCnt.decrementAndGet();
 
-                    if (cctx.group().sharedGroup() && cnt == 0 && !cctx.isLocal())
+                    if (cctx.group().sharedGroup() && cnt == 0)
                         cctx.group().removeCacheWithContinuousQuery(cctx);
                 }
             }
@@ -1120,9 +1118,9 @@ public class CacheContinuousQueryManager<K, V> extends GridCacheManagerAdapter<K
                         Factory<CacheEntryEventFilter<K, V>> rmtFilterFactory = cfg.getCacheEntryEventFilterFactory();
 
                         if (rmtFilterFactory != null)
-                            hnd = new CacheContinuousQueryHandlerV2(
+                            hnd = new CacheContinuousQueryHandler(
                                 cctx.name(),
-                                TOPIC_CACHE.topic(topicPrefix, cctx.localNodeId(), seq.getAndIncrement()),
+                                nextRoutineTopic(),
                                 locLsnr,
                                 securityAwareFilterFactory(rmtFilterFactory),
                                 cfg.isOldValueRequired(),
@@ -1148,7 +1146,7 @@ public class CacheContinuousQueryManager<K, V> extends GridCacheManagerAdapter<K
 
                             hnd = new CacheContinuousQueryHandler(
                                 cctx.name(),
-                                TOPIC_CACHE.topic(topicPrefix, cctx.localNodeId(), seq.getAndIncrement()),
+                                nextRoutineTopic(),
                                 locLsnr,
                                 securityAwareFilter(jCacheFilter),
                                 cfg.isOldValueRequired(),
@@ -1432,16 +1430,8 @@ public class CacheContinuousQueryManager<K, V> extends GridCacheManagerAdapter<K
         }
 
         /** {@inheritDoc} */
-        @Override public Object getValue() {
+        @Override public Object getNewValue() {
             return val;
-        }
-
-        /** {@inheritDoc} */
-        @Override public Object unwrap(Class cls) {
-            if (cls.isAssignableFrom(getClass()))
-                return cls.cast(this);
-
-            throw new IllegalArgumentException("Unwrapping to class is not supported: " + cls);
         }
 
         /** {@inheritDoc} */

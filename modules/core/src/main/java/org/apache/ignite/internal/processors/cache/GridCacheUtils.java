@@ -26,13 +26,13 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.LongAdder;
 import javax.cache.Cache;
 import javax.cache.CacheException;
 import javax.cache.configuration.Factory;
@@ -41,6 +41,7 @@ import javax.cache.expiry.ExpiryPolicy;
 import javax.cache.integration.CacheLoader;
 import javax.cache.integration.CacheWriter;
 import javax.cache.integration.CacheWriterException;
+import javax.cache.processor.EntryProcessorException;
 import org.apache.ignite.Ignite;
 import org.apache.ignite.IgniteCache;
 import org.apache.ignite.IgniteCheckedException;
@@ -51,10 +52,12 @@ import org.apache.ignite.cache.CacheKeyConfiguration;
 import org.apache.ignite.cache.CachePartialUpdateException;
 import org.apache.ignite.cache.CacheServerNotFoundException;
 import org.apache.ignite.cache.QueryEntity;
+import org.apache.ignite.cache.affinity.AffinityFunction;
 import org.apache.ignite.cache.affinity.rendezvous.RendezvousAffinityFunction;
 import org.apache.ignite.cache.store.CacheStoreSessionListener;
 import org.apache.ignite.cluster.ClusterNode;
 import org.apache.ignite.configuration.CacheConfiguration;
+import org.apache.ignite.configuration.CacheConfigurationInternalAccessor;
 import org.apache.ignite.configuration.DataRegionConfiguration;
 import org.apache.ignite.configuration.DataStorageConfiguration;
 import org.apache.ignite.configuration.IgniteConfiguration;
@@ -64,17 +67,17 @@ import org.apache.ignite.internal.GridKernalContext;
 import org.apache.ignite.internal.IgniteClientDisconnectedCheckedException;
 import org.apache.ignite.internal.IgniteInternalFuture;
 import org.apache.ignite.internal.IgniteNodeAttributes;
+import org.apache.ignite.internal.UnregisteredBinaryTypeException;
+import org.apache.ignite.internal.UnregisteredClassException;
 import org.apache.ignite.internal.cluster.ClusterGroupEmptyCheckedException;
 import org.apache.ignite.internal.cluster.ClusterTopologyCheckedException;
 import org.apache.ignite.internal.cluster.ClusterTopologyServerNotFoundException;
 import org.apache.ignite.internal.processors.affinity.AffinityTopologyVersion;
-import org.apache.ignite.internal.processors.affinity.LocalAffinityFunction;
 import org.apache.ignite.internal.processors.cache.distributed.GridDistributedLockCancelledException;
 import org.apache.ignite.internal.processors.cache.distributed.dht.GridDhtCacheAdapter;
 import org.apache.ignite.internal.processors.cache.distributed.dht.topology.GridDhtInvalidPartitionException;
 import org.apache.ignite.internal.processors.cache.distributed.near.GridNearCacheAdapter;
 import org.apache.ignite.internal.processors.cache.distributed.near.GridNearTxLocal;
-import org.apache.ignite.internal.processors.cache.mvcc.txlog.TxLog;
 import org.apache.ignite.internal.processors.cache.persistence.metastorage.MetaStorage;
 import org.apache.ignite.internal.processors.cache.transactions.IgniteInternalTx;
 import org.apache.ignite.internal.processors.cache.transactions.IgniteTxEntry;
@@ -99,6 +102,7 @@ import org.apache.ignite.internal.util.typedef.T2;
 import org.apache.ignite.internal.util.typedef.X;
 import org.apache.ignite.internal.util.typedef.internal.A;
 import org.apache.ignite.internal.util.typedef.internal.CU;
+import org.apache.ignite.internal.util.typedef.internal.S;
 import org.apache.ignite.internal.util.typedef.internal.U;
 import org.apache.ignite.lang.IgniteBiInClosure;
 import org.apache.ignite.lang.IgniteClosure;
@@ -107,7 +111,6 @@ import org.apache.ignite.lang.IgnitePredicate;
 import org.apache.ignite.lang.IgniteReducer;
 import org.apache.ignite.lifecycle.LifecycleAware;
 import org.apache.ignite.marshaller.jdk.JdkMarshaller;
-import org.apache.ignite.plugin.CachePluginConfiguration;
 import org.apache.ignite.plugin.security.SecurityException;
 import org.apache.ignite.spi.encryption.EncryptionSpi;
 import org.apache.ignite.transactions.Transaction;
@@ -119,22 +122,17 @@ import org.jetbrains.annotations.Nullable;
 
 import static java.util.Objects.nonNull;
 import static org.apache.ignite.IgniteSystemProperties.IGNITE_SKIP_CONFIGURATION_CONSISTENCY_CHECK;
-import static org.apache.ignite.cache.CacheMode.LOCAL;
 import static org.apache.ignite.cache.CacheMode.PARTITIONED;
 import static org.apache.ignite.cache.CacheMode.REPLICATED;
 import static org.apache.ignite.cache.CacheRebalanceMode.ASYNC;
 import static org.apache.ignite.cache.CacheWriteSynchronizationMode.PRIMARY_SYNC;
 import static org.apache.ignite.configuration.CacheConfiguration.DFLT_CACHE_MODE;
-import static org.apache.ignite.internal.GridTopic.TOPIC_REPLICATION;
 import static org.apache.ignite.internal.processors.cache.GridCacheOperation.READ;
 
 /**
  * Cache utility methods.
  */
 public class GridCacheUtils {
-    /** Cheat cache ID for debugging and benchmarking purposes. */
-    public static final int cheatCacheId;
-
     /** @see IgniteSystemProperties#IGNITE_TTL_EXPIRE_BATCH_SIZE */
     public static final int DFLT_TTL_EXPIRE_BATCH_SIZE = 5;
 
@@ -145,36 +143,15 @@ public class GridCacheUtils {
     /** */
     public static final int UNDEFINED_CACHE_ID = 0;
 
-    /*
-     *
-     */
-    static {
-        String cheatCache = System.getProperty("CHEAT_CACHE");
-
-        if (cheatCache != null) {
-            cheatCacheId = cheatCache.hashCode();
-
-            if (cheatCacheId == 0)
-                throw new RuntimeException();
-
-            System.out.println(">>> Cheat cache ID [id=" + cheatCacheId + ", name=" + cheatCache + ']');
-        }
-        else
-            cheatCacheId = 0;
-    }
-
     /**
-     * Quickly checks if passed in cache ID is a "cheat cache ID" set by -DCHEAT_CACHE=user_cache_name
-     * and resolved in static block above.
+     * Checks whether the separate lock wait timeout expires before the transaction timeout.
      *
-     * FOR DEBUGGING AND TESTING PURPOSES!
-     *
-     * @param id Cache ID to check.
-     * @return {@code True} if this is cheat cache ID.
+     * @param waitTimeout Lock wait timeout. {@code 0} means that there is no separate lock wait timeout.
+     * @param timeout Transaction timeout. {@code 0} means that the transaction timeout is infinite.
+     * @return {@code True} if the separate lock wait timeout expires before the transaction timeout.
      */
-    @Deprecated
-    public static boolean cheatCache(int id) {
-        return cheatCacheId != 0 && id == cheatCacheId;
+    public static boolean isWaitTimeoutExpiresFirst(long waitTimeout, long timeout) {
+        return timeout >= 0 && waitTimeout != 0 && (timeout == 0 || timeout > waitTimeout);
     }
 
     /** System cache name. */
@@ -187,7 +164,6 @@ public class GridCacheUtils {
     public static final String[] RESERVED_NAMES = new String[] {
         UTILITY_CACHE_NAME,
         MetaStorage.METASTORAGE_CACHE_NAME,
-        TxLog.TX_LOG_CACHE_NAME,
     };
 
     /** */
@@ -236,31 +212,21 @@ public class GridCacheUtils {
     public static final long EXPIRE_TIME_CALCULATE = -1L;
 
     /** Empty predicate array. */
-    private static final IgnitePredicate[] EMPTY = new IgnitePredicate[0];
+    private static final IgnitePredicate<?>[] EMPTY = new IgnitePredicate[0];
 
     /** Default transaction config. */
     private static final TransactionConfiguration DEFAULT_TX_CFG = new TransactionConfiguration();
 
     /** Empty predicate array. */
-    private static final IgnitePredicate[] EMPTY_FILTER = new IgnitePredicate[0];
-
-    /** Empty predicate array. */
     private static final CacheEntryPredicate[] EMPTY_FILTER0 = new CacheEntryPredicate[0];
 
     /** */
-    private static final CacheEntryPredicate ALWAYS_FALSE0 = new CacheEntrySerializablePredicate(
-        new CacheEntryPredicateAdapter() {
-            @Override public boolean apply(GridCacheEntryEx e) {
-                return false;
-            }
-        }
-    );
-
-    /** */
-    private static final CacheEntryPredicate[] ALWAYS_FALSE0_ARR = new CacheEntryPredicate[] {ALWAYS_FALSE0};
+    private static final CacheEntryPredicate[] ALWAYS_FALSE0_ARR = new CacheEntryPredicate[] {
+        new CacheEntryPredicateAdapter(CacheEntryPredicateType.ALWAYS_FALSE)
+    };
 
     /** Read filter. */
-    public static final IgnitePredicate READ_FILTER = new P1<IgniteTxEntry>() {
+    public static final IgnitePredicate<IgniteTxEntry> READ_FILTER = new P1<IgniteTxEntry>() {
         @Override public boolean apply(IgniteTxEntry e) {
             return e.op() == READ;
         }
@@ -271,7 +237,7 @@ public class GridCacheUtils {
     };
 
     /** Read filter. */
-    public static final IgnitePredicate READ_FILTER_NEAR = new P1<IgniteTxEntry>() {
+    public static final IgnitePredicate<IgniteTxEntry> READ_FILTER_NEAR = new P1<IgniteTxEntry>() {
         @Override public boolean apply(IgniteTxEntry e) {
             return e.op() == READ && e.context().isNear();
         }
@@ -282,7 +248,7 @@ public class GridCacheUtils {
     };
 
     /** Read filter. */
-    public static final IgnitePredicate READ_FILTER_COLOCATED = new P1<IgniteTxEntry>() {
+    public static final IgnitePredicate<IgniteTxEntry> READ_FILTER_COLOCATED = new P1<IgniteTxEntry>() {
         @Override public boolean apply(IgniteTxEntry e) {
             return e.op() == READ && !e.context().isNear();
         }
@@ -293,7 +259,7 @@ public class GridCacheUtils {
     };
 
     /** Write filter. */
-    public static final IgnitePredicate WRITE_FILTER = new P1<IgniteTxEntry>() {
+    public static final IgnitePredicate<IgniteTxEntry> WRITE_FILTER = new P1<IgniteTxEntry>() {
         @Override public boolean apply(IgniteTxEntry e) {
             return e.op() != READ;
         }
@@ -304,7 +270,7 @@ public class GridCacheUtils {
     };
 
     /** Write filter. */
-    public static final IgnitePredicate WRITE_FILTER_NEAR = new P1<IgniteTxEntry>() {
+    public static final IgnitePredicate<IgniteTxEntry> WRITE_FILTER_NEAR = new P1<IgniteTxEntry>() {
         @Override public boolean apply(IgniteTxEntry e) {
             return e.op() != READ && e.context().isNear();
         }
@@ -315,7 +281,7 @@ public class GridCacheUtils {
     };
 
     /** Write filter. */
-    public static final IgnitePredicate WRITE_FILTER_COLOCATED = new P1<IgniteTxEntry>() {
+    public static final IgnitePredicate<IgniteTxEntry> WRITE_FILTER_COLOCATED = new P1<IgniteTxEntry>() {
         @Override public boolean apply(IgniteTxEntry e) {
             return e.op() != READ && !e.context().isNear();
         }
@@ -326,36 +292,13 @@ public class GridCacheUtils {
     };
 
     /** Write filter. */
-    public static final IgnitePredicate FILTER_NEAR_CACHE_ENTRY = new P1<IgniteTxEntry>() {
+    public static final IgnitePredicate<IgniteTxEntry> FILTER_NEAR_CACHE_ENTRY = new P1<IgniteTxEntry>() {
         @Override public boolean apply(IgniteTxEntry e) {
             return e.context().isNear();
         }
 
         @Override public String toString() {
             return "FILTER_NEAR_CACHE_ENTRY";
-        }
-    };
-
-    /** Transaction entry to key. */
-    private static final IgniteClosure tx2key = new C1<IgniteTxEntry, Object>() {
-        @Override public Object apply(IgniteTxEntry e) {
-            return e.key();
-        }
-
-        @Override public String toString() {
-            return "Cache transaction entry to key converter.";
-        }
-    };
-
-    /** Transaction entry to key. */
-    private static final IgniteClosure txCol2key = new C1<Collection<IgniteTxEntry>, Collection<Object>>() {
-        @SuppressWarnings( {"unchecked"})
-        @Override public Collection<Object> apply(Collection<IgniteTxEntry> e) {
-            return F.viewReadOnly(e, tx2key);
-        }
-
-        @Override public String toString() {
-            return "Cache transaction entry collection to key collection converter.";
         }
     };
 
@@ -367,13 +310,6 @@ public class GridCacheUtils {
 
         @Override public String toString() {
             return "Transaction to XID version converter.";
-        }
-    };
-
-    /** Converts tx entry to entry. */
-    private static final IgniteClosure tx2entry = new C1<IgniteTxEntry, GridCacheEntryEx>() {
-        @Override public GridCacheEntryEx apply(IgniteTxEntry e) {
-            return e.cached();
         }
     };
 
@@ -496,9 +432,6 @@ public class GridCacheUtils {
      */
     @SuppressWarnings("SimplifiableIfStatement")
     public static boolean isNearEnabled(CacheConfiguration cfg) {
-        if (cfg.getCacheMode() == LOCAL)
-            return false;
-
         return cfg.getNearConfiguration() != null;
     }
 
@@ -521,7 +454,7 @@ public class GridCacheUtils {
      * @return Empty filter.
      */
     public static <K, V> IgnitePredicate<Cache.Entry<K, V>>[] empty() {
-        return (IgnitePredicate<Cache.Entry<K, V>>[])EMPTY_FILTER;
+        return (IgnitePredicate<Cache.Entry<K, V>>[])EMPTY;
     }
 
     /**
@@ -601,30 +534,6 @@ public class GridCacheUtils {
     }
 
     /**
-     * @return Long reducer.
-     */
-    public static IgniteReducer<Long, Long> longReducer() {
-        return new IgniteReducer<Long, Long>() {
-            private final LongAdder res = new LongAdder();
-
-            @Override public boolean collect(Long l) {
-                if (l != null)
-                    res.add(l);
-
-                return true;
-            }
-
-            @Override public Long reduce() {
-                return res.sum();
-            }
-
-            @Override public String toString() {
-                return "Long reducer: " + res;
-            }
-        };
-    }
-
-    /**
      * Gets reducer that aggregates maps into one.
      *
      * @param size Predicted size of the resulting map to avoid resizings.
@@ -649,7 +558,7 @@ public class GridCacheUtils {
 
             /** {@inheritDoc} */
             @Override public String toString() {
-                return "Map reducer: " + ret;
+                return S.toString("Map Reducer", "reducedEntries", ret);
             }
         };
     }
@@ -682,7 +591,7 @@ public class GridCacheUtils {
 
             /** {@inheritDoc} */
             @Override public synchronized String toString() {
-                return "Collection reducer: " + ret;
+                return S.toString("Collection Reducer", "reducedElements", ret);
             }
         };
     }
@@ -786,7 +695,7 @@ public class GridCacheUtils {
         throws IgniteCheckedException {
         assert ctx != null;
 
-        return marshal(ctx.shared(), ctx.deploymentEnabled(), obj);
+        return marshal(ctx.shared(), false, obj);
     }
 
     /**
@@ -897,16 +806,6 @@ public class GridCacheUtils {
     }
 
     /**
-     * @param ctx Shared cache context.
-     */
-    public static <K, V> void unwindEvicts(GridCacheSharedContext<K, V> ctx) {
-        assert ctx != null;
-
-        for (GridCacheContext<K, V> cacheCtx : ctx.cacheContexts())
-            unwindEvicts(cacheCtx);
-    }
-
-    /**
      * @param asc {@code True} for ascending.
      * @return Descending order comparator.
      */
@@ -944,25 +843,6 @@ public class GridCacheUtils {
      */
     @Nullable public static String unmask(String cacheName) {
         return DEFAULT_MASK_NAME.equals(cacheName) ? null : cacheName;
-    }
-
-    /**
-     * Get topic to which replication requests are sent.
-     *
-     * @return Topic to which replication requests are sent.
-     */
-    public static String replicationTopicSend() {
-        return TOPIC_REPLICATION.toString();
-    }
-
-    /**
-     * Get topic to which replication responses are sent.
-     *
-     * @param cacheName Cache name.
-     * @return Topic to which replication responses are sent.
-     */
-    public static String replicationTopicReceive(String cacheName) {
-        return TOPIC_REPLICATION + "-" + mask(cacheName);
     }
 
     /**
@@ -1009,7 +889,7 @@ public class GridCacheUtils {
         assert attrName != null;
         assert attrMsg != null;
 
-        if (!F.eq(locVal, rmtVal))
+        if (!Objects.equals(locVal, rmtVal))
             throwIgniteCheckedException(log, fail,
                 attrMsg + " mismatch [" +
                     "cacheName=" + cfgName + ", " +
@@ -1036,24 +916,31 @@ public class GridCacheUtils {
         Object val1,
         Object val2,
         boolean fail) throws IgniteCheckedException {
-        if (F.eq(val1, val2))
+        if (F.isArray(val1) || F.isArray(val2)) {
+            if (F.compareArrays(val1, val2) == 0)
+                return;
+        }
+        else if (Objects.equals(val1, val2))
             return;
+
+        Object val1Str = F.isArray(val1) ? S.arrayToString(val1) : val1;
+        Object val2Str = F.isArray(val2) ? S.arrayToString(val2) : val2;
 
         if (fail) {
             throw new IgniteCheckedException(attrMsg + " mismatch for caches related to the same group " +
                 "[groupName=" + cfg1.getGroupName() +
                 ", existingCache=" + cfg1.getName() +
-                ", existing" + capitalize(attrName) + "=" + val1 +
+                ", existing" + capitalize(attrName) + "=" + val1Str +
                 ", startingCache=" + cfg2.getName() +
-                ", starting" + capitalize(attrName) + "=" + val2 + ']');
+                ", starting" + capitalize(attrName) + "=" + val2Str + ']');
         }
         else {
             U.warn(log, attrMsg + " mismatch for caches related to the same group " +
                 "[groupName=" + cfg1.getGroupName() +
                 ", existingCache=" + cfg1.getName() +
-                ", existing" + capitalize(attrName) + "=" + val1 +
+                ", existing" + capitalize(attrName) + "=" + val1Str +
                 ", startingCache=" + cfg2.getName() +
-                ", starting" + capitalize(attrName) + "=" + val2 + ']');
+                ", starting" + capitalize(attrName) + "=" + val2Str + ']');
         }
     }
 
@@ -1107,6 +994,22 @@ public class GridCacheUtils {
         assert cacheName != null;
 
         return grpName != null ? CU.cacheId(grpName) : CU.cacheId(cacheName);
+    }
+
+    /**
+     * @param ccfg Cache configuration.
+     * @return Group ID.
+     */
+    public static int cacheGroupId(CacheConfiguration<?, ?> ccfg) {
+        return CU.cacheId(cacheOrGroupName(ccfg));
+    }
+
+    /**
+     * @param ccfg Cache configuration.
+     * @return Group name if it is specified, otherwise cache name.
+     */
+    public static String cacheOrGroupName(CacheConfiguration<?, ?> ccfg) {
+        return ccfg.getGroupName() == null ? ccfg.getName() : ccfg.getGroupName();
     }
 
     /**
@@ -1273,50 +1176,12 @@ public class GridCacheUtils {
     }
 
     /**
-     * @param cfg Cache configuration.
-     * @param cl Type of cache plugin configuration.
-     * @return Cache plugin configuration by type from cache configuration or <code>null</code>.
-     */
-    public static <C extends CachePluginConfiguration> C cachePluginConfiguration(
-        CacheConfiguration cfg, Class<C> cl) {
-        if (cfg.getPluginConfigurations() != null) {
-            for (CachePluginConfiguration pluginCfg : cfg.getPluginConfigurations()) {
-                if (pluginCfg.getClass() == cl)
-                    return (C)pluginCfg;
-            }
-        }
-
-        return null;
-    }
-
-    /**
-     * @param cfg Config.
-     * @param cls Class.
-     * @return Not <code>null</code> list.
-     */
-    public static <T extends CachePluginConfiguration> List<T> cachePluginConfigurations(IgniteConfiguration cfg,
-        Class<T> cls) {
-        List<T> res = new ArrayList<>();
-
-        if (cfg.getCacheConfiguration() != null) {
-            for (CacheConfiguration ccfg : cfg.getCacheConfiguration()) {
-                for (CachePluginConfiguration pluginCcfg : ccfg.getPluginConfigurations()) {
-                    if (cls == pluginCcfg.getClass())
-                        res.add((T)pluginCcfg);
-                }
-            }
-        }
-
-        return res;
-    }
-
-    /**
      * @param node Node.
      * @param filter Node filter.
      * @return {@code True} if node is not client node and pass given filter.
      */
     public static boolean affinityNode(ClusterNode node, IgnitePredicate<ClusterNode> filter) {
-        return !node.isDaemon() && !node.isClient() && filter.apply(node);
+        return !node.isClient() && filter.apply(node);
     }
 
     /**
@@ -1481,9 +1346,9 @@ public class GridCacheUtils {
 
         Map<UUID, Collection<ClusterNode>> neighbors = new HashMap<>(topSnapshot.size(), 1.0f);
 
-        for (Collection<ClusterNode> group : macMap.values())
-            for (ClusterNode node : group)
-                neighbors.put(node.id(), group);
+        for (Collection<ClusterNode> grp : macMap.values())
+            for (ClusterNode node : grp)
+                neighbors.put(node.id(), grp);
 
         return neighbors;
     }
@@ -1523,6 +1388,14 @@ public class GridCacheUtils {
      */
     public static void validateCacheName(String name) throws IllegalArgumentException {
         A.ensure(name != null && !name.isEmpty(), "Cache name must not be null or empty.");
+    }
+
+    /**
+     * @param grpName Cache group name, {@code null} if the cache does not belong to a group.
+     * @throws IllegalArgumentException In case the name is not valid.
+     */
+    public static void validateCacheGroupName(@Nullable String grpName) throws IllegalArgumentException {
+        A.ensure(grpName == null || !grpName.isEmpty(), "Cache group name must not be empty.");
     }
 
     /**
@@ -1656,27 +1529,27 @@ public class GridCacheUtils {
         IgniteLogger log,
         boolean fail
     ) throws IgniteCheckedException {
-        Map<String, String> rmtAffinityKeys = CU.validateKeyConfigiration(groupName, cacheName, rmtCacheKeyCfgs, log, fail);
+        Map<String, String> rmtAffKeys = CU.validateKeyConfigiration(groupName, cacheName, rmtCacheKeyCfgs, log, fail);
 
-        Map<String, String> locAffinityKey = CU.validateKeyConfigiration(groupName, cacheName, locCacheKeyCfgs, log, fail);
+        Map<String, String> locAffKey = CU.validateKeyConfigiration(groupName, cacheName, locCacheKeyCfgs, log, fail);
 
-        if (rmtAffinityKeys.size() != locAffinityKey.size()) {
+        if (rmtAffKeys.size() != locAffKey.size()) {
             throwIgniteCheckedException(log, fail, "Affinity key configuration mismatch" +
                 "[" +
                 (groupName != null ? "cacheGroup=" + groupName + ", " : "") +
                 "cacheName=" + cacheName + ", " +
-                "remote keyConfiguration.length=" + rmtAffinityKeys.size() + ", " +
-                "local keyConfiguration.length=" + locAffinityKey.size() +
+                "remote keyConfiguration.length=" + rmtAffKeys.size() + ", " +
+                "local keyConfiguration.length=" + locAffKey.size() +
                 (rmtNodeId != null ? ", rmtNodeId=" + rmtNodeId : "") +
                 ']');
         }
 
-        for (Map.Entry<String, String> rmtAffinityKey : rmtAffinityKeys.entrySet()) {
-            String rmtTypeName = rmtAffinityKey.getKey();
+        for (Map.Entry<String, String> rmtAffKey : rmtAffKeys.entrySet()) {
+            String rmtTypeName = rmtAffKey.getKey();
 
-            String rmtFieldName = rmtAffinityKey.getValue();
+            String rmtFieldName = rmtAffKey.getValue();
 
-            String locFieldName = locAffinityKey.get(rmtTypeName);
+            String locFieldName = locAffKey.get(rmtTypeName);
 
             if (!rmtFieldName.equals(locFieldName)) {
                 throwIgniteCheckedException(log, fail, "Affinity key configuration mismatch [" +
@@ -1692,13 +1565,42 @@ public class GridCacheUtils {
     }
 
     /**
+     * @return Default affinity function.
+     */
+    public static AffinityFunction createDefaultAffinity() {
+        return new RendezvousAffinityFunction();
+    }
+
+    /**
+     * @param parts Total number of partitions.
+     * @return Default affinity function with predefined parameters.
+     */
+    public static AffinityFunction createDefaultAffinity(int parts) {
+        return createDefaultAffinity(false, parts);
+    }
+
+    /**
+     * @param exclNeighbors {@code True} if nodes residing on the same host may not act as backups of each other.
+     * @param parts Total number of partitions.
+     * @return Default affinity function with predefined parametrers.
+     */
+    public static AffinityFunction createDefaultAffinity(boolean exclNeighbors, int parts) {
+        return new RendezvousAffinityFunction(exclNeighbors, parts);
+    }
+
+    /**
+     * @param log Logger.
      * @param cfg Initializes cache configuration with proper defaults.
      * @param cacheObjCtx Cache object context.
+     * @param recoveryMode Value of {@link GridKernalContext#recoveryMode()}.
      * @throws IgniteCheckedException If configuration is not valid.
      */
-    public static void initializeConfigDefaults(IgniteLogger log, CacheConfiguration cfg,
-        CacheObjectContext cacheObjCtx)
-        throws IgniteCheckedException {
+    public static void initializeConfigDefaults(
+        IgniteLogger log,
+        CacheConfiguration cfg,
+        CacheObjectContext cacheObjCtx,
+        boolean recoveryMode
+    ) throws IgniteCheckedException {
         if (cfg.getCacheMode() == null)
             cfg.setCacheMode(DFLT_CACHE_MODE);
 
@@ -1706,27 +1608,12 @@ public class GridCacheUtils {
             cfg.setNodeFilter(CacheConfiguration.ALL_NODES);
 
         if (cfg.getAffinity() == null) {
-            if (cfg.getCacheMode() == PARTITIONED) {
-                RendezvousAffinityFunction aff = new RendezvousAffinityFunction();
-
-                cfg.setAffinity(aff);
-            }
-            else if (cfg.getCacheMode() == REPLICATED) {
-                RendezvousAffinityFunction aff = new RendezvousAffinityFunction(false, 512);
-
-                cfg.setAffinity(aff);
+            if (cfg.getCacheMode() == PARTITIONED)
+                cfg.setAffinity(createDefaultAffinity());
+            else {
+                cfg.setAffinity(createDefaultAffinity(512));
 
                 cfg.setBackups(Integer.MAX_VALUE);
-            }
-            else
-                cfg.setAffinity(new LocalAffinityFunction());
-        }
-        else {
-            if (cfg.getCacheMode() == LOCAL && !(cfg.getAffinity() instanceof LocalAffinityFunction)) {
-                cfg.setAffinity(new LocalAffinityFunction());
-
-                U.warn(log, "AffinityFunction configuration parameter will be ignored for local cache" +
-                    " [cacheName=" + U.maskName(cfg.getName()) + ']');
             }
         }
 
@@ -1771,8 +1658,10 @@ public class GridCacheUtils {
 
         Collection<QueryEntity> entities = cfg.getQueryEntities();
 
-        if (!F.isEmpty(entities))
-            cfg.clearQueryEntities().setQueryEntities(QueryUtils.normalizeQueryEntities(entities, cfg));
+        if (!F.isEmpty(entities)) {
+            CacheConfigurationInternalAccessor.replaceQueryEntities(
+                cfg, QueryUtils.normalizeQueryEntities(recoveryMode, entities, cfg));
+        }
     }
 
     /**
@@ -1805,7 +1694,7 @@ public class GridCacheUtils {
         boolean readThrough,
         boolean skipVals
     ) {
-        if (cctx.mvccEnabled() || !readThrough || skipVals ||
+        if (!readThrough || skipVals ||
             (key != null && !cctx.affinity().backupsByKey(key, topVer).contains(cctx.localNode())))
             return null;
 
@@ -1918,6 +1807,27 @@ public class GridCacheUtils {
     }
 
     /**
+     * Finds data region by name.
+     *
+     * @param dsCfg Data storage configuration.
+     * @param drName Data region name.
+     *
+     * @return Found data region.
+     */
+    @Nullable public static DataRegionConfiguration findDataRegion(DataStorageConfiguration dsCfg, String drName) {
+        if (dsCfg.getDataRegionConfigurations() == null || drName == null)
+            return dsCfg.getDefaultDataRegionConfiguration();
+
+        if (dsCfg.getDefaultDataRegionConfiguration().getName().equals(drName))
+            return dsCfg.getDefaultDataRegionConfiguration();
+
+        return Arrays.stream(dsCfg.getDataRegionConfigurations())
+            .filter(drCfg -> drCfg.getName().equals(drName))
+            .findFirst()
+            .orElse(null);
+    }
+
+    /**
      * @param nodes Nodes to check.
      * @param marshaller JdkMarshaller
      * @param clsLdr Class loader.
@@ -1947,6 +1857,58 @@ public class GridCacheUtils {
         }
 
         return null;
+    }
+
+    /**
+     * Finds and returns a data region configuration with the specified name.
+     *
+     * @param dsCfg Data storage configuration.
+     * @param name Name of data region configuration to find.
+     * @return Data region configuration with the specified name
+     *          or {@code null} if the given data storage configuration does not contain such data region.
+     *          If the {@code name} of required data region is {@code null}, the default data region is returned.
+     */
+    @Nullable public static DataRegionConfiguration findDataRegionConfiguration(
+        @Nullable DataStorageConfiguration dsCfg,
+        @Nullable String name
+    ) {
+        if (dsCfg == null)
+            return null;
+
+        if (name == null || dsCfg.getDefaultDataRegionConfiguration().getName().equals(name))
+            return dsCfg.getDefaultDataRegionConfiguration();
+
+        DataRegionConfiguration[] regions = dsCfg.getDataRegionConfigurations();
+
+        if (regions == null)
+            return null;
+
+        for (int i = 0; i < regions.length; ++i) {
+            if (regions[i].getName().equals(name))
+                return regions[i];
+        }
+
+        return null;
+    }
+
+    /**
+     * Finds and returns a data region configuration with the specified name that is configured on remote node.
+     *
+     * @param node Remote node.
+     * @param marshaller JDK marshaller that is used in order to extract data storage configuration.
+     * @param clsLdr Classloader  that is used in order to extract data storage configuration.
+     * @param name Name of data region configuration to find.
+     * @return Data region configuration with the specified name
+     *          or {@code null} if the given data storage configuration does not contain such data region.
+     *          If the {@code name} of required data region is {@code null}, the default data region is returned.
+     */
+    @Nullable public static DataRegionConfiguration findRemoteDataRegionConfiguration(
+        ClusterNode node,
+        JdkMarshaller marshaller,
+        ClassLoader clsLdr,
+        @Nullable String name
+    ) {
+        return findDataRegionConfiguration(extractDataStorage(node, marshaller, clsLdr), name);
     }
 
     /**
@@ -2000,6 +1962,50 @@ public class GridCacheUtils {
     }
 
     /**
+     * @param cfg Ignite configuration.
+     * @return {@code true} if CDC enabled.
+     */
+    public static boolean isCdcEnabled(IgniteConfiguration cfg) {
+        DataStorageConfiguration dsCfg = cfg.getDataStorageConfiguration();
+
+        if (dsCfg == null)
+            return false;
+
+        DataRegionConfiguration dfltReg = dsCfg.getDefaultDataRegionConfiguration();
+
+        if (dfltReg != null && dfltReg.isCdcEnabled())
+            return true;
+
+        DataRegionConfiguration[] regCfgs = dsCfg.getDataRegionConfigurations();
+
+        if (regCfgs == null)
+            return false;
+
+        for (DataRegionConfiguration regCfg : regCfgs) {
+            if (regCfg.isCdcEnabled())
+                return true;
+        }
+
+        return false;
+    }
+
+    /**
+     * Checks whether given cache configuration should be persisted.
+     *
+     * @param cacheCfg Cache config.
+     * @return {@code True} if cache configuration should be persisted, {@code false} in other case.
+     */
+    public static boolean storeCacheConfig(GridCacheSharedContext<?, ?> cctx, CacheConfiguration<?, ?> cacheCfg) {
+        if (cctx.kernalContext().clientNode())
+            return false;
+
+        DataRegionConfiguration drCfg =
+            findDataRegion(cctx.gridConfig().getDataStorageConfiguration(), cacheCfg.getDataRegionName());
+
+        return drCfg != null && (drCfg.isPersistenceEnabled() || drCfg.isCdcEnabled());
+    }
+
+    /**
      * @param pageSize Page size.
      * @param encSpi Encryption spi.
      * @return Page size without encryption overhead.
@@ -2019,25 +2025,6 @@ public class GridCacheUtils {
      * @param cacheIds Cache ids.
      * @return First partitioned cache or {@code null} in case no partitioned cache ids are in list.
      */
-    public static GridCacheContext<?, ?> firstPartitioned(GridCacheSharedContext<?, ?> sctx, int[] cacheIds) {
-        for (int i = 0; i < cacheIds.length; i++) {
-            GridCacheContext<?, ?> cctx = sctx.cacheContext(cacheIds[i]);
-
-            if (cctx == null)
-                throw new CacheException("Failed to find cache.");
-
-            if (!cctx.isLocal() && !cctx.isReplicated())
-                return cctx;
-        }
-
-        return null;
-    }
-
-    /**
-     * @param sctx Shared context.
-     * @param cacheIds Cache ids.
-     * @return First partitioned cache or {@code null} in case no partitioned cache ids are in list.
-     */
     public static GridCacheContext<?, ?> firstPartitioned(GridCacheSharedContext<?, ?> sctx, Iterable<Integer> cacheIds) {
         for (Integer i : cacheIds) {
             GridCacheContext<?, ?> cctx = sctx.cacheContext(i);
@@ -2045,7 +2032,7 @@ public class GridCacheUtils {
             if (cctx == null)
                 throw new CacheException("Failed to find cache.");
 
-            if (!cctx.isLocal() && !cctx.isReplicated())
+            if (!cctx.isReplicated())
                 return cctx;
         }
 
@@ -2090,8 +2077,11 @@ public class GridCacheUtils {
         boolean isSqlEscape,
         int qryParallelism
     ) {
-        return new CacheConfiguration<>(oldCfg)
-                .setQueryEntities(entities)
+        CacheConfiguration<K, V> newCfg = new CacheConfiguration<>(oldCfg);
+
+        CacheConfigurationInternalAccessor.replaceQueryEntities(newCfg, entities);
+
+        return newCfg
                 .setSqlSchema(sqlSchema)
                 .setSqlEscapeAll(isSqlEscape)
                 .setQueryParallelism(qryParallelism);
@@ -2131,6 +2121,42 @@ public class GridCacheUtils {
         }
 
         return strategies;
+    }
+
+    /**
+     * @param cfg Ignite configuration.
+     * @return Type name to affinity key field name mapping.
+     */
+    public static Map<String, String> affinityFields(@Nullable IgniteConfiguration cfg) {
+        Map<String, String> affFields = new HashMap<>();
+
+        if (cfg == null || F.isEmpty(cfg.getCacheKeyConfiguration()))
+            return affFields;
+
+        for (CacheKeyConfiguration keyCfg : cfg.getCacheKeyConfiguration())
+            affFields.put(keyCfg.getTypeName(), keyCfg.getAffinityKeyFieldName());
+
+        return affFields;
+    }
+
+    /**
+     * Prepares an entry processor error so it can be stored in a {@link CacheInvokeResult} and rethrown
+     * as-is by {@link CacheInvokeResult#get()}: an {@link UnregisteredClassException} or
+     * {@link UnregisteredBinaryTypeException} (which must propagate unwrapped) and an existing
+     * {@link EntryProcessorException} are returned unchanged; any other error is wrapped in an
+     * {@link EntryProcessorException}.
+     *
+     * @param err Error thrown by the entry processor.
+     * @return Prepared error to store in the cache invoke result.
+     */
+    public static Throwable prepareEntryProcessorError(Throwable err) {
+        if (err instanceof UnregisteredClassException || err instanceof UnregisteredBinaryTypeException)
+            return err;
+
+        if (err instanceof EntryProcessorException)
+            return err;
+
+        return new EntryProcessorException(err);
     }
 
     /**

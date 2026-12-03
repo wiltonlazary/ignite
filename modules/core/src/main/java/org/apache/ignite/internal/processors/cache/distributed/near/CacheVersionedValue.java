@@ -17,45 +17,42 @@
 
 package org.apache.ignite.internal.processors.cache.distributed.near;
 
-import java.nio.ByteBuffer;
-import org.apache.ignite.IgniteCheckedException;
+import org.apache.ignite.internal.Order;
 import org.apache.ignite.internal.processors.cache.CacheObject;
-import org.apache.ignite.internal.processors.cache.CacheObjectContext;
-import org.apache.ignite.internal.processors.cache.GridCacheContext;
 import org.apache.ignite.internal.processors.cache.version.GridCacheVersion;
 import org.apache.ignite.internal.util.tostring.GridToStringInclude;
 import org.apache.ignite.internal.util.typedef.internal.S;
-import org.apache.ignite.plugin.extensions.communication.Message;
-import org.apache.ignite.plugin.extensions.communication.MessageReader;
-import org.apache.ignite.plugin.extensions.communication.MessageWriter;
+import org.apache.ignite.plugin.extensions.communication.AbstractMessage;
+import org.apache.ignite.plugin.extensions.communication.CacheIdAware;
 
 /**
  * Cache object and version.
  */
-public class CacheVersionedValue implements Message {
-    /** */
-    private static final long serialVersionUID = 0L;
-
+public class CacheVersionedValue extends AbstractMessage implements CacheIdAware {
     /** Value. */
+    @Order(0)
     @GridToStringInclude
-    private CacheObject val;
+    CacheObject val;
 
     /** Cache version. */
+    @Order(1)
     @GridToStringInclude
-    private GridCacheVersion ver;
+    GridCacheVersion ver;
+    
+    /** */
+    @Order(2)
+    int cacheId;
 
     /** */
     public CacheVersionedValue() {
         // No-op.
     }
 
-    /**
-     * @param val Cache value.
-     * @param ver Cache version.
-     */
-    public CacheVersionedValue(CacheObject val, GridCacheVersion ver) {
+    /** */
+    public CacheVersionedValue(CacheObject val, GridCacheVersion ver, int cacheId) {
         this.val = val;
         this.ver = ver;
+        this.cacheId = cacheId;
     }
 
     /**
@@ -72,106 +69,14 @@ public class CacheVersionedValue implements Message {
         return val;
     }
 
-    /**
-     * This method is called before the whole message is sent
-     * and is responsible for pre-marshalling state.
-     *
-     * @param ctx Cache object context.
-     * @throws IgniteCheckedException If failed.
-     */
-    public void prepareMarshal(CacheObjectContext ctx) throws IgniteCheckedException {
-        if (val != null)
-            val.prepareMarshal(ctx);
-    }
-
-    /**
-     * This method is called after the whole message is received
-     * and is responsible for unmarshalling state.
-     *
-     * @param ctx Context.
-     * @param ldr Class loader.
-     * @throws IgniteCheckedException If failed.
-     */
-    public void finishUnmarshal(GridCacheContext ctx, ClassLoader ldr) throws IgniteCheckedException {
-        if (val != null)
-            val.finishUnmarshal(ctx.cacheObjectContext(), ldr);
-    }
-
-    /** {@inheritDoc} */
-    @Override public void onAckReceived() {
-        // No-op.
-    }
-
-    /** {@inheritDoc} */
-    @Override public boolean writeTo(ByteBuffer buf, MessageWriter writer) {
-        writer.setBuffer(buf);
-
-        if (!writer.isHeaderWritten()) {
-            if (!writer.writeHeader(directType(), fieldsCount()))
-                return false;
-
-            writer.onHeaderWritten();
-        }
-
-        switch (writer.state()) {
-            case 0:
-                if (!writer.writeMessage("val", val))
-                    return false;
-
-                writer.incrementState();
-
-            case 1:
-                if (!writer.writeMessage("ver", ver))
-                    return false;
-
-                writer.incrementState();
-
-        }
-
-        return true;
-    }
-
-    /** {@inheritDoc} */
-    @Override public boolean readFrom(ByteBuffer buf, MessageReader reader) {
-        reader.setBuffer(buf);
-
-        if (!reader.beforeMessageRead())
-            return false;
-
-        switch (reader.state()) {
-            case 0:
-                val = reader.readMessage("val");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 1:
-                ver = reader.readMessage("ver");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-        }
-
-        return reader.afterMessageRead(CacheVersionedValue.class);
-    }
-
-    /** {@inheritDoc} */
-    @Override public short directType() {
-        return 102;
-    }
-
-    /** {@inheritDoc} */
-    @Override public byte fieldsCount() {
-        return 2;
-    }
 
     /** {@inheritDoc} */
     @Override public String toString() {
         return S.toString(CacheVersionedValue.class, this);
+    }
+
+    /** {@inheritDoc} */
+    @Override public int cacheId() {
+        return cacheId;
     }
 }

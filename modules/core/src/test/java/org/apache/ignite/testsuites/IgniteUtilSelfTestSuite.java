@@ -18,9 +18,14 @@
 package org.apache.ignite.testsuites;
 
 import org.apache.ignite.internal.IgniteVersionUtilsSelfTest;
+import org.apache.ignite.internal.management.api.CommandUtilsSelfTest;
 import org.apache.ignite.internal.pagemem.impl.PageIdUtilsSelfTest;
+import org.apache.ignite.internal.thread.GridThreadTest;
+import org.apache.ignite.internal.thread.pool.DataStreamerStarvationMetricTest;
+import org.apache.ignite.internal.thread.pool.GridThreadPoolExecutorServiceSelfTest;
+import org.apache.ignite.internal.thread.pool.IgniteThreadPoolSizeTest;
+import org.apache.ignite.internal.thread.pool.ThreadPoolMetricsTest;
 import org.apache.ignite.internal.util.BasicRateLimiterTest;
-import org.apache.ignite.internal.util.DistributedProcessCoordinatorLeftTest;
 import org.apache.ignite.internal.util.GridArraysSelfTest;
 import org.apache.ignite.internal.util.GridConcurrentMultiPairQueueTest;
 import org.apache.ignite.internal.util.GridCountDownCallbackTest;
@@ -28,15 +33,19 @@ import org.apache.ignite.internal.util.HostAndPortRangeTest;
 import org.apache.ignite.internal.util.IgniteDevOnlyLogTest;
 import org.apache.ignite.internal.util.IgniteExceptionRegistrySelfTest;
 import org.apache.ignite.internal.util.IgniteUtilsSelfTest;
+import org.apache.ignite.internal.util.IgniteUtilsUnitTest;
+import org.apache.ignite.internal.util.distributed.DistributedProcessClientAwaitTest;
+import org.apache.ignite.internal.util.distributed.DistributedProcessCoordinatorLeftTest;
+import org.apache.ignite.internal.util.distributed.DistributedProcessErrorHandlingTest;
+import org.apache.ignite.internal.util.distributed.DistributedProcessResultMarshallingTest;
+import org.apache.ignite.internal.util.distributed.DistributedProcessStartByCoordinatorTest;
 import org.apache.ignite.internal.util.nio.GridNioDelimitedBufferSelfTest;
 import org.apache.ignite.internal.util.nio.GridNioSelfTest;
+import org.apache.ignite.internal.util.nio.GridNioServerTest;
 import org.apache.ignite.internal.util.nio.GridNioSessionMetaKeySelfTest;
 import org.apache.ignite.internal.util.nio.GridNioSslSelfTest;
 import org.apache.ignite.internal.util.nio.impl.GridNioFilterChainSelfTest;
-import org.apache.ignite.internal.util.offheap.unsafe.GridUnsafeMapSelfTest;
 import org.apache.ignite.internal.util.offheap.unsafe.GridUnsafeMemorySelfTest;
-import org.apache.ignite.internal.util.offheap.unsafe.GridUnsafePartitionedMapSelfTest;
-import org.apache.ignite.internal.util.offheap.unsafe.GridUnsafeStripedLruSefTest;
 import org.apache.ignite.internal.util.tostring.CircularStringBuilderSelfTest;
 import org.apache.ignite.internal.util.tostring.GridToStringBuilderSelfTest;
 import org.apache.ignite.internal.util.tostring.IncludeSensitiveAtomicTest;
@@ -47,21 +56,13 @@ import org.apache.ignite.spi.discovery.ClusterMetricsSelfTest;
 import org.apache.ignite.spi.discovery.ClusterMetricsSnapshotSerializeCompatibilityTest;
 import org.apache.ignite.spi.discovery.ClusterMetricsSnapshotSerializeSelfTest;
 import org.apache.ignite.spi.discovery.ClusterRebalancedMetricTest;
-import org.apache.ignite.thread.GridThreadPoolExecutorServiceSelfTest;
-import org.apache.ignite.thread.GridThreadTest;
-import org.apache.ignite.thread.IgniteThreadPoolSizeTest;
-import org.apache.ignite.thread.ThreadPoolMetricsTest;
 import org.apache.ignite.util.GridConcurrentLinkedDequeMultiThreadedTest;
 import org.apache.ignite.util.GridIntListSelfTest;
 import org.apache.ignite.util.GridLogThrottleTest;
 import org.apache.ignite.util.GridLongListSelfTest;
-import org.apache.ignite.util.GridMessageCollectionTest;
 import org.apache.ignite.util.GridPartitionMapSelfTest;
-import org.apache.ignite.util.GridQueueSelfTest;
 import org.apache.ignite.util.GridRandomSelfTest;
-import org.apache.ignite.util.GridSnapshotLockSelfTest;
 import org.apache.ignite.util.GridSpinReadWriteLockSelfTest;
-import org.apache.ignite.util.GridStringBuilderFactorySelfTest;
 import org.apache.ignite.util.GridTopologyHeapSizeSelfTest;
 import org.apache.ignite.util.GridTransientTest;
 import org.apache.ignite.util.mbeans.GridMBeanBaselineTest;
@@ -80,10 +81,9 @@ import org.junit.runners.Suite;
     GridThreadPoolExecutorServiceSelfTest.class,
     IgniteThreadPoolSizeTest.class,
     IgniteUtilsSelfTest.class,
+    IgniteUtilsUnitTest.class,
     IgniteVersionUtilsSelfTest.class,
     GridSpinReadWriteLockSelfTest.class,
-    GridQueueSelfTest.class,
-    GridStringBuilderFactorySelfTest.class,
     GridToStringBuilderSelfTest.class,
     CircularStringBuilderSelfTest.class,
     GridByteArrayListSelfTest.class,
@@ -96,12 +96,10 @@ import org.junit.runners.Suite;
     GridIntListSelfTest.class,
     GridArraysSelfTest.class,
     IgniteExceptionRegistrySelfTest.class,
-    GridMessageCollectionTest.class,
     WorkersControlMXBeanTest.class,
     GridConcurrentLinkedDequeMultiThreadedTest.class,
     GridLogThrottleTest.class,
     GridRandomSelfTest.class,
-    GridSnapshotLockSelfTest.class,
     GridTopologyHeapSizeSelfTest.class,
     GridTransientTest.class,
     IgniteDevOnlyLogTest.class,
@@ -118,16 +116,15 @@ import org.junit.runners.Suite;
     ClusterMetricsSelfTest.class,
     ClusterRebalancedMetricTest.class,
     ThreadPoolMetricsTest.class,
+    DataStreamerStarvationMetricTest.class,
 
     // Unsafe.
     GridUnsafeMemorySelfTest.class,
-    GridUnsafeStripedLruSefTest.class,
-    GridUnsafeMapSelfTest.class,
-    GridUnsafePartitionedMapSelfTest.class,
 
     // NIO.
     GridNioSessionMetaKeySelfTest.class,
     GridNioSelfTest.class,
+    GridNioServerTest.class,
     GridNioFilterChainSelfTest.class,
     GridNioSslSelfTest.class,
     GridNioDelimitedBufferSelfTest.class,
@@ -139,11 +136,16 @@ import org.junit.runners.Suite;
 
     GridCountDownCallbackTest.class,
 
+    DistributedProcessErrorHandlingTest.class,
     DistributedProcessCoordinatorLeftTest.class,
+    DistributedProcessStartByCoordinatorTest.class,
+    DistributedProcessClientAwaitTest.class,
+    DistributedProcessResultMarshallingTest.class,
 
     BasicRateLimiterTest.class,
 
-    HostAndPortRangeTest.class
+    HostAndPortRangeTest.class,
+    CommandUtilsSelfTest.class
 })
 public class IgniteUtilSelfTestSuite {
 }

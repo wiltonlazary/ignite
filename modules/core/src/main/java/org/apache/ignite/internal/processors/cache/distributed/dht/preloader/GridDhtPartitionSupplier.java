@@ -38,15 +38,9 @@ import org.apache.ignite.internal.cluster.ClusterTopologyCheckedException;
 import org.apache.ignite.internal.processors.affinity.AffinityTopologyVersion;
 import org.apache.ignite.internal.processors.cache.CacheGroupContext;
 import org.apache.ignite.internal.processors.cache.GridCacheEntryInfo;
-import org.apache.ignite.internal.processors.cache.GridCacheMvccEntryInfo;
 import org.apache.ignite.internal.processors.cache.IgniteRebalanceIterator;
 import org.apache.ignite.internal.processors.cache.distributed.dht.topology.GridDhtLocalPartition;
-import org.apache.ignite.internal.processors.cache.distributed.dht.topology.GridDhtPartitionState;
 import org.apache.ignite.internal.processors.cache.distributed.dht.topology.GridDhtPartitionTopology;
-import org.apache.ignite.internal.processors.cache.mvcc.MvccUpdateVersionAware;
-import org.apache.ignite.internal.processors.cache.mvcc.MvccUtils;
-import org.apache.ignite.internal.processors.cache.mvcc.MvccVersionAware;
-import org.apache.ignite.internal.processors.cache.mvcc.txlog.TxState;
 import org.apache.ignite.internal.processors.cache.persistence.CacheDataRow;
 import org.apache.ignite.internal.util.tostring.GridToStringExclude;
 import org.apache.ignite.internal.util.typedef.F;
@@ -59,6 +53,7 @@ import org.apache.ignite.spi.IgniteSpiException;
 
 import static org.apache.ignite.events.EventType.EVT_CACHE_REBALANCE_PART_MISSED;
 import static org.apache.ignite.events.EventType.EVT_CACHE_REBALANCE_PART_SUPPLIED;
+import static org.apache.ignite.internal.processors.cache.distributed.dht.preloader.GridDhtPreloader.REBALANCE_TOPIC;
 import static org.apache.ignite.internal.processors.cache.distributed.dht.topology.GridDhtPartitionState.OWNING;
 
 /**
@@ -190,14 +185,14 @@ public class GridDhtPartitionSupplier {
         assert demandMsg != null;
         assert nodeId != null;
 
-        T3<UUID, Integer, AffinityTopologyVersion> contextId = new T3<>(nodeId, topicId, demandMsg.topologyVersion());
+        T3<UUID, Integer, AffinityTopologyVersion> ctxId = new T3<>(nodeId, topicId, demandMsg.topologyVersion());
 
         if (demandMsg.rebalanceId() < 0) { // Demand node requested context cleanup.
             synchronized (scMap) {
-                SupplyContext sctx = scMap.get(contextId);
+                SupplyContext sctx = scMap.get(ctxId);
 
                 if (sctx != null && sctx.rebalanceId == -demandMsg.rebalanceId()) {
-                    clearContext(scMap.remove(contextId), log);
+                    clearContext(scMap.remove(ctxId), log);
 
                     if (log.isDebugEnabled())
                         log.debug("Supply context cleaned [" + supplyRoutineInfo(topicId, nodeId, demandMsg)
@@ -233,16 +228,16 @@ public class GridDhtPartitionSupplier {
             demandMsg.rebalanceId(),
             grp.groupId(),
             demandMsg.topologyVersion(),
-            grp.deploymentEnabled()
+            false
         );
 
         try {
             synchronized (scMap) {
-                sctx = scMap.remove(contextId);
+                sctx = scMap.remove(ctxId);
 
                 if (sctx != null && demandMsg.rebalanceId() < sctx.rebalanceId) {
                     // Stale message, return context back and return.
-                    scMap.put(contextId, sctx);
+                    scMap.put(ctxId, sctx);
 
                     if (log.isDebugEnabled())
                         log.debug("Stale demand message [" + supplyRoutineInfo(topicId, nodeId, demandMsg) +
@@ -273,8 +268,8 @@ public class GridDhtPartitionSupplier {
             if (sctx == null) {
                 if (log.isDebugEnabled())
                     log.debug("Starting supplying rebalancing [" + supplyRoutineInfo(topicId, nodeId, demandMsg) +
-                        ", fullPartitions=" + S.compact(demandMsg.partitions().fullSet()) +
-                        ", histPartitions=" + S.compact(demandMsg.partitions().historicalSet()) + "]");
+                        ", fullPartitions=" + S.toStringSortedDistinct(demandMsg.partitions().fullSet()) +
+                        ", histPartitions=" + S.toStringSortedDistinct(demandMsg.partitions().historicalSet()) + "]");
             }
             else
                 maxBatchesCnt = 1;
@@ -292,27 +287,6 @@ public class GridDhtPartitionSupplier {
                 }
 
                 iter = grp.offheap().rebalanceIterator(demandMsg.partitions(), demandMsg.topologyVersion());
-
-                for (Integer part : demandMsg.partitions().fullSet()) {
-                    if (iter.isPartitionMissing(part))
-                        continue;
-
-                    GridDhtLocalPartition loc = top.localPartition(part, demandMsg.topologyVersion(), false);
-
-                    assert loc != null && loc.state() == GridDhtPartitionState.OWNING
-                        : "Partition should be in OWNING state: " + loc;
-
-                    supplyMsg.addEstimatedKeysCount(loc.dataStore().fullSize());
-                }
-
-                for (int i = 0; i < histMap.size(); i++) {
-                    int p = histMap.partitionAt(i);
-
-                    if (iter.isPartitionMissing(p))
-                        continue;
-
-                    supplyMsg.addEstimatedKeysCount(histMap.updateCounterAt(i) - histMap.initialUpdateCounterAt(i));
-                }
             }
             else {
                 iter = sctx.iterator;
@@ -320,46 +294,35 @@ public class GridDhtPartitionSupplier {
                 remainingParts = sctx.remainingParts;
             }
 
-            final int msgMaxSize = grp.preloader().batchSize();
-
+            int msgMaxSize = grp.preloader().batchSize();
+            long curTime = U.currentTimeMillis();
             long batchesCnt = 0;
 
-            CacheDataRow prevRow = null;
-
             while (iter.hasNext()) {
-                CacheDataRow row = iter.peek();
-
-                // Prevent mvcc entry history splitting into separate batches.
-                boolean canFlushHistory = !grp.mvccEnabled() ||
-                    prevRow != null && ((grp.sharedGroup() && row.cacheId() != prevRow.cacheId()) ||
-                        !row.key().equals(prevRow.key()));
-
-                if (canFlushHistory && supplyMsg.messageSize() >= msgMaxSize) {
+                if (supplyMsg.messageSize() >= msgMaxSize) {
                     if (++batchesCnt >= maxBatchesCnt) {
-                        saveSupplyContext(contextId,
+                        saveSupplyContext(ctxId,
                             iter,
                             remainingParts,
                             demandMsg.rebalanceId()
                         );
 
-                        reply(topicId, demanderNode, demandMsg, supplyMsg, contextId);
+                        reply(topicId, demanderNode, demandMsg, supplyMsg, ctxId);
 
                         return;
                     }
                     else {
-                        if (!reply(topicId, demanderNode, demandMsg, supplyMsg, contextId))
+                        if (!reply(topicId, demanderNode, demandMsg, supplyMsg, ctxId))
                             return;
 
                         supplyMsg = new GridDhtPartitionSupplyMessage(demandMsg.rebalanceId(),
                             grp.groupId(),
                             demandMsg.topologyVersion(),
-                            grp.deploymentEnabled());
+                            false);
                     }
                 }
 
-                row = iter.next();
-
-                prevRow = row;
+                CacheDataRow row = iter.next();
 
                 int part = row.partition();
 
@@ -386,15 +349,20 @@ public class GridDhtPartitionSupplier {
                 if (!remainingParts.contains(part))
                     continue;
 
-                GridCacheEntryInfo info = extractEntryInfo(row);
-
-                if (info == null)
-                    continue;
+                GridCacheEntryInfo info = new GridCacheEntryInfo(
+                    row.cacheId(),
+                    row.key(),
+                    row.value(),
+                    row.version(),
+                    curTime,
+                    row.expireTime(),
+                    0
+                );
 
                 supplyMsg.addEntry0(part, iter.historical(part), info, grp.shared(), grp.cacheObjectContext());
 
                 if (iter.isPartitionDone(part)) {
-                    supplyMsg.last(part, loc.updateCounter());
+                    supplyMsg.addLast(part, loc.updateCounter());
 
                     remainingParts.remove(part);
 
@@ -414,7 +382,7 @@ public class GridDhtPartitionSupplier {
                     assert loc != null
                         : "Supply partition is gone: grp=" + grp.cacheOrGroupName() + ", p=" + p;
 
-                    supplyMsg.last(p, loc.updateCounter());
+                    supplyMsg.addLast(p, loc.updateCounter());
 
                     remainingIter.remove();
 
@@ -439,7 +407,7 @@ public class GridDhtPartitionSupplier {
             else
                 iter.close();
 
-            reply(topicId, demanderNode, demandMsg, supplyMsg, contextId);
+            reply(topicId, demanderNode, demandMsg, supplyMsg, ctxId);
 
             if (log.isInfoEnabled())
                 log.info("Finished supplying rebalancing [" + supplyRoutineInfo(topicId, nodeId, demandMsg) + "]");
@@ -457,15 +425,12 @@ public class GridDhtPartitionSupplier {
             if (grp.shared().kernalContext().isStopping())
                 return;
 
-            // Sending supply messages with error requires new protocol.
-            boolean sendErrMsg = demanderNode.version().compareTo(GridDhtPartitionSupplyMessageV2.AVAILABLE_SINCE) >= 0;
+            boolean skipErrMsg = t instanceof IgniteSpiException;
 
-            if (t instanceof IgniteSpiException) {
+            if (skipErrMsg) {
                 if (log.isDebugEnabled())
                     log.debug("Failed to send message to node (current node is stopping?) ["
                         + supplyRoutineInfo(topicId, nodeId, demandMsg) + ", msg=" + t.getMessage() + ']');
-
-                sendErrMsg = false;
             }
             else
                 U.error(log, "Failed to continue supplying ["
@@ -480,7 +445,7 @@ public class GridDhtPartitionSupplier {
                     + supplyRoutineInfo(topicId, nodeId, demandMsg) + ']', t1);
             }
 
-            if (!sendErrMsg)
+            if (skipErrMsg)
                 return;
 
             boolean fallbackToFullRebalance = X.hasCause(t, IgniteHistoricalIteratorException.class);
@@ -504,21 +469,25 @@ public class GridDhtPartitionSupplier {
                     errMsg = supplyMsg;
                 }
                 else {
-                    errMsg = new GridDhtPartitionSupplyMessageV2(
+                    errMsg = new GridDhtPartitionSupplyMessage(
                         demandMsg.rebalanceId(),
                         grp.groupId(),
                         demandMsg.topologyVersion(),
-                        grp.deploymentEnabled(),
+                        false,
                         t
                     );
                 }
 
-                reply(topicId, demanderNode, demandMsg, errMsg, contextId);
+                reply(topicId, demanderNode, demandMsg, errMsg, ctxId);
             }
             catch (Throwable t1) {
                 U.error(log, "Failed to send supply error message ["
                     + supplyRoutineInfo(topicId, nodeId, demandMsg) + ']', t1);
             }
+
+            // There can be errors in case of concurrent caches stop. Do not trigger failure handler in these cases.
+            if (!grp.hasCaches())
+                return;
 
             // If fallback to full rebalance is possible then let's try to switch to it
             // instead of triggering failure handler.
@@ -529,43 +498,6 @@ public class GridDhtPartitionSupplier {
                 ));
             }
         }
-    }
-
-    /**
-     * Extracts entry info from row.
-     *
-     * @param row Cache data row.
-     * @return Entry info.
-     */
-    private GridCacheEntryInfo extractEntryInfo(CacheDataRow row) {
-        GridCacheEntryInfo info = grp.mvccEnabled() ?
-            new GridCacheMvccEntryInfo() : new GridCacheEntryInfo();
-
-        info.key(row.key());
-        info.cacheId(row.cacheId());
-
-        if (grp.mvccEnabled()) {
-            assert row.mvccCoordinatorVersion() != MvccUtils.MVCC_CRD_COUNTER_NA;
-
-            // Rows from rebalance iterator have actual states already.
-            if (row.mvccTxState() != TxState.COMMITTED)
-                return null;
-
-            ((MvccVersionAware)info).mvccVersion(row);
-            ((GridCacheMvccEntryInfo)info).mvccTxState(TxState.COMMITTED);
-
-            if (row.newMvccCoordinatorVersion() != MvccUtils.MVCC_CRD_COUNTER_NA &&
-                row.newMvccTxState() == TxState.COMMITTED) {
-                ((MvccUpdateVersionAware)info).newMvccVersion(row);
-                ((GridCacheMvccEntryInfo)info).newMvccTxState(TxState.COMMITTED);
-            }
-        }
-
-        info.value(row.value());
-        info.version(row.version());
-        info.expireTime(row.expireTime());
-
-        return info;
     }
 
     /**
@@ -589,7 +521,7 @@ public class GridDhtPartitionSupplier {
             if (log.isDebugEnabled())
                 log.debug("Send next supply message [" + supplyRoutineInfo(topicId, demander.id(), demandMsg) + "]");
 
-            grp.shared().io().sendOrderedMessage(demander, demandMsg.topic(), supplyMsg, grp.ioPolicy(), demandMsg.timeout());
+            grp.shared().io().sendOrderedMessage(demander, REBALANCE_TOPIC, supplyMsg, grp.ioPolicy(), demandMsg.timeout());
 
             // Throttle preloading.
             if (rebalanceThrottleOverride > 0)

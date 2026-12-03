@@ -17,7 +17,6 @@
 
 package org.apache.ignite.internal.processors.cache.distributed.dht.preloader;
 
-import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
@@ -50,24 +49,20 @@ import org.apache.ignite.internal.IgniteInterruptedCheckedException;
 import org.apache.ignite.internal.cluster.ClusterTopologyCheckedException;
 import org.apache.ignite.internal.processors.affinity.AffinityAssignment;
 import org.apache.ignite.internal.processors.affinity.AffinityTopologyVersion;
-import org.apache.ignite.internal.processors.cache.CacheEntryInfoCollection;
 import org.apache.ignite.internal.processors.cache.CacheGroupContext;
 import org.apache.ignite.internal.processors.cache.CacheMetricsImpl;
 import org.apache.ignite.internal.processors.cache.GridCacheContext;
 import org.apache.ignite.internal.processors.cache.GridCacheEntryEx;
 import org.apache.ignite.internal.processors.cache.GridCacheEntryInfo;
 import org.apache.ignite.internal.processors.cache.GridCacheEntryRemovedException;
-import org.apache.ignite.internal.processors.cache.GridCacheMvccEntryInfo;
 import org.apache.ignite.internal.processors.cache.GridCachePartitionExchangeManager;
 import org.apache.ignite.internal.processors.cache.GridCacheSharedContext;
 import org.apache.ignite.internal.processors.cache.WalStateManager;
 import org.apache.ignite.internal.processors.cache.distributed.dht.topology.GridDhtInvalidPartitionException;
 import org.apache.ignite.internal.processors.cache.distributed.dht.topology.GridDhtLocalPartition;
 import org.apache.ignite.internal.processors.cache.distributed.dht.topology.GridDhtPartitionTopology;
-import org.apache.ignite.internal.processors.cache.mvcc.txlog.TxState;
 import org.apache.ignite.internal.processors.cache.persistence.CacheDataRow;
 import org.apache.ignite.internal.processors.cache.persistence.checkpoint.CheckpointProgress;
-import org.apache.ignite.internal.processors.metric.MetricRegistry;
 import org.apache.ignite.internal.processors.timeout.GridTimeoutObject;
 import org.apache.ignite.internal.processors.timeout.GridTimeoutObjectAdapter;
 import org.apache.ignite.internal.util.GridMutableLong;
@@ -83,11 +78,11 @@ import org.apache.ignite.internal.util.tostring.GridToStringExclude;
 import org.apache.ignite.internal.util.tostring.GridToStringInclude;
 import org.apache.ignite.internal.util.typedef.CI1;
 import org.apache.ignite.internal.util.typedef.F;
-import org.apache.ignite.internal.util.typedef.internal.CU;
 import org.apache.ignite.internal.util.typedef.internal.LT;
 import org.apache.ignite.internal.util.typedef.internal.S;
 import org.apache.ignite.internal.util.typedef.internal.U;
 import org.apache.ignite.lang.IgniteInClosure;
+import org.apache.ignite.metric.MetricRegistry;
 import org.apache.ignite.spi.IgniteSpiException;
 import org.jetbrains.annotations.Nullable;
 
@@ -101,7 +96,7 @@ import static org.apache.ignite.events.EventType.EVT_CACHE_REBALANCE_STARTED;
 import static org.apache.ignite.events.EventType.EVT_CACHE_REBALANCE_STOPPED;
 import static org.apache.ignite.internal.processors.cache.CacheGroupMetricsImpl.CACHE_GROUP_METRICS_PREFIX;
 import static org.apache.ignite.internal.processors.cache.GridCacheUtils.TTL_ETERNAL;
-import static org.apache.ignite.internal.processors.cache.IgniteCacheOffheapManagerImpl.PRELOAD_SIZE_UNDER_CHECKPOINT_LOCK;
+import static org.apache.ignite.internal.processors.cache.distributed.dht.preloader.GridDhtPreloader.REBALANCE_TOPIC;
 import static org.apache.ignite.internal.processors.cache.distributed.dht.topology.GridDhtPartitionState.MOVING;
 import static org.apache.ignite.internal.processors.cache.persistence.CheckpointState.FINISHED;
 import static org.apache.ignite.internal.processors.cache.persistence.CheckpointState.PAGE_SNAPSHOT_TAKEN;
@@ -161,9 +156,9 @@ public class GridDhtPartitionDemander {
             syncFut.onDone();
         }
 
-        String metricGroupName = metricName(CACHE_GROUP_METRICS_PREFIX, grp.cacheOrGroupName());
+        String metricGrpName = metricName(CACHE_GROUP_METRICS_PREFIX, grp.cacheOrGroupName());
 
-        MetricRegistry mreg = grp.shared().kernalContext().metric().registry(metricGroupName);
+        MetricRegistry mreg = grp.shared().kernalContext().metric().registry(metricGrpName);
 
         mreg.register("RebalancingPartitionsLeft", () -> rebalanceFut.partitionsLeft.get(),
             "The number of cache group partitions left to be rebalanced.");
@@ -283,7 +278,8 @@ public class GridDhtPartitionDemander {
                             @Override public void apply(IgniteInternalFuture<Boolean> fut1) {
                                 try {
                                     fut.onDone(fut1.get());
-                                } catch (Exception e) {
+                                }
+                                catch (Exception e) {
                                     fut.onDone(e);
                                 }
                             }
@@ -309,13 +305,6 @@ public class GridDhtPartitionDemander {
      */
     void onTopologyChanged(GridDhtPartitionsExchangeFuture lastFut) {
         lastExchangeFut = lastFut;
-    }
-
-    /**
-     * @return Collection of supplier nodes. Value {@code empty} means rebalance already finished.
-     */
-    Collection<UUID> remainingNodes() {
-        return rebalanceFut.remainingNodes();
     }
 
     /**
@@ -397,7 +386,7 @@ public class GridDhtPartitionDemander {
             final RebalanceFuture fut = new RebalanceFuture(grp, lastExchangeFut, assignments, log, rebalanceId, next, lastCancelledTime);
 
             if (oldFut.isInitial())
-                fut.listen(f -> oldFut.onDone(f.result()));
+                fut.listen(() -> oldFut.onDone(fut.result()));
 
             if (forcedRebFut != null)
                 forcedRebFut.add(fut);
@@ -477,7 +466,7 @@ public class GridDhtPartitionDemander {
         if (fut.isActual(supplyMsg.rebalanceId())) {
             boolean historical = false;
 
-            for (Integer p : supplyMsg.infos().keySet()) {
+            for (Integer p : supplyMsg.getInfosSafe().keySet()) {
                 fut.queued.get(p).increment();
 
                 if (fut.historical.contains(p))
@@ -551,13 +540,13 @@ public class GridDhtPartitionDemander {
             if (msgExc != null) {
                 GridDhtPartitionMap partMap = top.localPartitionMap();
 
-                Set<Integer> unstableParts = supplyMsg.infos().keySet().stream()
+                Set<Integer> unstableParts = supplyMsg.getInfosSafe().keySet().stream()
                     .filter(p -> partMap.get(p) == MOVING)
                     .collect(Collectors.toSet());
 
                 U.error(log, "Rebalancing routine has failed, some partitions could be unavailable for reading" +
                     " [" + demandRoutineInfo(nodeId, supplyMsg) +
-                    ", unavailablePartitions=" + S.compact(unstableParts) + ']', msgExc);
+                    ", unavailablePartitions=" + S.toStringSortedDistinct(unstableParts) + ']', msgExc);
 
                 fut.error(nodeId);
 
@@ -566,26 +555,9 @@ public class GridDhtPartitionDemander {
 
             fut.receivedBytes.addAndGet(supplyMsg.messageSize());
 
-            if (grp.sharedGroup()) {
-                for (GridCacheContext cctx : grp.caches()) {
-                    if (cctx.statisticsEnabled()) {
-                        long keysCnt = supplyMsg.keysForCache(cctx.cacheId());
-
-                        if (keysCnt != -1)
-                            cctx.cache().metrics0().onRebalancingKeysCountEstimateReceived(keysCnt);
-
-                        // Can not be calculated per cache.
-                        cctx.cache().metrics0().onRebalanceBatchReceived(supplyMsg.messageSize());
-                    }
-                }
-            }
-            else {
-                GridCacheContext cctx = grp.singleCacheContext();
-
+            for (GridCacheContext cctx : grp.caches()) {
                 if (cctx.statisticsEnabled()) {
-                    if (supplyMsg.estimatedKeysCount() != -1)
-                        cctx.cache().metrics0().onRebalancingKeysCountEstimateReceived(supplyMsg.estimatedKeysCount());
-
+                    // Can not be calculated per cache.
                     cctx.cache().metrics0().onRebalanceBatchReceived(supplyMsg.messageSize());
                 }
             }
@@ -594,7 +566,7 @@ public class GridDhtPartitionDemander {
                 AffinityAssignment aff = grp.affinity().cachedAffinity(topVer);
 
                 // Preload.
-                for (Map.Entry<Integer, CacheEntryInfoCollection> e : supplyMsg.infos().entrySet()) {
+                for (Map.Entry<Integer, List<GridCacheEntryInfo>> e : supplyMsg.getInfosSafe().entrySet()) {
                     int p = e.getKey();
 
                     if (aff.get(p).contains(ctx.localNode())) {
@@ -620,7 +592,7 @@ public class GridDhtPartitionDemander {
 
                         assert part != null;
 
-                        boolean last = supplyMsg.last().containsKey(p);
+                        boolean last = F.mapContainsKey(supplyMsg.last(), p);
 
                         if (part.state() == MOVING) {
                             boolean reserved = part.reserve();
@@ -634,7 +606,7 @@ public class GridDhtPartitionDemander {
                                 long[] byteRcv = {0};
 
                                 GridIterableAdapter<GridCacheEntryInfo> infosWrap = new GridIterableAdapter<>(
-                                    new IteratorWrapper<GridCacheEntryInfo>(e.getValue().infos().iterator()) {
+                                    new IteratorWrapper<>(e.getValue().iterator()) {
                                         /** {@inheritDoc} */
                                         @Override public GridCacheEntryInfo nextX() throws IgniteCheckedException {
                                             GridCacheEntryInfo i = super.nextX();
@@ -647,13 +619,9 @@ public class GridDhtPartitionDemander {
                                 );
 
                                 try {
-                                    if (grp.mvccEnabled())
-                                        mvccPreloadEntries(topVer, node, p, infosWrap);
-                                    else {
-                                        preloadEntries(topVer, part, infosWrap);
+                                    preloadEntries(topVer, part, infosWrap);
 
-                                        rebalanceFut.onReceivedKeys(p, e.getValue().infos().size(), node);
-                                    }
+                                    rebalanceFut.onReceivedKeys(p, e.getValue().size(), node);
                                 }
                                 catch (GridDhtInvalidPartitionException ignored) {
                                     if (log.isDebugEnabled())
@@ -690,13 +658,15 @@ public class GridDhtPartitionDemander {
                     }
                 }
 
+                Collection<Integer> missed = F.emptyIfNull(supplyMsg.missed());
+
                 // Only request partitions based on latest topology version.
-                for (Integer miss : supplyMsg.missed()) {
+                for (Integer miss : missed) {
                     if (aff.get(miss).contains(ctx.localNode()))
                         fut.partitionMissed(nodeId, miss);
                 }
 
-                for (Integer miss : supplyMsg.missed())
+                for (Integer miss : missed)
                     fut.partitionDone(nodeId, miss, false);
 
                 GridDhtPartitionDemandMessage d = new GridDhtPartitionDemandMessage(
@@ -709,8 +679,7 @@ public class GridDhtPartitionDemander {
                 if (!fut.isDone()) {
                     // Send demand message.
                     try {
-                        ctx.io().sendOrderedMessage(node, d.topic(),
-                            d.convertIfNeeded(node.version()), grp.ioPolicy(), grp.preloader().timeout());
+                        ctx.io().sendOrderedMessage(node, REBALANCE_TOPIC, d, grp.ioPolicy(), grp.preloader().timeout());
 
                         if (log.isDebugEnabled())
                             log.debug("Send next demand message [" + demandRoutineInfo(nodeId, supplyMsg) + "]");
@@ -784,92 +753,6 @@ public class GridDhtPartitionDemander {
     }
 
     /**
-     * Adds mvcc entries with theirs history to partition p.
-     *
-     * @param topVer Topology version.
-     * @param node Node which sent entry.
-     * @param p Partition id.
-     * @param infos Entries info for preload.
-     * @throws IgniteCheckedException If failed.
-     */
-    private void mvccPreloadEntries(
-        AffinityTopologyVersion topVer,
-        ClusterNode node,
-        int p,
-        Iterator<GridCacheEntryInfo> infos
-    ) throws IgniteCheckedException {
-        if (!infos.hasNext())
-            return;
-
-        // Received keys by caches, for statistics.
-        IntHashMap<GridMutableLong> receivedKeys = new IntHashMap<>();
-
-        List<GridCacheMvccEntryInfo> entryHist = new ArrayList<>();
-
-        GridCacheContext<?, ?> cctx = grp.sharedGroup() ? null : grp.singleCacheContext();
-
-        // Loop through all received entries and try to preload them.
-        while (infos.hasNext() || !entryHist.isEmpty()) {
-            ctx.database().checkpointReadLock();
-
-            try {
-                for (int i = 0; i < PRELOAD_SIZE_UNDER_CHECKPOINT_LOCK; i++) {
-                    boolean hasMore = infos.hasNext();
-
-                    assert hasMore || !entryHist.isEmpty();
-
-                    GridCacheMvccEntryInfo entry = null;
-
-                    boolean flushHistory;
-
-                    if (hasMore) {
-                        entry = (GridCacheMvccEntryInfo)infos.next();
-
-                        GridCacheMvccEntryInfo prev = entryHist.isEmpty() ? null : entryHist.get(0);
-
-                        flushHistory = prev != null && ((grp.sharedGroup() && prev.cacheId() != entry.cacheId())
-                            || !prev.key().equals(entry.key()));
-                    }
-                    else
-                        flushHistory = true;
-
-                    if (flushHistory) {
-                        assert !entryHist.isEmpty();
-
-                        int cacheId = entryHist.get(0).cacheId();
-
-                        if (grp.sharedGroup() && (cctx == null || cacheId != cctx.cacheId())) {
-                            assert cacheId != CU.UNDEFINED_CACHE_ID;
-
-                            cctx = grp.shared().cacheContext(cacheId);
-                        }
-
-                        if (cctx != null) {
-                            mvccPreloadEntry(cctx, node, entryHist, topVer, p);
-
-                            rebalanceFut.onReceivedKeys(p, 1, node);
-
-                            receivedKeys.computeIfAbsent(cacheId, cid -> new GridMutableLong()).incrementAndGet();
-                        }
-
-                        entryHist.clear();
-
-                        if (!hasMore)
-                            break;
-                    }
-
-                    entryHist.add(entry);
-                }
-            }
-            finally {
-                ctx.database().checkpointReadUnlock();
-            }
-        }
-
-        updateKeyReceivedMetrics(grp, receivedKeys);
-    }
-
-    /**
      * Adds entries to partition p.
      *
      * @param topVer Topology version.
@@ -906,7 +789,6 @@ public class GridDhtPartitionDemander {
      * @throws IgniteInterruptedCheckedException If interrupted.
      */
     private boolean preloadEntry(CacheDataRow row, AffinityTopologyVersion topVer) throws IgniteCheckedException {
-        assert !grp.mvccEnabled();
         assert ctx.database().checkpointLockIsHeldByThread();
 
         GridCacheContext<?, ?> cctx = grp.sharedGroup() ? ctx.cacheContext(row.cacheId()) : grp.singleCacheContext();
@@ -929,10 +811,6 @@ public class GridDhtPartitionDemander {
             if (cached.initialValue(
                 row.value(),
                 row.version(),
-                null,
-                null,
-                TxState.NA,
-                TxState.NA,
                 TTL_ETERNAL,
                 row.expireTime(),
                 true,
@@ -970,83 +848,6 @@ public class GridDhtPartitionDemander {
         catch (IgniteCheckedException e) {
             throw new IgniteCheckedException("Failed to cache rebalanced entry (will stop rebalancing) [" +
                 "key=" + row.key() + ", part=" + row.partition() + ']', e);
-        }
-
-        return false;
-    }
-
-    /**
-     * Adds mvcc {@code entry} with it's history to partition {@code p}.
-     *
-     * @param cctx Cache context.
-     * @param from Node which sent entry.
-     * @param history Mvcc entry history.
-     * @param topVer Topology version.
-     * @param p Partition id.
-     * @return {@code True} if the initial value was set for the specified cache entry.
-     * @throws IgniteInterruptedCheckedException If interrupted.
-     */
-    private boolean mvccPreloadEntry(
-        GridCacheContext cctx,
-        ClusterNode from,
-        List<GridCacheMvccEntryInfo> history,
-        AffinityTopologyVersion topVer,
-        int p
-    ) throws IgniteCheckedException {
-        assert ctx.database().checkpointLockIsHeldByThread();
-        assert !history.isEmpty();
-
-        GridCacheMvccEntryInfo info = history.get(0);
-
-        assert info.key() != null;
-
-        try {
-            GridCacheEntryEx cached = null;
-
-            while (true) {
-                try {
-                    cached = cctx.cache().entryEx(info.key(), topVer);
-
-                    if (log.isTraceEnabled())
-                        log.trace("Rebalancing key [key=" + info.key() + ", part=" + p + ", node=" + from.id() + ']');
-
-                    if (cached.mvccPreloadEntry(history)) {
-                        cached.touch(); // Start tracking.
-
-                        if (cctx.events().isRecordable(EVT_CACHE_REBALANCE_OBJECT_LOADED) && !cached.isInternal())
-                            cctx.events().addEvent(cached.partition(), cached.key(), cctx.localNodeId(), null,
-                                null, null, EVT_CACHE_REBALANCE_OBJECT_LOADED, null, true, null,
-                                false, null, null, true);
-                    }
-                    else {
-                        cached.touch(); // Start tracking.
-
-                        if (log.isTraceEnabled())
-                            log.trace("Rebalancing entry is already in cache (will ignore) [key=" + cached.key() +
-                                ", part=" + p + ']');
-                    }
-
-                    break;
-                }
-                catch (GridCacheEntryRemovedException ignored) {
-                    if (log.isTraceEnabled())
-                        log.trace("Entry has been concurrently removed while rebalancing (will ignore) [key=" +
-                            cached.key() + ", part=" + p + ']');
-                }
-                catch (GridDhtInvalidPartitionException ignored) {
-                    if (log.isDebugEnabled())
-                        log.debug("Partition became invalid during rebalancing (will ignore): " + p);
-
-                    return false;
-                }
-            }
-        }
-        catch (IgniteInterruptedCheckedException | ClusterTopologyCheckedException e) {
-            throw e;
-        }
-        catch (IgniteCheckedException e) {
-            throw new IgniteCheckedException("Failed to cache rebalanced entry (will stop rebalancing) [local=" +
-                ctx.localNode() + ", node=" + from.id() + ", key=" + info.key() + ", part=" + p + ']', e);
         }
 
         return false;
@@ -1252,10 +1053,12 @@ public class GridDhtPartitionDemander {
 
                 partitionsLeft.addAndGet(v.partitions().size());
 
-                rebalancingParts.put(k.id(), new HashSet<Integer>(v.partitions().size()) {{
-                    addAll(v.partitions().historicalSet());
-                    addAll(v.partitions().fullSet());
-                }});
+                HashSet<Integer> parts = new HashSet<>(v.partitions().size());
+
+                parts.addAll(v.partitions().historicalSet());
+                parts.addAll(v.partitions().fullSet());
+
+                rebalancingParts.put(k.id(), parts);
 
                 historical.addAll(v.partitions().historicalSet());
 
@@ -1397,8 +1200,14 @@ public class GridDhtPartitionDemander {
                                     return;
                                 }
 
-                                if (waitCnt.decrementAndGet() == 0)
+                                if (waitCnt.decrementAndGet() == 0) {
+                                    U.log(log, "Eviction completed successfully" +
+                                        " [grp=" + grp.cacheOrGroupName() + ", reason='preparation for rebalancing'" +
+                                        ", evictedPartsCount=" + parts.size() +
+                                        ", evictedParts=" + S.toStringSortedDistinct(d.partitions().fullSet()) + "]");
+
                                     ctx.kernalContext().closure().runLocalSafe((GridPlainRunnable)() -> requestPartitions0(node, parts, d));
+                                }
                             }
                         });
                     }
@@ -1428,12 +1237,11 @@ public class GridDhtPartitionDemander {
                     log.info("Starting rebalance routine [" + grp.cacheOrGroupName() +
                         ", topVer=" + topVer +
                         ", supplier=" + supplierNode.id() +
-                        ", fullPartitions=" + S.compact(parts.fullSet()) +
-                        ", histPartitions=" + S.compact(parts.historicalSet()) +
+                        ", fullPartitions=" + S.toStringSortedDistinct(parts.fullSet()) +
+                        ", histPartitions=" + S.toStringSortedDistinct(parts.historicalSet()) +
                         ", rebalanceId=" + rebalanceId + ']');
 
-                ctx.io().sendOrderedMessage(supplierNode, msg.topic(),
-                    msg.convertIfNeeded(supplierNode.version()), grp.ioPolicy(), msg.timeout());
+                ctx.io().sendOrderedMessage(supplierNode, REBALANCE_TOPIC, msg, grp.ioPolicy(), msg.timeout());
 
                 // Cleanup required in case partitions demanded in parallel with cancellation.
                 synchronized (this) {
@@ -1677,8 +1485,7 @@ public class GridDhtPartitionDemander {
             try {
                 Object rebalanceTopic = GridCachePartitionExchangeManager.rebalanceTopic(0);
 
-                ctx.io().sendOrderedMessage(node, rebalanceTopic,
-                    d.convertIfNeeded(node.version()), grp.ioPolicy(), grp.preloader().timeout());
+                ctx.io().sendOrderedMessage(node, rebalanceTopic, d, grp.ioPolicy(), grp.preloader().timeout());
             }
             catch (IgniteCheckedException ignored) {
                 if (log.isDebugEnabled())
@@ -1692,7 +1499,14 @@ public class GridDhtPartitionDemander {
          * @param own {@code True} to own partition if possible.
          */
         private synchronized void partitionDone(UUID nodeId, int p, boolean own) {
-            if (own && grp.localWalEnabled())
+            // Partitions own one by one for in-memory caches.
+            // For persistent caches all partitions owns in batch by the end of rebalance
+            // (see `ctx.exchange().finishPreloading(topVer, grp.groupId(), rebalanceId);`)
+            // `localWalEnabled` always `true` for in-memory cache group (see `CacheGroupContext` constructor).
+            // If CDC enabled for cache group then `localWalEnabled` is `false` during rebalance
+            // to avoid unnecessary `DataRecord` logging. So we need additionally check for in-memory
+            // (persistenceEnabled=false) to decide should we own partition right now.
+            if (own && (grp.localWalEnabled() || !grp.persistenceEnabled()))
                 grp.topology().own(grp.topology().localPartition(p));
 
             if (isDone())
@@ -1784,6 +1598,9 @@ public class GridDhtPartitionDemander {
                     });
                 }
                 else {
+                    if (grp.cdcEnabled() && !grp.localWalEnabled() && !cancelled)
+                        grp.localWalEnabled(true, false);
+
                     onDone(!cancelled);
 
                     if (log.isDebugEnabled())
@@ -1794,13 +1611,6 @@ public class GridDhtPartitionDemander {
                     ctx.exchange().refreshPartitions(Collections.singleton(grp));
                 }
             }
-        }
-
-        /**
-         * @return Collection of supplier nodes. Value {@code empty} means rebalance already finished.
-         */
-        private synchronized Collection<UUID> remainingNodes() {
-            return remaining.keySet();
         }
 
         /**
@@ -1837,30 +1647,21 @@ public class GridDhtPartitionDemander {
                 return false;
             }
 
-            if (newAssignments.affinityReassign()) {
-                if (log.isDebugEnabled())
-                    log.debug("Some of owned partitions were reassigned by coordinator [grp="
-                        + grp.cacheOrGroupName() + ", " + ", init=" + topVer +
-                        ", other=" + newAssignments.topologyVersion() + ']');
-
-                return false;
-            }
-
             Set<Integer> p0 = new HashSet<>();
             Set<Integer> p1 = new HashSet<>();
 
             // Not compatible if a supplier has left.
             for (UUID nodeId : rebalancingParts.keySet()) {
-                if (!grp.cacheObjectContext().kernalContext().discovery().alive(nodeId))
+                if (!grp.shared().kernalContext().discovery().alive(nodeId))
                     return false;
             }
 
             for (Set<Integer> partitions : rebalancingParts.values())
                 p0.addAll(partitions);
 
-            for (GridDhtPartitionDemandMessage message : newAssignments.values()) {
-                p1.addAll(message.partitions().fullSet());
-                p1.addAll(message.partitions().historicalSet());
+            for (GridDhtPartitionDemandMessage msg : newAssignments.values()) {
+                p1.addAll(msg.partitions().fullSet());
+                p1.addAll(msg.partitions().historicalSet());
             }
 
             // Not compatible if not a subset.

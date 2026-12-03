@@ -18,12 +18,16 @@
 package org.apache.ignite;
 
 import java.util.Collection;
+import java.util.Map;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import javax.cache.CacheException;
+import org.apache.ignite.cache.CacheInterceptor;
 import org.apache.ignite.cache.CacheMode;
 import org.apache.ignite.cache.affinity.Affinity;
+import org.apache.ignite.cache.query.annotations.QuerySqlFunction;
 import org.apache.ignite.cluster.ClusterGroup;
+import org.apache.ignite.cluster.ClusterState;
 import org.apache.ignite.configuration.AtomicConfiguration;
 import org.apache.ignite.configuration.CacheConfiguration;
 import org.apache.ignite.configuration.CollectionConfiguration;
@@ -34,8 +38,10 @@ import org.apache.ignite.configuration.NearCacheConfiguration;
 import org.apache.ignite.internal.util.typedef.G;
 import org.apache.ignite.lang.IgniteExperimental;
 import org.apache.ignite.lang.IgniteProductVersion;
+import org.apache.ignite.metric.IgniteMetrics;
 import org.apache.ignite.plugin.IgnitePlugin;
 import org.apache.ignite.plugin.PluginNotFoundException;
+import org.apache.ignite.session.SessionContextProvider;
 import org.apache.ignite.spi.metric.ReadOnlyMetricRegistry;
 import org.apache.ignite.spi.tracing.TracingConfigurationManager;
 import org.jetbrains.annotations.NotNull;
@@ -118,6 +124,14 @@ public interface Ignite extends AutoCloseable {
      * @return Compute instance over all cluster nodes started in server mode.
      */
     public IgniteCompute compute();
+
+    /**
+     * Gets custom metrics facade over current node.
+     *
+     * @return {@link IgniteMetrics} instance for current node.
+     */
+    @IgniteExperimental
+    public IgniteMetrics metrics();
 
     /**
      * Gets {@code compute} facade over the specified cluster group. All operations
@@ -687,7 +701,7 @@ public interface Ignite extends AutoCloseable {
      * Checks Ignite grid is active or not active.
      *
      * @return {@code True} if grid is active. {@code False} If grid is not active.
-     * @deprecated Use {@link IgniteCluster#active()} instead.
+     * @deprecated Use {@link IgniteCluster#state()} instead.
      */
     @Deprecated
     public boolean active();
@@ -700,7 +714,7 @@ public interface Ignite extends AutoCloseable {
      *
      * @param active If {@code True} start activation process. If {@code False} start deactivation process.
      * @throws IgniteException If there is an already started transaction or lock in the same thread.
-     * @deprecated Use {@link IgniteCluster#active(boolean)} instead.
+     * @deprecated Use {@link IgniteCluster#state(ClusterState)} instead.
      */
     @Deprecated
     public void active(boolean active);
@@ -731,13 +745,6 @@ public interface Ignite extends AutoCloseable {
     @Nullable public MemoryMetrics memoryMetrics(String dataRegionName);
 
     /**
-     * @return {@link PersistenceMetrics} snapshot.
-     * @deprecated Check the {@link ReadOnlyMetricRegistry} with "name=io.dataregion.{data_region_name}" instead.
-     */
-    @Deprecated
-    public PersistenceMetrics persistentStoreMetrics();
-
-    /**
      * Returns a collection of {@link DataRegionMetrics} that reflects page memory usage on this Apache Ignite node
      * instance.
      * Returns the collection that contains the latest snapshots for each memory region
@@ -746,6 +753,7 @@ public interface Ignite extends AutoCloseable {
      * @return Collection of {@link DataRegionMetrics} snapshots.
      * @deprecated Check the {@link ReadOnlyMetricRegistry} with "name=io.dataregion.{data_region_name}" instead.
      */
+    @Deprecated
     public Collection<DataRegionMetrics> dataRegionMetrics();
 
     /**
@@ -759,12 +767,6 @@ public interface Ignite extends AutoCloseable {
      * @return {@link DataRegionMetrics} snapshot or {@code null} if no memory region is configured under specified name.
      */
     @Nullable public DataRegionMetrics dataRegionMetrics(String memPlcName);
-
-    /**
-     * @return {@link DataStorageMetrics} snapshot.
-     * @deprecated Check the {@link ReadOnlyMetricRegistry} with "name=io.datastorage" instead.
-     */
-    public DataStorageMetrics dataStorageMetrics();
 
     /**
      * Gets an instance of {@link IgniteEncryption} interface.
@@ -788,7 +790,24 @@ public interface Ignite extends AutoCloseable {
      *     <li>List all pairs of tracing configuration coordinates and tracing configuration parameters.</li>
      * </ul>
      * @return {@link TracingConfigurationManager} instance.
+     * @deprecated The Ignite Tracing is deprecated and subject to removal in a future release. Ignite Tracing has been
+     * retired in favor of Ignite Performance Statistics and Ignite Metrics.
+     */
+    @Deprecated(forRemoval = true)
+    public @NotNull TracingConfigurationManager tracingConfiguration();
+
+    /**
+     * Underlying operations of returned Ignite instance are aware of application attributes.
+     * User defined functions can access the attributes with {@link SessionContextProvider} API.
+     * List of supported types of user defined functions that have access the attributes:
+     * <ul>
+     *     <li>{@link QuerySqlFunction}</li>
+     *     <li>{@link CacheInterceptor}</li>
+     * </ul>
+     *
+     * @param attrs Application attributes.
+     * @return Ignite instance that is aware of application attributes.
      */
     @IgniteExperimental
-    public @NotNull TracingConfigurationManager tracingConfiguration();
+    public Ignite withApplicationAttributes(Map<String, String> attrs);
 }

@@ -19,17 +19,21 @@
 package org.apache.ignite.internal.processors.query.h2;
 
 import java.util.List;
-import org.apache.ignite.internal.processors.query.NestedTxMode;
+import org.apache.ignite.internal.util.tostring.GridToStringInclude;
+import org.apache.ignite.internal.util.typedef.internal.S;
 
 /**
  * Query parameters which vary between requests having the same execution plan. Essentially, these are the arguments
  * of original {@link org.apache.ignite.cache.query.SqlFieldsQuery} which are not part of {@link QueryDescriptor}.
  */
+@GridToStringInclude(sensitive = true)
 public class QueryParameters {
     /** Arguments. */
+    @GridToStringInclude(sensitive = true)
     private final Object[] args;
 
     /** Partitions. */
+    @GridToStringInclude(sensitive = true)
     private final int[] parts;
 
     /** Timeout. */
@@ -41,16 +45,11 @@ public class QueryParameters {
     /** Page size. */
     private final int pageSize;
 
-    /** Data page scan enabled flag. */
-    private final Boolean dataPageScanEnabled;
-
-    /** Nexted transactional mode. */
-    private final NestedTxMode nestedTxMode;
-
     /** Auto-commit flag. */
     private final boolean autoCommit;
 
     /** Batched arguments. */
+    @GridToStringInclude(sensitive = true)
     private final List<Object[]> batchedArgs;
 
     /**
@@ -67,8 +66,6 @@ public class QueryParameters {
      * @param timeout Timeout.
      * @param lazy Lazy flag.
      * @param pageSize Page size.
-     * @param dataPageScanEnabled Data page scan enabled flag.
-     * @param nestedTxMode Nested TX mode.
      * @param autoCommit Auto-commit flag.
      * @param batchedArgs Batched arguments.
      * @param updateBatchSize Update internal batch size.
@@ -80,8 +77,6 @@ public class QueryParameters {
         int timeout,
         boolean lazy,
         int pageSize,
-        Boolean dataPageScanEnabled,
-        NestedTxMode nestedTxMode,
         boolean autoCommit,
         List<Object[]> batchedArgs,
         int updateBatchSize
@@ -91,8 +86,6 @@ public class QueryParameters {
         this.timeout = timeout;
         this.lazy = lazy;
         this.pageSize = pageSize;
-        this.dataPageScanEnabled = dataPageScanEnabled;
-        this.nestedTxMode = nestedTxMode;
         this.autoCommit = autoCommit;
         this.batchedArgs = batchedArgs;
         this.updateBatchSize = updateBatchSize;
@@ -136,20 +129,6 @@ public class QueryParameters {
     }
 
     /**
-     * @return Data page scan enabled flag.
-     */
-    public Boolean dataPageScanEnabled() {
-        return dataPageScanEnabled;
-    }
-
-    /**
-     * @return Nested TX mode.
-     */
-    public NestedTxMode nestedTxMode() {
-        return nestedTxMode;
-    }
-
-    /**
      * @return Auto-commit flag.
      */
     public boolean autoCommit() {
@@ -187,11 +166,14 @@ public class QueryParameters {
             this.timeout,
             this.lazy,
             this.pageSize,
-            this.dataPageScanEnabled,
-            this.nestedTxMode,
             this.autoCommit,
             null,
             this.updateBatchSize
         );
+    }
+
+    /** {@inheritDoc} */
+    @Override public String toString() {
+        return S.toString(QueryParameters.class, this);
     }
 }

@@ -25,6 +25,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import org.apache.ignite.IgniteCheckedException;
+import org.apache.ignite.cache.ReadRepairStrategy;
 import org.apache.ignite.cluster.ClusterNode;
 import org.apache.ignite.internal.IgniteInternalFuture;
 import org.apache.ignite.internal.processors.affinity.AffinityTopologyVersion;
@@ -33,19 +34,14 @@ import org.apache.ignite.internal.processors.cache.GridCacheContext;
 import org.apache.ignite.internal.processors.cache.GridCacheEntryEx;
 import org.apache.ignite.internal.processors.cache.GridCacheEntryRemovedException;
 import org.apache.ignite.internal.processors.cache.GridCacheMvccCandidate;
-import org.apache.ignite.internal.processors.cache.GridCacheOperation;
 import org.apache.ignite.internal.processors.cache.IgniteCacheExpiryPolicy;
 import org.apache.ignite.internal.processors.cache.KeyCacheObject;
 import org.apache.ignite.internal.processors.cache.distributed.GridDistributedCacheEntry;
-import org.apache.ignite.internal.processors.cache.distributed.GridDistributedLockCancelledException;
-import org.apache.ignite.internal.processors.cache.distributed.GridDistributedUnlockRequest;
+import org.apache.ignite.internal.processors.cache.distributed.GridNearUnlockRequest;
 import org.apache.ignite.internal.processors.cache.distributed.dht.GridDhtCache;
-import org.apache.ignite.internal.processors.cache.distributed.dht.GridDhtLockRequest;
 import org.apache.ignite.internal.processors.cache.distributed.dht.GridDhtUnlockRequest;
-import org.apache.ignite.internal.processors.cache.transactions.IgniteTxKey;
 import org.apache.ignite.internal.processors.cache.transactions.IgniteTxLocalEx;
 import org.apache.ignite.internal.processors.cache.version.GridCacheVersion;
-import org.apache.ignite.internal.transactions.IgniteTxRollbackCheckedException;
 import org.apache.ignite.internal.util.future.GridFinishedFuture;
 import org.apache.ignite.internal.util.lang.IgnitePair;
 import org.apache.ignite.internal.util.typedef.CI2;
@@ -54,11 +50,7 @@ import org.apache.ignite.internal.util.typedef.internal.CU;
 import org.apache.ignite.internal.util.typedef.internal.S;
 import org.apache.ignite.internal.util.typedef.internal.U;
 import org.apache.ignite.plugin.security.SecurityPermission;
-import org.apache.ignite.transactions.TransactionIsolation;
 import org.jetbrains.annotations.Nullable;
-
-import static org.apache.ignite.internal.processors.security.SecurityUtils.securitySubjectId;
-import static org.apache.ignite.transactions.TransactionConcurrency.PESSIMISTIC;
 
 /**
  * Near cache for transactional cache.
@@ -85,20 +77,22 @@ public class GridNearTransactionalCache<K, V> extends GridNearCacheAdapter<K, V>
     }
 
     /** {@inheritDoc} */
-    @Override public void start() throws IgniteCheckedException {
-        super.start();
+    @Override public void onKernalStart() throws IgniteCheckedException {
+        super.onKernalStart();
 
-        ctx.io().addCacheHandler(ctx.cacheId(), GridNearGetResponse.class, new CI2<UUID, GridNearGetResponse>() {
-            @Override public void apply(UUID nodeId, GridNearGetResponse res) {
-                processGetResponse(nodeId, res);
-            }
-        });
+        assert !ctx.isRecoveryMode() : "Registering message handlers in recovery mode [cacheName=" + name() + ']';
 
-        ctx.io().addCacheHandler(ctx.cacheId(), GridNearLockResponse.class, new CI2<UUID, GridNearLockResponse>() {
-            @Override public void apply(UUID nodeId, GridNearLockResponse res) {
-                processLockResponse(nodeId, res);
-            }
-        });
+        ctx.io().addCacheHandler(
+            ctx.cacheId(),
+            ctx.startTopologyVersion(),
+            GridNearGetResponse.class,
+            (CI2<UUID, GridNearGetResponse>)this::processGetResponse);
+
+        ctx.io().addCacheHandler(
+            ctx.cacheId(),
+            ctx.startTopologyVersion(),
+            GridNearLockResponse.class,
+            (CI2<UUID, GridNearLockResponse>)this::processLockResponse);
     }
 
     /**
@@ -121,14 +115,14 @@ public class GridNearTransactionalCache<K, V> extends GridNearCacheAdapter<K, V>
         String taskName,
         final boolean deserializeBinary,
         final boolean recovery,
-        final boolean readRepair,
+        final ReadRepairStrategy readRepairStrategy,
         final boolean skipVals,
         final boolean needVer
     ) {
         ctx.checkSecurity(SecurityPermission.CACHE_READ);
 
         if (F.isEmpty(keys))
-            return new GridFinishedFuture<>(Collections.<K, V>emptyMap());
+            return new GridFinishedFuture<>(Collections.emptyMap());
 
         warnIfUnordered(keys, BulkOperation.GET);
 
@@ -137,6 +131,8 @@ public class GridNearTransactionalCache<K, V> extends GridNearCacheAdapter<K, V>
         CacheOperationContext opCtx = ctx.operationContextPerCall();
 
         final boolean skipStore = opCtx != null && opCtx.skipStore();
+        final boolean skipReadThrough = opCtx != null && opCtx.skipReadThrough();
+        boolean keepBinaryInInterceptor = opCtx != null && opCtx.keepBinaryInInterceptor();
 
         if (tx != null && !tx.implicit() && !skipTx) {
             return asyncOp(tx, new AsyncOp<Map<K, V>>(keys) {
@@ -148,8 +144,10 @@ public class GridNearTransactionalCache<K, V> extends GridNearCacheAdapter<K, V>
                         skipVals,
                         false,
                         skipStore,
+                        skipReadThrough,
+                        keepBinaryInInterceptor,
                         recovery,
-                        readRepair,
+                        readRepairStrategy,
                         needVer);
                 }
             }, opCtx, /*retry*/false);
@@ -164,6 +162,7 @@ public class GridNearTransactionalCache<K, V> extends GridNearCacheAdapter<K, V>
             skipVals ? null : opCtx != null ? opCtx.expiry() : null,
             skipVals,
             skipStore,
+            skipReadThrough,
             needVer);
     }
 
@@ -232,9 +231,8 @@ public class GridNearTransactionalCache<K, V> extends GridNearCacheAdapter<K, V>
                             entry.doneRemote(
                                 req.version(),
                                 req.version(),
-                                null,
-                                req.committedVersions(),
-                                req.rolledbackVersions(),
+                                F.emptyIfNull(req.committedVersions()),
+                                F.emptyIfNull(req.rolledbackVersions()),
                                 /*system invalidate*/false);
 
                             // Note that we don't reorder completed versions here,
@@ -271,156 +269,6 @@ public class GridNearTransactionalCache<K, V> extends GridNearCacheAdapter<K, V>
     }
 
     /**
-     * @param nodeId Primary node ID.
-     * @param req Request.
-     * @return Remote transaction.
-     * @throws IgniteCheckedException If failed.
-     * @throws GridDistributedLockCancelledException If lock has been cancelled.
-     */
-    @Nullable public GridNearTxRemote startRemoteTx(UUID nodeId, GridDhtLockRequest req)
-        throws IgniteCheckedException, GridDistributedLockCancelledException {
-        List<KeyCacheObject> nearKeys = req.nearKeys();
-
-        GridNearTxRemote tx = null;
-
-        ClassLoader ldr = ctx.deploy().globalLoader();
-
-        if (ldr != null) {
-            Collection<IgniteTxKey> evicted = null;
-
-            // Avoid iterator creation.
-            for (int i = 0; i < nearKeys.size(); i++) {
-                KeyCacheObject key = nearKeys.get(i);
-
-                if (key == null)
-                    continue;
-
-                IgniteTxKey txKey = ctx.txKey(key);
-
-                if (log.isDebugEnabled())
-                    log.debug("Unmarshalled key: " + key);
-
-                GridNearCacheEntry entry = null;
-
-                while (true) {
-                    try {
-                        entry = peekExx(key);
-
-                        if (entry != null) {
-                            // Handle implicit locks for pessimistic transactions.
-                            if (req.inTx()) {
-                                tx = ctx.tm().nearTx(req.version());
-
-                                if (tx == null) {
-                                    tx = new GridNearTxRemote(
-                                        ctx.shared(),
-                                        req.topologyVersion(),
-                                        nodeId,
-                                        req.nearNodeId(),
-                                        req.nearXidVersion(),
-                                        req.version(),
-                                        null,
-                                        ctx.systemTx(),
-                                        ctx.ioPolicy(),
-                                        PESSIMISTIC,
-                                        req.isolation(),
-                                        req.isInvalidate(),
-                                        req.timeout(),
-                                        req.txSize(),
-                                        securitySubjectId(ctx),
-                                        req.taskNameHash(),
-                                        req.txLabel()
-                                    );
-
-                                    tx = ctx.tm().onCreated(null, tx);
-
-                                    if (tx == null || !ctx.tm().onStarted(tx))
-                                        throw new IgniteTxRollbackCheckedException("Failed to acquire lock " +
-                                            "(transaction has been completed): " + req.version());
-                                }
-
-                                tx.addEntry(ctx,
-                                    txKey,
-                                    GridCacheOperation.NOOP,
-                                    null /*Value.*/,
-                                    null /*dr version*/,
-                                    req.skipStore(),
-                                    req.keepBinary());
-                            }
-
-                            // Add remote candidate before reordering.
-                            // Owned candidates should be reordered inside entry lock.
-                            entry.addRemote(
-                                req.nodeId(),
-                                nodeId,
-                                req.threadId(),
-                                req.version(),
-                                tx != null,
-                                tx != null && tx.implicitSingle(),
-                                req.owned(entry.key())
-                            );
-
-                            if (!req.inTx())
-                                entry.touch();
-                        }
-                        else {
-                            if (evicted == null)
-                                evicted = new LinkedList<>();
-
-                            evicted.add(txKey);
-                        }
-
-                        // Double-check in case if sender node left the grid.
-                        if (ctx.discovery().node(req.nodeId()) == null) {
-                            if (log.isDebugEnabled())
-                                log.debug("Node requesting lock left grid (lock request will be ignored): " + req);
-
-                            if (tx != null)
-                                tx.rollbackRemoteTx();
-
-                            return null;
-                        }
-
-                        // Entry is legit.
-                        break;
-                    }
-                    catch (GridCacheEntryRemovedException ignored) {
-                        assert entry.obsoleteVersion() != null : "Obsolete flag not set on removed entry: " +
-                            entry;
-
-                        if (log.isDebugEnabled())
-                            log.debug("Received entry removed exception (will retry on renewed entry): " + entry);
-
-                        if (tx != null) {
-                            tx.clearEntry(txKey);
-
-                            if (log.isDebugEnabled())
-                                log.debug("Cleared removed entry from remote transaction (will retry) [entry=" +
-                                    entry + ", tx=" + tx + ']');
-                        }
-                    }
-                }
-            }
-
-            if (tx != null && evicted != null) {
-                assert !evicted.isEmpty();
-
-                for (IgniteTxKey evict : evicted)
-                    tx.addEvicted(evict);
-            }
-        }
-        else {
-            String err = "Failed to acquire deployment class loader for message: " + req;
-
-            U.warn(log, err);
-
-            throw new IgniteCheckedException(err);
-        }
-
-        return tx;
-    }
-
-    /**
      * @param nodeId Node ID.
      * @param res Response.
      */
@@ -428,7 +276,7 @@ public class GridNearTransactionalCache<K, V> extends GridNearCacheAdapter<K, V>
         assert nodeId != null;
         assert res != null;
 
-        GridNearLockFuture fut = (GridNearLockFuture)ctx.mvcc().<Boolean>versionedFuture(res.version(),
+        GridNearLockFuture fut = (GridNearLockFuture)ctx.mvcc().versionedFuture(res.version(),
             res.futureId());
 
         if (fut != null)
@@ -439,11 +287,10 @@ public class GridNearTransactionalCache<K, V> extends GridNearCacheAdapter<K, V>
     @Override protected IgniteInternalFuture<Boolean> lockAllAsync(
         Collection<KeyCacheObject> keys,
         long timeout,
+        long waitTimeout,
         IgniteTxLocalEx tx,
-        boolean isInvalidate,
         boolean isRead,
         boolean retval,
-        TransactionIsolation isolation,
         long createTtl,
         long accessTtl
     ) {
@@ -455,10 +302,12 @@ public class GridNearTransactionalCache<K, V> extends GridNearCacheAdapter<K, V>
             isRead,
             retval,
             timeout,
+            waitTimeout,
             createTtl,
             accessTtl,
-            CU.empty0(),
             opCtx != null && opCtx.skipStore(),
+            opCtx != null && opCtx.skipReadThrough(),
+            opCtx != null && opCtx.keepBinaryInInterceptor(),
             opCtx != null && opCtx.isKeepBinary(),
             opCtx != null && opCtx.recovery());
 
@@ -491,17 +340,18 @@ public class GridNearTransactionalCache<K, V> extends GridNearCacheAdapter<K, V>
             if (log.isDebugEnabled())
                 log.debug("Evicting dht-local entry from near cache [entry=" + e + ", tx=" + this + ']');
 
-            if (e.markObsolete(obsoleteVer))
-                return true;
+            return e.markObsolete(obsoleteVer);
         }
 
         return false;
     }
 
     /** {@inheritDoc} */
-    @Override public void unlockAll(Collection<? extends K> keys) {
+    @Override public boolean unlockAll(Collection<? extends K> keys) {
         if (keys.isEmpty())
-            return;
+            return true;
+
+        boolean locked = true;
 
         try {
             GridCacheVersion ver = null;
@@ -518,8 +368,11 @@ public class GridNearTransactionalCache<K, V> extends GridNearCacheAdapter<K, V>
 
                     GridDistributedCacheEntry entry = peekExx(cacheKey);
 
-                    if (entry == null)
+                    if (entry == null) {
+                        locked = false;
+
                         break; // While.
+                    }
 
                     try {
                         GridCacheMvccCandidate cand = entry.candidate(ctx.nodeId(), Thread.currentThread().getId());
@@ -535,7 +388,7 @@ public class GridNearTransactionalCache<K, V> extends GridNearCacheAdapter<K, V>
                                 Collection<ClusterNode> affNodes = CU.affinityNodes(ctx, cand.topologyVersion());
 
                                 if (F.isEmpty(affNodes))
-                                    return;
+                                    return locked;
 
                                 keyCnt = (int)Math.ceil((double)keys.size() / affNodes.size());
 
@@ -557,8 +410,7 @@ public class GridNearTransactionalCache<K, V> extends GridNearCacheAdapter<K, V>
                             GridNearUnlockRequest req = map.get(primary);
 
                             if (req == null) {
-                                map.put(primary, req = new GridNearUnlockRequest(ctx.cacheId(), keyCnt,
-                                    ctx.deploymentEnabled()));
+                                map.put(primary, req = new GridNearUnlockRequest(ctx.cacheId(), keyCnt));
 
                                 req.version(ver);
                             }
@@ -575,7 +427,7 @@ public class GridNearTransactionalCache<K, V> extends GridNearCacheAdapter<K, V>
                                     if (!primary.isLocal()) {
                                         assert req != null;
 
-                                        req.addKey(entry.key(), ctx);
+                                        req.addKey(entry.key());
                                     }
                                     else
                                         locKeys.add(cacheKey);
@@ -588,11 +440,10 @@ public class GridNearTransactionalCache<K, V> extends GridNearCacheAdapter<K, V>
                                         " [lock=" + rmv + ", curThreadId=" + Thread.currentThread().getId() + ']');
                             }
                         }
+                        else
+                            locked = false;
 
                         assert !topVer.equals(AffinityTopologyVersion.NONE) || cand == null;
-
-                        if (topVer.equals(AffinityTopologyVersion.NONE))
-                            topVer = ctx.affinity().affinityTopologyVersion();
 
                         entry.touch();
 
@@ -606,12 +457,12 @@ public class GridNearTransactionalCache<K, V> extends GridNearCacheAdapter<K, V>
             }
 
             if (ver == null)
-                return;
+                return locked;
 
             for (Map.Entry<ClusterNode, GridNearUnlockRequest> mapping : map.entrySet()) {
                 ClusterNode n = mapping.getKey();
 
-                GridDistributedUnlockRequest req = mapping.getValue();
+                GridNearUnlockRequest req = mapping.getValue();
 
                 if (n.isLocal())
                     dht.removeLocks(ctx.nodeId(), req.version(), locKeys, true);
@@ -623,6 +474,8 @@ public class GridNearTransactionalCache<K, V> extends GridNearCacheAdapter<K, V>
         catch (IgniteCheckedException ex) {
             U.error(log, "Failed to unlock the lock for keys: " + keys, ex);
         }
+
+        return locked;
     }
 
     /**
@@ -633,10 +486,36 @@ public class GridNearTransactionalCache<K, V> extends GridNearCacheAdapter<K, V>
      * @param keys Keys.
      */
     public void removeLocks(GridCacheVersion ver, Collection<KeyCacheObject> keys) {
+        removeLocks(ver, keys, false);
+    }
+
+    /**
+     * Removes locks regardless of whether they are owned or not for given
+     * version and keys. In savepoint mode lock version is not marked as globally cancelled.
+     *
+     * @param ver Lock version.
+     * @param keys Keys.
+     */
+    public void removeLocksForSavepoint(GridCacheVersion ver, Collection<KeyCacheObject> keys) {
+        removeLocks(ver, keys, true);
+    }
+
+    /**
+     * @param ver Lock version.
+     * @param keys Keys.
+     * @param forSavepoint Savepoint rollback flag.
+     */
+    private void removeLocks(
+        GridCacheVersion ver,
+        Collection<KeyCacheObject> keys,
+        boolean forSavepoint
+    ) {
         if (keys.isEmpty())
             return;
 
         try {
+            GridCacheVersion obsoleteVer = forSavepoint ? nextVersion() : null;
+
             int keyCnt = -1;
 
             Map<ClusterNode, GridNearUnlockRequest> map = null;
@@ -677,24 +556,33 @@ public class GridNearTransactionalCache<K, V> extends GridNearCacheAdapter<K, V>
                                     req = map.get(primary);
 
                                     if (req == null) {
-                                        map.put(primary, req = new GridNearUnlockRequest(ctx.cacheId(), keyCnt,
-                                            ctx.deploymentEnabled()));
+                                        map.put(primary, req = new GridNearUnlockRequest(ctx.cacheId(), keyCnt));
 
                                         req.version(ver);
+                                        req.forSavepoint(forSavepoint);
                                     }
                                 }
 
                                 // Remove candidate from local node first.
                                 if (entry.removeLock(cand.version())) {
+                                    if (forSavepoint)
+                                        evictNearEntry(entry, obsoleteVer, cand.topologyVersion());
+
                                     if (primary.isLocal()) {
-                                        dht.removeLocks(primary.id(), ver, F.asList(key), true);
+                                        dht.removeLocks(
+                                            primary.id(),
+                                            ver,
+                                            F.asList(key),
+                                            true,
+                                            forSavepoint
+                                        );
 
                                         assert req == null;
 
                                         continue;
                                     }
 
-                                    req.addKey(entry.key(), ctx);
+                                    req.addKey(entry.key());
                                 }
                             }
                         }
@@ -720,7 +608,7 @@ public class GridNearTransactionalCache<K, V> extends GridNearCacheAdapter<K, V>
             for (Map.Entry<ClusterNode, GridNearUnlockRequest> mapping : map.entrySet()) {
                 ClusterNode n = mapping.getKey();
 
-                GridDistributedUnlockRequest req = mapping.getValue();
+                GridNearUnlockRequest req = mapping.getValue();
 
                 if (!F.isEmpty(req.keys())) {
                     req.completedVersions(committed, rolledback);

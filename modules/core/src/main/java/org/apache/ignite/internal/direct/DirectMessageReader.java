@@ -20,78 +20,104 @@ package org.apache.ignite.internal.direct;
 import java.nio.ByteBuffer;
 import java.util.BitSet;
 import java.util.Collection;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.function.Function;
+import org.apache.ignite.IgniteException;
+import org.apache.ignite.internal.MessageSerializationContext;
 import org.apache.ignite.internal.direct.state.DirectMessageState;
 import org.apache.ignite.internal.direct.state.DirectMessageStateItem;
 import org.apache.ignite.internal.direct.stream.DirectByteBufferStream;
-import org.apache.ignite.internal.direct.stream.v1.DirectByteBufferStreamImplV1;
-import org.apache.ignite.internal.direct.stream.v2.DirectByteBufferStreamImplV2;
-import org.apache.ignite.internal.direct.stream.v3.DirectByteBufferStreamImplV3;
+import org.apache.ignite.internal.managers.communication.CompressedMessage;
 import org.apache.ignite.internal.processors.affinity.AffinityTopologyVersion;
+import org.apache.ignite.internal.processors.cache.CacheObject;
+import org.apache.ignite.internal.processors.cache.KeyCacheObject;
+import org.apache.ignite.internal.processors.cache.version.GridCacheVersion;
+import org.apache.ignite.internal.processors.cacheobject.IgniteCacheObjectProcessor;
+import org.apache.ignite.internal.util.GridLongList;
 import org.apache.ignite.internal.util.tostring.GridToStringInclude;
 import org.apache.ignite.internal.util.typedef.internal.S;
 import org.apache.ignite.lang.IgniteOutClosure;
+import org.apache.ignite.lang.IgniteProductVersion;
 import org.apache.ignite.lang.IgniteUuid;
 import org.apache.ignite.plugin.extensions.communication.Message;
-import org.apache.ignite.plugin.extensions.communication.MessageCollectionItemType;
+import org.apache.ignite.plugin.extensions.communication.MessageArrayType;
+import org.apache.ignite.plugin.extensions.communication.MessageCollectionType;
 import org.apache.ignite.plugin.extensions.communication.MessageFactory;
+import org.apache.ignite.plugin.extensions.communication.MessageMapType;
 import org.apache.ignite.plugin.extensions.communication.MessageReader;
+import org.apache.ignite.plugin.extensions.communication.RawField;
 import org.jetbrains.annotations.Nullable;
 
 /**
  * Message reader implementation.
  */
 public class DirectMessageReader implements MessageReader {
+    /** Empty buffer to release the payload reference from {@link #tmpReader} streams between compressed reads. */
+    private static final ByteBuffer EMPTY_BUF = ByteBuffer.wrap(new byte[0]);
+
     /** State. */
     @GridToStringInclude
     private final DirectMessageState<StateItem> state;
 
-    /** Protocol version. */
-    @GridToStringInclude
-    private final byte protoVer;
+    /** Message factory. */
+    private final MessageFactory msgFactory;
+
+    /** Cache object processor. */
+    private final IgniteCacheObjectProcessor cacheObjProc;
+
+    /** Buffer for reading. */
+    private ByteBuffer buf;
+
+    /**
+     * Cached stream of the current state item. Avoids re-resolving {@code state.item().stream} on every primitive
+     * read; updated only when the current item changes (buffer set / nested read enter or exit).
+     */
+    private DirectByteBufferStream curStream;
+
+    /** Reusable reader for compressed payload deserialization. Lazily created; thread-confined like the reader itself. */
+    private DirectMessageReader tmpReader;
 
     /** Whether last field was fully read. */
     private boolean lastRead;
 
     /**
      * @param msgFactory Message factory.
-     * @param protoVer Protocol version.
+     * @param cacheObjProc Cache object processor.
      */
-    public DirectMessageReader(final MessageFactory msgFactory, final byte protoVer) {
+    public DirectMessageReader(final MessageFactory msgFactory, IgniteCacheObjectProcessor cacheObjProc) {
+        this.msgFactory = msgFactory;
+        this.cacheObjProc = cacheObjProc;
+
         state = new DirectMessageState<>(StateItem.class, new IgniteOutClosure<StateItem>() {
             @Override public StateItem apply() {
-                return new StateItem(msgFactory, protoVer);
+                return new StateItem(msgFactory, cacheObjProc);
             }
         });
-
-        this.protoVer = protoVer;
     }
 
     /** {@inheritDoc} */
     @Override public void setBuffer(ByteBuffer buf) {
-        state.item().stream.setBuffer(buf);
+        this.buf = buf;
+
+        curStream = state.item().stream;
+
+        curStream.setBuffer(buf);
+    }
+
+    /**
+     * Gets but buffer to read from.
+     *
+     * @return Byte buffer.
+     */
+    public ByteBuffer getBuffer() {
+        return buf;
     }
 
     /** {@inheritDoc} */
-    @Override public void setCurrentReadClass(Class<? extends Message> msgCls) {
-        // No-op.
-    }
-
-    /** {@inheritDoc} */
-    @Override public boolean beforeMessageRead() {
-        return true;
-    }
-
-    /** {@inheritDoc}
-     * @param msgCls*/
-    @Override public boolean afterMessageRead(Class<? extends Message> msgCls) {
-        return true;
-    }
-
-    /** {@inheritDoc} */
-    @Override public byte readByte(String name) {
-        DirectByteBufferStream stream = state.item().stream;
+    @Override public byte readByte() {
+        DirectByteBufferStream stream = curStream;
 
         byte val = stream.readByte();
 
@@ -101,8 +127,8 @@ public class DirectMessageReader implements MessageReader {
     }
 
     /** {@inheritDoc} */
-    @Override public short readShort(String name) {
-        DirectByteBufferStream stream = state.item().stream;
+    @Override public short readShort() {
+        DirectByteBufferStream stream = curStream;
 
         short val = stream.readShort();
 
@@ -112,8 +138,8 @@ public class DirectMessageReader implements MessageReader {
     }
 
     /** {@inheritDoc} */
-    @Override public int readInt(String name) {
-        DirectByteBufferStream stream = state.item().stream;
+    @Override public int readInt() {
+        DirectByteBufferStream stream = curStream;
 
         int val = stream.readInt();
 
@@ -123,13 +149,8 @@ public class DirectMessageReader implements MessageReader {
     }
 
     /** {@inheritDoc} */
-    @Override public int readInt(String name, int dflt) {
-        return readInt(name);
-    }
-
-    /** {@inheritDoc} */
-    @Override public long readLong(String name) {
-        DirectByteBufferStream stream = state.item().stream;
+    @Override public long readLong() {
+        DirectByteBufferStream stream = curStream;
 
         long val = stream.readLong();
 
@@ -139,8 +160,8 @@ public class DirectMessageReader implements MessageReader {
     }
 
     /** {@inheritDoc} */
-    @Override public float readFloat(String name) {
-        DirectByteBufferStream stream = state.item().stream;
+    @Override public float readFloat() {
+        DirectByteBufferStream stream = curStream;
 
         float val = stream.readFloat();
 
@@ -150,8 +171,8 @@ public class DirectMessageReader implements MessageReader {
     }
 
     /** {@inheritDoc} */
-    @Override public double readDouble(String name) {
-        DirectByteBufferStream stream = state.item().stream;
+    @Override public double readDouble() {
+        DirectByteBufferStream stream = curStream;
 
         double val = stream.readDouble();
 
@@ -161,8 +182,8 @@ public class DirectMessageReader implements MessageReader {
     }
 
     /** {@inheritDoc} */
-    @Override public char readChar(String name) {
-        DirectByteBufferStream stream = state.item().stream;
+    @Override public char readChar() {
+        DirectByteBufferStream stream = curStream;
 
         char val = stream.readChar();
 
@@ -172,8 +193,8 @@ public class DirectMessageReader implements MessageReader {
     }
 
     /** {@inheritDoc} */
-    @Override public boolean readBoolean(String name) {
-        DirectByteBufferStream stream = state.item().stream;
+    @Override public boolean readBoolean() {
+        DirectByteBufferStream stream = curStream;
 
         boolean val = stream.readBoolean();
 
@@ -183,8 +204,8 @@ public class DirectMessageReader implements MessageReader {
     }
 
     /** {@inheritDoc} */
-    @Nullable @Override public byte[] readByteArray(String name) {
-        DirectByteBufferStream stream = state.item().stream;
+    @Nullable @Override public byte[] readByteArray() {
+        DirectByteBufferStream stream = curStream;
 
         byte[] arr = stream.readByteArray();
 
@@ -194,8 +215,8 @@ public class DirectMessageReader implements MessageReader {
     }
 
     /** {@inheritDoc} */
-    @Nullable @Override public short[] readShortArray(String name) {
-        DirectByteBufferStream stream = state.item().stream;
+    @Nullable @Override public short[] readShortArray() {
+        DirectByteBufferStream stream = curStream;
 
         short[] arr = stream.readShortArray();
 
@@ -205,8 +226,8 @@ public class DirectMessageReader implements MessageReader {
     }
 
     /** {@inheritDoc} */
-    @Nullable @Override public int[] readIntArray(String name) {
-        DirectByteBufferStream stream = state.item().stream;
+    @Nullable @Override public int[] readIntArray() {
+        DirectByteBufferStream stream = curStream;
 
         int[] arr = stream.readIntArray();
 
@@ -216,8 +237,8 @@ public class DirectMessageReader implements MessageReader {
     }
 
     /** {@inheritDoc} */
-    @Nullable @Override public long[] readLongArray(String name) {
-        DirectByteBufferStream stream = state.item().stream;
+    @Nullable @Override public long[] readLongArray() {
+        DirectByteBufferStream stream = curStream;
 
         long[] arr = stream.readLongArray();
 
@@ -227,8 +248,8 @@ public class DirectMessageReader implements MessageReader {
     }
 
     /** {@inheritDoc} */
-    @Nullable @Override public float[] readFloatArray(String name) {
-        DirectByteBufferStream stream = state.item().stream;
+    @Nullable @Override public float[] readFloatArray() {
+        DirectByteBufferStream stream = curStream;
 
         float[] arr = stream.readFloatArray();
 
@@ -238,8 +259,8 @@ public class DirectMessageReader implements MessageReader {
     }
 
     /** {@inheritDoc} */
-    @Nullable @Override public double[] readDoubleArray(String name) {
-        DirectByteBufferStream stream = state.item().stream;
+    @Nullable @Override public double[] readDoubleArray() {
+        DirectByteBufferStream stream = curStream;
 
         double[] arr = stream.readDoubleArray();
 
@@ -249,8 +270,8 @@ public class DirectMessageReader implements MessageReader {
     }
 
     /** {@inheritDoc} */
-    @Nullable @Override public char[] readCharArray(String name) {
-        DirectByteBufferStream stream = state.item().stream;
+    @Nullable @Override public char[] readCharArray() {
+        DirectByteBufferStream stream = curStream;
 
         char[] arr = stream.readCharArray();
 
@@ -260,8 +281,8 @@ public class DirectMessageReader implements MessageReader {
     }
 
     /** {@inheritDoc} */
-    @Nullable @Override public boolean[] readBooleanArray(String name) {
-        DirectByteBufferStream stream = state.item().stream;
+    @Nullable @Override public boolean[] readBooleanArray() {
+        DirectByteBufferStream stream = curStream;
 
         boolean[] arr = stream.readBooleanArray();
 
@@ -271,8 +292,8 @@ public class DirectMessageReader implements MessageReader {
     }
 
     /** {@inheritDoc} */
-    @Override public String readString(String name) {
-        DirectByteBufferStream stream = state.item().stream;
+    @Override public String readString() {
+        DirectByteBufferStream stream = curStream;
 
         String val = stream.readString();
 
@@ -282,8 +303,8 @@ public class DirectMessageReader implements MessageReader {
     }
 
     /** {@inheritDoc} */
-    @Override public BitSet readBitSet(String name) {
-        DirectByteBufferStream stream = state.item().stream;
+    @Override public BitSet readBitSet() {
+        DirectByteBufferStream stream = curStream;
 
         BitSet val = stream.readBitSet();
 
@@ -293,8 +314,8 @@ public class DirectMessageReader implements MessageReader {
     }
 
     /** {@inheritDoc} */
-    @Override public UUID readUuid(String name) {
-        DirectByteBufferStream stream = state.item().stream;
+    @Override public UUID readUuid() {
+        DirectByteBufferStream stream = curStream;
 
         UUID val = stream.readUuid();
 
@@ -304,8 +325,8 @@ public class DirectMessageReader implements MessageReader {
     }
 
     /** {@inheritDoc} */
-    @Override public IgniteUuid readIgniteUuid(String name) {
-        DirectByteBufferStream stream = state.item().stream;
+    @Override public IgniteUuid readIgniteUuid() {
+        DirectByteBufferStream stream = curStream;
 
         IgniteUuid val = stream.readIgniteUuid();
 
@@ -315,25 +336,75 @@ public class DirectMessageReader implements MessageReader {
     }
 
     /** {@inheritDoc} */
-    @Override public AffinityTopologyVersion readAffinityTopologyVersion(String name) {
-        if (protoVer >= 3) {
-            DirectByteBufferStream stream = state.item().stream;
+    @Override public AffinityTopologyVersion readAffinityTopologyVersion() {
+        DirectByteBufferStream stream = curStream;
 
-            AffinityTopologyVersion val = stream.readAffinityTopologyVersion();
+        AffinityTopologyVersion val = stream.readAffinityTopologyVersion();
+
+        lastRead = stream.lastFinished();
+
+        return val;
+    }
+
+    /** {@inheritDoc} */
+    @Nullable @Override public <T extends Message> T readMessage(boolean compress, MessageSerializationContext ctx) {
+        DirectByteBufferStream stream = curStream;
+
+        T msg;
+
+        if (compress)
+            msg = readCompressedMessageAndDeserialize(
+                stream,
+                r -> r.state.item().stream.readMessage(r, ctx),
+                ctx
+            );
+        else {
+            msg = stream.readMessage(this, ctx);
 
             lastRead = stream.lastFinished();
-
-            return val;
         }
 
-        return readMessage(name);
+        return msg;
     }
 
     /** {@inheritDoc} */
-    @Nullable @Override public <T extends Message> T readMessage(String name) {
-        DirectByteBufferStream stream = state.item().stream;
+    @Override public CacheObject readCacheObject() {
+        DirectByteBufferStream stream = curStream;
 
-        T msg = stream.readMessage(this);
+        CacheObject val = stream.readCacheObject();
+
+        lastRead = stream.lastFinished();
+
+        return val;
+    }
+
+    /** {@inheritDoc} */
+    @Override public KeyCacheObject readKeyCacheObject() {
+        DirectByteBufferStream stream = curStream;
+
+        KeyCacheObject key = stream.readKeyCacheObject();
+
+        lastRead = stream.lastFinished();
+
+        return key;
+    }
+
+    /** {@inheritDoc} */
+    @Override public GridLongList readGridLongList() {
+        DirectByteBufferStream stream = curStream;
+
+        GridLongList ll = stream.readGridLongList();
+
+        lastRead = stream.lastFinished();
+
+        return ll;
+    }
+
+    /** {@inheritDoc} */
+    @Override public <T> T[] readObjectArray(MessageArrayType type, MessageSerializationContext ctx) {
+        DirectByteBufferStream stream = curStream;
+
+        T[] msg = stream.readObjectArray(type, this, ctx);
 
         lastRead = stream.lastFinished();
 
@@ -341,21 +412,10 @@ public class DirectMessageReader implements MessageReader {
     }
 
     /** {@inheritDoc} */
-    @Override public <T> T[] readObjectArray(String name, MessageCollectionItemType itemType, Class<T> itemCls) {
-        DirectByteBufferStream stream = state.item().stream;
+    @Override public <C extends Collection<?>> C readCollection(MessageCollectionType type, MessageSerializationContext ctx) {
+        DirectByteBufferStream stream = curStream;
 
-        T[] msg = stream.readObjectArray(itemType, itemCls, this);
-
-        lastRead = stream.lastFinished();
-
-        return msg;
-    }
-
-    /** {@inheritDoc} */
-    @Override public <C extends Collection<?>> C readCollection(String name, MessageCollectionItemType itemType) {
-        DirectByteBufferStream stream = state.item().stream;
-
-        C col = stream.readCollection(itemType, this);
+        C col = stream.readCollection(type, this, ctx);
 
         lastRead = stream.lastFinished();
 
@@ -363,15 +423,46 @@ public class DirectMessageReader implements MessageReader {
     }
 
     /** {@inheritDoc} */
-    @Override public <M extends Map<?, ?>> M readMap(String name, MessageCollectionItemType keyType,
-        MessageCollectionItemType valType, boolean linked) {
-        DirectByteBufferStream stream = state.item().stream;
+    @Override public <M extends Map<?, ?>> M readMap(MessageMapType type, boolean compress, MessageSerializationContext ctx) {
+        DirectByteBufferStream stream = curStream;
 
-        M map = stream.readMap(keyType, valType, linked, this);
+        M map;
+
+        if (compress)
+            map = readCompressedMessageAndDeserialize(
+                stream,
+                r -> r.state.item().stream.readMap(type, r, ctx),
+                ctx
+            );
+        else {
+            map = stream.readMap(type, this, ctx);
+
+            lastRead = stream.lastFinished();
+        }
+
+        return map;
+    }
+
+    /** {@inheritDoc} */
+    @Override public IgniteProductVersion readIgniteProductVersion() {
+        DirectByteBufferStream stream = curStream;
+
+        IgniteProductVersion v = stream.readIgniteProductVersion();
 
         lastRead = stream.lastFinished();
 
-        return map;
+        return v;
+    }
+
+    /** {@inheritDoc} */
+    @Override public GridCacheVersion readGridCacheVersion() {
+        DirectByteBufferStream stream = curStream;
+
+        GridCacheVersion v = stream.readGridCacheVersion();
+
+        lastRead = stream.lastFinished();
+
+        return v;
     }
 
     /** {@inheritDoc} */
@@ -390,13 +481,26 @@ public class DirectMessageReader implements MessageReader {
     }
 
     /** {@inheritDoc} */
-    @Override public void beforeInnerMessageRead() {
-        state.forward();
+    @Override public void decrementState() {
+        state.item().state--;
     }
 
     /** {@inheritDoc} */
-    @Override public void afterInnerMessageRead(boolean finished) {
+    @Override public void beforeNestedRead() {
+        state.forward();
+
+        curStream = state.item().stream;
+
+        curStream.setBuffer(buf);
+    }
+
+    /** {@inheritDoc} */
+    @Override public void afterNestedRead(boolean finished) {
         state.backward(finished);
+
+        curStream = state.item().stream;
+
+        curStream.setBuffer(buf);
     }
 
     /** {@inheritDoc} */
@@ -407,6 +511,97 @@ public class DirectMessageReader implements MessageReader {
     /** {@inheritDoc} */
     @Override public String toString() {
         return S.toString(DirectMessageReader.class, this);
+    }
+
+    /** @return Deserialized object. */
+    private <T> T readCompressedMessageAndDeserialize(
+        DirectByteBufferStream stream,
+        Function<DirectMessageReader, T> fun,
+        MessageSerializationContext ctx
+    ) {
+        Message msg = stream.readMessage(this, ctx);
+
+        lastRead = stream.lastFinished();
+
+        if (!lastRead || msg == null)
+            return null;
+
+        assert msg instanceof CompressedMessage : msg;
+
+        CompressedMessage msg0 = (CompressedMessage)msg;
+
+        if (msg0.dataSize() == 0)
+            return null;
+
+        // Reuse the temp reader across fields/messages instead of allocating a fresh state stack each time.
+        if (tmpReader == null)
+            tmpReader = new DirectMessageReader(msgFactory, cacheObjProc);
+        else
+            tmpReader.reset();
+
+        tmpReader.setBuffer(ByteBuffer.wrap(msg0.uncompressed()));
+
+        T res;
+
+        boolean ok = false;
+
+        try {
+            res = fun.apply(tmpReader);
+
+            // The payload buffer is always complete, so a partial read means a corrupted stream, not a lack of data.
+            if (!tmpReader.state.item().stream.lastFinished()) {
+                throw new IgniteException("Failed to deserialize compressed payload: uncompressed data ended " +
+                    "unexpectedly [dataSize=" + msg0.dataSize() + ']');
+            }
+
+            ok = true;
+        }
+        finally {
+            // Don't reuse a reader with half-read state.
+            if (!ok)
+                tmpReader = null;
+        }
+
+        // Don't pin the payload: the reader lives as long as the connection.
+        tmpReader.releasePayload();
+
+        lastRead = true;
+
+        return res;
+    }
+
+    /** Releases the payload buffer reference from all streams of this reader. */
+    private void releasePayload() {
+        buf = EMPTY_BUF;
+
+        state.forEachItem(item -> item.stream.setBuffer(EMPTY_BUF));
+    }
+
+    /** {@inheritDoc} */
+    @Override public List<RawField> readRawFields() {
+        DirectByteBufferStream stream = curStream;
+
+        List<RawField> res = stream.readRawFields();
+
+        lastRead = stream.lastFinished();
+
+        return res;
+    }
+
+    /** {@inheritDoc} */
+    @Override public <T> T deserializeRawField(RawField f, Function<MessageReader, T> valueReader) {
+        if (tmpReader == null)
+            tmpReader = new DirectMessageReader(msgFactory, cacheObjProc);
+        else
+            tmpReader.reset();
+
+        tmpReader.setBuffer(ByteBuffer.wrap(f.bytes()));
+
+        T val = valueReader.apply(tmpReader);
+
+        assert tmpReader.isLastRead() : f;
+
+        return val;
     }
 
     /**
@@ -420,28 +615,10 @@ public class DirectMessageReader implements MessageReader {
 
         /**
          * @param msgFactory Message factory.
-         * @param protoVer Protocol version.
+         * @param cacheObjProc Cache object processor.
          */
-        public StateItem(MessageFactory msgFactory, byte protoVer) {
-            switch (protoVer) {
-                case 1:
-                    stream = new DirectByteBufferStreamImplV1(msgFactory);
-
-                    break;
-
-                case 2:
-                    stream = new DirectByteBufferStreamImplV2(msgFactory);
-
-                    break;
-
-                case 3:
-                    stream = new DirectByteBufferStreamImplV3(msgFactory);
-
-                    break;
-
-                default:
-                    throw new IllegalStateException("Invalid protocol version: " + protoVer);
-            }
+        public StateItem(MessageFactory msgFactory, IgniteCacheObjectProcessor cacheObjProc) {
+            stream = new DirectByteBufferStream(msgFactory, cacheObjProc);
         }
 
         /** {@inheritDoc} */

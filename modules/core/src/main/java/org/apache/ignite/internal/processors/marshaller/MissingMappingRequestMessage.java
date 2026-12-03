@@ -16,11 +16,9 @@
  */
 package org.apache.ignite.internal.processors.marshaller;
 
-import java.nio.ByteBuffer;
+import org.apache.ignite.internal.Order;
 import org.apache.ignite.internal.util.typedef.internal.S;
-import org.apache.ignite.plugin.extensions.communication.Message;
-import org.apache.ignite.plugin.extensions.communication.MessageReader;
-import org.apache.ignite.plugin.extensions.communication.MessageWriter;
+import org.apache.ignite.plugin.extensions.communication.AbstractMessage;
 
 /**
  * Client node receives discovery messages in asynchronous mode
@@ -34,15 +32,14 @@ import org.apache.ignite.plugin.extensions.communication.MessageWriter;
  * If server node where mapping request was sent to leaves the cluster for some reason
  * mapping request gets automatically resent to the next alive server node in topology.
  */
-public class MissingMappingRequestMessage implements Message {
+public class MissingMappingRequestMessage extends AbstractMessage {
     /** */
-    private static final long serialVersionUID = 0L;
+    @Order(0)
+    byte platformId;
 
     /** */
-    private byte platformId;
-
-    /** */
-    private int typeId;
+    @Order(1)
+    int typeId;
 
     /**
      * Default constructor.
@@ -58,79 +55,6 @@ public class MissingMappingRequestMessage implements Message {
     MissingMappingRequestMessage(byte platformId, int typeId) {
         this.platformId = platformId;
         this.typeId = typeId;
-    }
-
-    /** {@inheritDoc} */
-    @Override public boolean writeTo(ByteBuffer buf, MessageWriter writer) {
-        writer.setBuffer(buf);
-
-        if (!writer.isHeaderWritten()) {
-            if (!writer.writeHeader(directType(), fieldsCount()))
-                return false;
-
-            writer.onHeaderWritten();
-        }
-
-        switch (writer.state()) {
-            case 0:
-                if (!writer.writeByte("platformId", platformId))
-                    return false;
-
-                writer.incrementState();
-
-            case 1:
-                if (!writer.writeInt("typeId", typeId))
-                    return false;
-
-                writer.incrementState();
-
-        }
-
-        return true;
-    }
-
-    /** {@inheritDoc} */
-    @Override public boolean readFrom(ByteBuffer buf, MessageReader reader) {
-        reader.setBuffer(buf);
-
-        if (!reader.beforeMessageRead())
-            return false;
-
-        switch (reader.state()) {
-            case 0:
-                platformId = reader.readByte("platformId");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 1:
-                typeId = reader.readInt("typeId");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-        }
-
-        return reader.afterMessageRead(MissingMappingRequestMessage.class);
-    }
-
-    /** {@inheritDoc} */
-    @Override public short directType() {
-        return 78;
-    }
-
-    /** {@inheritDoc} */
-    @Override public byte fieldsCount() {
-        return 2;
-    }
-
-    /** {@inheritDoc} */
-    @Override public void onAckReceived() {
-        // No-op.
     }
 
     /** */

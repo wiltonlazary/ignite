@@ -53,6 +53,8 @@ import org.apache.ignite.internal.util.typedef.T2;
 import org.apache.ignite.lang.IgniteCallable;
 import org.apache.ignite.lang.IgniteClosure;
 import org.apache.ignite.lang.IgniteRunnable;
+import org.apache.ignite.marshaller.Marshallers;
+import org.apache.ignite.marshaller.jdk.JdkMarshaller;
 import org.apache.ignite.resources.IgniteInstanceResource;
 import org.apache.ignite.transactions.Transaction;
 import org.jetbrains.annotations.Nullable;
@@ -61,7 +63,7 @@ import org.junit.Test;
 import static java.util.Collections.singleton;
 import static java.util.Collections.singletonList;
 import static java.util.Collections.singletonMap;
-import static org.apache.ignite.plugin.security.SecurityPermissionSetBuilder.ALLOW_ALL;
+import static org.apache.ignite.plugin.security.SecurityPermissionSetBuilder.ALL_PERMISSIONS;
 
 /**
  * A user-defined code inside the sandbox can use the public API of Ignite without additional
@@ -132,11 +134,11 @@ public class IgniteOperationsInsideSandboxTest extends AbstractSandboxTest {
 
     /** {@inheritDoc} */
     @Override protected void prepareCluster() throws Exception {
-        startGrid(SRV, ALLOW_ALL, false);
+        startGrid(SRV, ALL_PERMISSIONS, false);
 
-        startGrid("srv_2", ALLOW_ALL, false);
+        startGrid("srv_2", ALL_PERMISSIONS, false);
 
-        startGrid(CLNT_ALLOWED_WRITE_PROP, ALLOW_ALL, true);
+        startGrid(CLNT_ALLOWED_WRITE_PROP, ALL_PERMISSIONS, true);
     }
 
     /** */
@@ -304,6 +306,9 @@ public class IgniteOperationsInsideSandboxTest extends AbstractSandboxTest {
                     ignite.cache(TEST_CACHE).put(0, new Object());
                     BinaryObject obj = (BinaryObject)ignite.cache(TEST_CACHE).withKeepBinary().get(0);
                     obj.toString();
+
+                    JdkMarshaller jdk = Marshallers.jdk();
+                    jdk.toString();
                 }
             });
     }

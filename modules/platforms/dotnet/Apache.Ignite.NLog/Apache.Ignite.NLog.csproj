@@ -10,13 +10,14 @@
     <DelaySign>false</DelaySign>
     <AssemblyOriginatorKeyFile>Apache.Ignite.NLog.snk</AssemblyOriginatorKeyFile>
     <IsPackable>true</IsPackable>
+    <PackageId>Apache.Ignite.NLog</PackageId>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <Description>Apache Ignite NLog Logger.</Description>
     <CodeAnalysisRuleSet>..\Apache.Ignite.ruleset</CodeAnalysisRuleSet>
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="NLog" Version="4.3.7" />
+    <PackageReference Include="NLog" Version="4.5.0" />
     <ProjectReference Include="..\Apache.Ignite.Core\Apache.Ignite.Core.csproj" />
 
     <!--

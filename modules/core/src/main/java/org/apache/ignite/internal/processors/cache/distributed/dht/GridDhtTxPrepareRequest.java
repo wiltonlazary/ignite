@@ -17,24 +17,19 @@
 
 package org.apache.ignite.internal.processors.cache.distributed.dht;
 
-import java.io.Externalizable;
-import java.nio.ByteBuffer;
-import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.Collection;
 import java.util.Collections;
-import java.util.Iterator;
-import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import org.apache.ignite.IgniteCheckedException;
-import org.apache.ignite.internal.GridDirectCollection;
-import org.apache.ignite.internal.GridDirectTransient;
+import org.apache.ignite.internal.Marshalled;
+import org.apache.ignite.internal.Order;
 import org.apache.ignite.internal.processors.affinity.AffinityTopologyVersion;
+import org.apache.ignite.internal.processors.cache.DeployableMessage;
 import org.apache.ignite.internal.processors.cache.GridCacheContext;
 import org.apache.ignite.internal.processors.cache.GridCacheSharedContext;
 import org.apache.ignite.internal.processors.cache.distributed.GridDistributedTxPrepareRequest;
-import org.apache.ignite.internal.processors.cache.mvcc.MvccSnapshot;
 import org.apache.ignite.internal.processors.cache.transactions.IgniteTxEntry;
 import org.apache.ignite.internal.processors.cache.transactions.IgniteTxKey;
 import org.apache.ignite.internal.processors.cache.version.GridCacheVersion;
@@ -43,80 +38,77 @@ import org.apache.ignite.internal.util.tostring.GridToStringInclude;
 import org.apache.ignite.internal.util.typedef.internal.S;
 import org.apache.ignite.internal.util.typedef.internal.U;
 import org.apache.ignite.lang.IgniteUuid;
-import org.apache.ignite.plugin.extensions.communication.MessageCollectionItemType;
-import org.apache.ignite.plugin.extensions.communication.MessageReader;
-import org.apache.ignite.plugin.extensions.communication.MessageWriter;
 import org.jetbrains.annotations.Nullable;
 
 /**
  * DHT prepare request.
  */
-public class GridDhtTxPrepareRequest extends GridDistributedTxPrepareRequest {
-    /** */
-    private static final long serialVersionUID = 0L;
-
+public class GridDhtTxPrepareRequest extends GridDistributedTxPrepareRequest implements DeployableMessage {
     /** Max order. */
-    private UUID nearNodeId;
+    @Order(0)
+    UUID nearNodeId;
 
     /** Future ID. */
-    private IgniteUuid futId;
+    @Order(1)
+    IgniteUuid futId;
 
     /** Mini future ID. */
-    private int miniId;
+    @Order(2)
+    int miniId;
 
     /** Topology version. */
-    private AffinityTopologyVersion topVer;
+    @Order(3)
+    AffinityTopologyVersion topVer;
 
     /** Invalidate near entries flags. */
-    private BitSet invalidateNearEntries;
+    @Order(4)
+    BitSet invalidateNearEntries;
 
     /** Near writes. */
+    @Order(5)
     @GridToStringInclude
-    @GridDirectCollection(IgniteTxEntry.class)
-    private Collection<IgniteTxEntry> nearWrites;
+    Collection<IgniteTxEntry> nearWrites;
 
     /** Owned versions by key. */
     @GridToStringInclude
-    @GridDirectTransient
-    private Map<IgniteTxKey, GridCacheVersion> owned;
+    @Marshalled(keys = "ownedKeys", values = "ownedVals")
+    Map<IgniteTxKey, GridCacheVersion> owned;
 
     /** Owned keys. */
-    @GridDirectCollection(IgniteTxKey.class)
-    private Collection<IgniteTxKey> ownedKeys;
+    @Order(6)
+    Collection<IgniteTxKey> ownedKeys;
 
     /** Owned values. */
-    @GridDirectCollection(GridCacheVersion.class)
-    private Collection<GridCacheVersion> ownedVals;
+    @Order(7)
+    Collection<GridCacheVersion> ownedVals;
 
     /** */
-    @GridDirectCollection(PartitionUpdateCountersMessage.class)
-    private Collection<PartitionUpdateCountersMessage> updCntrs;
+    @Order(8)
+    Collection<PartitionUpdateCountersMessage> updCntrs;
 
     /** Near transaction ID. */
-    private GridCacheVersion nearXidVer;
+    @Order(9)
+    GridCacheVersion nearXidVer;
 
     /** Task name hash. */
-    private int taskNameHash;
+    @Order(10)
+    int taskNameHash;
 
     /** Preload keys. */
-    private BitSet preloadKeys;
-
-    /** */
-    @GridDirectTransient
-    private List<IgniteTxKey> nearWritesCacheMissed;
-
-    /** */
-    private MvccSnapshot mvccSnapshot;
+    @Order(11)
+    BitSet preloadKeys;
 
     /** {@code True} if remote tx should skip adding itself to completed versions map on finish. */
-    private boolean skipCompletedVers;
+    @Order(12)
+    boolean skipCompletedVers;
 
     /** Transaction label. */
+    @Order(13)
     @GridToStringInclude
-    @Nullable private String txLbl;
+    @Nullable String txLbl;
 
     /**
-     * Empty constructor required for {@link Externalizable}.
+     * Empty constructor.
      */
     public GridDhtTxPrepareRequest() {
         // No-op.
@@ -133,11 +125,9 @@ public class GridDhtTxPrepareRequest extends GridDistributedTxPrepareRequest {
      * @param txNodes Transaction nodes mapping.
      * @param nearXidVer Near transaction ID.
      * @param last {@code True} if this is last prepare request for node.
-     * @param addDepInfo Deployment info flag.
      * @param storeWriteThrough Cache store write through flag.
      * @param retVal Need return value flag
-     * @param mvccSnapshot Mvcc snapshot.
-     * @param updCntrs Update counters for mvcc Tx.
+     * @param updCntrs Update counters for Tx.
      */
     public GridDhtTxPrepareRequest(
         IgniteUuid futId,
@@ -152,20 +142,11 @@ public class GridDhtTxPrepareRequest extends GridDistributedTxPrepareRequest {
         boolean last,
         boolean onePhaseCommit,
         int taskNameHash,
-        boolean addDepInfo,
         boolean storeWriteThrough,
         boolean retVal,
-        MvccSnapshot mvccSnapshot,
-        Collection<PartitionUpdateCountersMessage> updCntrs) {
-        super(tx,
-            timeout,
-            null,
-            dhtWrites,
-            txNodes,
-            retVal,
-            last,
-            onePhaseCommit,
-            addDepInfo);
+        Collection<PartitionUpdateCountersMessage> updCntrs
+    ) {
+        super(tx, timeout, null, dhtWrites, txNodes, retVal, last, onePhaseCommit);
 
         assert futId != null;
         assert miniId != 0;
@@ -176,7 +157,6 @@ public class GridDhtTxPrepareRequest extends GridDistributedTxPrepareRequest {
         this.miniId = miniId;
         this.nearXidVer = nearXidVer;
         this.taskNameHash = taskNameHash;
-        this.mvccSnapshot = mvccSnapshot;
         this.updCntrs = updCntrs;
 
         storeWriteThrough(storeWriteThrough);
@@ -192,24 +172,10 @@ public class GridDhtTxPrepareRequest extends GridDistributedTxPrepareRequest {
     }
 
     /**
-     * @return Mvcc info.
-     */
-    public MvccSnapshot mvccSnapshot() {
-        return mvccSnapshot;
-    }
-
-    /**
      * @return Update counters list.
      */
     public Collection<PartitionUpdateCountersMessage> updateCounters() {
         return updCntrs;
-    }
-
-    /**
-     * @return Near cache writes for which cache was not found (possible if client near cache was closed).
-     */
-    @Nullable public List<IgniteTxKey> nearWritesCacheMissed() {
-        return nearWritesCacheMissed;
     }
 
     /**
@@ -237,7 +203,7 @@ public class GridDhtTxPrepareRequest extends GridDistributedTxPrepareRequest {
      * @return Near writes.
      */
     public Collection<IgniteTxEntry> nearWrites() {
-        return nearWrites == null ? Collections.<IgniteTxEntry>emptyList() : nearWrites;
+        return nearWrites == null ? Collections.emptyList() : nearWrites;
     }
 
     /**
@@ -333,340 +299,20 @@ public class GridDhtTxPrepareRequest extends GridDistributedTxPrepareRequest {
         return txLbl;
     }
 
-    /**
-     * {@inheritDoc}
-     *
-     * @param ctx
-     */
-    @Override public void prepareMarshal(GridCacheSharedContext ctx) throws IgniteCheckedException {
-        super.prepareMarshal(ctx);
-
+    /** {@inheritDoc} */
+    @Override public void deploy(GridCacheSharedContext<?, ?> ctx) throws IgniteCheckedException {
         if (owned != null && ownedKeys == null) {
-            ownedKeys = owned.keySet();
-
-            ownedVals = owned.values();
-
-            for (IgniteTxKey key: ownedKeys) {
-                GridCacheContext cctx = ctx.cacheContext(key.cacheId());
-
-                key.prepareMarshal(cctx);
+            for (IgniteTxKey key : owned.keySet()) {
+                GridCacheContext<?, ?> cctx = ctx.cacheContext(key.cacheId());
 
                 if (addDepInfo)
-                    prepareObject(key, cctx);
-            }
-        }
-
-        if (nearWrites != null)
-            marshalTx(nearWrites, ctx);
-    }
-
-    /** {@inheritDoc} */
-    @Override public void finishUnmarshal(GridCacheSharedContext ctx, ClassLoader ldr) throws IgniteCheckedException {
-        super.finishUnmarshal(ctx, ldr);
-
-        if (ownedKeys != null) {
-            assert ownedKeys.size() == ownedVals.size();
-
-            owned = U.newHashMap(ownedKeys.size());
-
-            Iterator<IgniteTxKey> keyIter = ownedKeys.iterator();
-
-            Iterator<GridCacheVersion> valIter = ownedVals.iterator();
-
-            while (keyIter.hasNext()) {
-                IgniteTxKey key = keyIter.next();
-
-                GridCacheContext<?, ?> cacheCtx = ctx.cacheContext(key.cacheId());
-
-                if (cacheCtx != null) {
-                    key.finishUnmarshal(cacheCtx, ldr);
-
-                    owned.put(key, valIter.next());
-                }
-            }
-        }
-
-        if (nearWrites != null) {
-            for (Iterator<IgniteTxEntry> it = nearWrites.iterator(); it.hasNext();) {
-                IgniteTxEntry e = it.next();
-
-                GridCacheContext<?, ?> cacheCtx = ctx.cacheContext(e.cacheId());
-
-                if (cacheCtx == null) {
-                    it.remove();
-
-                    if (nearWritesCacheMissed == null)
-                        nearWritesCacheMissed = new ArrayList<>();
-
-                    nearWritesCacheMissed.add(e.txKey());
-                }
-                else {
-                    e.context(cacheCtx);
-
-                    e.unmarshal(ctx, true, ldr);
-                }
+                    deployObject(key, cctx);
             }
         }
     }
 
     /** {@inheritDoc} */
-    @Override public boolean writeTo(ByteBuffer buf, MessageWriter writer) {
-        writer.setBuffer(buf);
-
-        if (!super.writeTo(buf, writer))
-            return false;
-
-        if (!writer.isHeaderWritten()) {
-            if (!writer.writeHeader(directType(), fieldsCount()))
-                return false;
-
-            writer.onHeaderWritten();
-        }
-
-        switch (writer.state()) {
-            case 21:
-                if (!writer.writeIgniteUuid("futId", futId))
-                    return false;
-
-                writer.incrementState();
-
-            case 22:
-                if (!writer.writeBitSet("invalidateNearEntries", invalidateNearEntries))
-                    return false;
-
-                writer.incrementState();
-
-            case 23:
-                if (!writer.writeInt("miniId", miniId))
-                    return false;
-
-                writer.incrementState();
-
-            case 24:
-                if (!writer.writeMessage("mvccSnapshot", mvccSnapshot))
-                    return false;
-
-                writer.incrementState();
-
-            case 25:
-                if (!writer.writeUuid("nearNodeId", nearNodeId))
-                    return false;
-
-                writer.incrementState();
-
-            case 26:
-                if (!writer.writeCollection("nearWrites", nearWrites, MessageCollectionItemType.MSG))
-                    return false;
-
-                writer.incrementState();
-
-            case 27:
-                if (!writer.writeMessage("nearXidVer", nearXidVer))
-                    return false;
-
-                writer.incrementState();
-
-            case 28:
-                if (!writer.writeCollection("ownedKeys", ownedKeys, MessageCollectionItemType.MSG))
-                    return false;
-
-                writer.incrementState();
-
-            case 29:
-                if (!writer.writeCollection("ownedVals", ownedVals, MessageCollectionItemType.MSG))
-                    return false;
-
-                writer.incrementState();
-
-            case 30:
-                if (!writer.writeBitSet("preloadKeys", preloadKeys))
-                    return false;
-
-                writer.incrementState();
-
-            case 31:
-                if (!writer.writeBoolean("skipCompletedVers", skipCompletedVers))
-                    return false;
-
-                writer.incrementState();
-
-            case 32:
-                if (!writer.writeInt("taskNameHash", taskNameHash))
-                    return false;
-
-                writer.incrementState();
-
-            case 33:
-                if (!writer.writeAffinityTopologyVersion("topVer", topVer))
-                    return false;
-
-                writer.incrementState();
-
-            case 34:
-                if (!writer.writeString("txLbl", txLbl))
-                    return false;
-
-                writer.incrementState();
-
-            case 35:
-                if (!writer.writeCollection("updCntrs", updCntrs, MessageCollectionItemType.MSG))
-                    return false;
-
-                writer.incrementState();
-
-        }
-
-        return true;
-    }
-
-    /** {@inheritDoc} */
-    @Override public boolean readFrom(ByteBuffer buf, MessageReader reader) {
-        reader.setBuffer(buf);
-
-        if (!reader.beforeMessageRead())
-            return false;
-
-        if (!super.readFrom(buf, reader))
-            return false;
-
-        switch (reader.state()) {
-            case 21:
-                futId = reader.readIgniteUuid("futId");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 22:
-                invalidateNearEntries = reader.readBitSet("invalidateNearEntries");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 23:
-                miniId = reader.readInt("miniId");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 24:
-                mvccSnapshot = reader.readMessage("mvccSnapshot");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 25:
-                nearNodeId = reader.readUuid("nearNodeId");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 26:
-                nearWrites = reader.readCollection("nearWrites", MessageCollectionItemType.MSG);
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 27:
-                nearXidVer = reader.readMessage("nearXidVer");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 28:
-                ownedKeys = reader.readCollection("ownedKeys", MessageCollectionItemType.MSG);
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 29:
-                ownedVals = reader.readCollection("ownedVals", MessageCollectionItemType.MSG);
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 30:
-                preloadKeys = reader.readBitSet("preloadKeys");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 31:
-                skipCompletedVers = reader.readBoolean("skipCompletedVers");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 32:
-                taskNameHash = reader.readInt("taskNameHash");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 33:
-                topVer = reader.readAffinityTopologyVersion("topVer");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 34:
-                txLbl = reader.readString("txLbl");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 35:
-                updCntrs = reader.readCollection("updCntrs", MessageCollectionItemType.MSG);
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-        }
-
-        return reader.afterMessageRead(GridDhtTxPrepareRequest.class);
-    }
-
-    /** {@inheritDoc} */
-    @Override public short directType() {
-        return 34;
-    }
-
-    /** {@inheritDoc} */
-    @Override public byte fieldsCount() {
-        return 36;
-    }
-
-    /** {@inheritDoc} */
-    @Override public int partition() {
+    @Override public int stripeIdx() {
         return U.safeAbs(version().hashCode());
     }
 

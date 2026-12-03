@@ -61,11 +61,15 @@ public class TcpClientDiscoveryUnresolvedHostTest extends GridCommonAbstractTest
     public void test() throws Exception {
         try {
             startClientGrid(0);
-        } catch (IgniteCheckedException ignore) {
+        }
+        catch (IgniteCheckedException ignore) {
             //Ignore.
         }
 
-        assertEquals(0, spi.getSockets().size());
+        assertFalse(spi.getSockets().isEmpty());
+
+        for (Socket sock : spi.getSockets())
+            assertTrue(sock.isClosed());
     }
 
     /**
@@ -76,31 +80,23 @@ public class TcpClientDiscoveryUnresolvedHostTest extends GridCommonAbstractTest
         Set<Socket> sockets = new HashSet<>();
 
         /** {@inheritDoc} */
-        @Override Socket createSocket() throws IOException {
-            Socket socket = super.createSocket();
-
-            sockets.add(socket);
-
-            return socket;
-        }
-
-        /** {@inheritDoc} */
-        @Override protected Socket openSocket(Socket sock, InetSocketAddress remAddr, IgniteSpiOperationTimeoutHelper timeoutHelper)
-            throws IOException, IgniteSpiOperationTimeoutException {
-
+        @Override protected TcpDiscoveryIoSession openSession(
+            Socket sock,
+            InetSocketAddress remAddr,
+            IgniteSpiOperationTimeoutHelper timeoutHelper
+        ) throws IOException, IgniteCheckedException {
             try {
-                return super.openSocket(sock, remAddr, timeoutHelper);
+                return super.openSession(sock, remAddr, timeoutHelper);
             }
             catch (IgniteSpiOperationTimeoutException | IOException e) {
-                if (sock.isClosed())
-                    sockets.remove(sock);
+                sockets.add(sock);
 
                 throw e;
             }
         }
 
         /**
-         * Gets list of sockets opened by this discovery spi.
+         * Gets sockets of the failed connection attempts.
          *
          * @return List of sockets.
          */

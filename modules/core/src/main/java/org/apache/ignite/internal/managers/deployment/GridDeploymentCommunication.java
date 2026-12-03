@@ -41,7 +41,6 @@ import org.apache.ignite.internal.util.typedef.internal.SB;
 import org.apache.ignite.internal.util.typedef.internal.U;
 import org.apache.ignite.lang.IgniteNotPeerDeployable;
 import org.apache.ignite.lang.IgniteUuid;
-import org.apache.ignite.marshaller.Marshaller;
 import org.apache.ignite.plugin.extensions.communication.Message;
 
 import static org.apache.ignite.events.EventType.EVT_NODE_FAILED;
@@ -72,9 +71,6 @@ class GridDeploymentCommunication {
     /** */
     private final GridBusyLock busyLock = new GridBusyLock();
 
-    /** */
-    private final Marshaller marsh;
-
     /**
      * Creates new instance of deployment communication.
      *
@@ -92,8 +88,6 @@ class GridDeploymentCommunication {
                 processDeploymentRequest(nodeId, msg);
             }
         };
-
-        marsh = ctx.config().getMarshaller();
     }
 
     /**
@@ -137,7 +131,7 @@ class GridDeploymentCommunication {
         try {
             GridDeploymentRequest req = (GridDeploymentRequest)msg;
 
-            if (req.isUndeploy())
+            if (req.undeploy())
                 processUndeployRequest(nodeId, req);
             else {
                 assert activeReqNodeIds.get() == null;
@@ -186,18 +180,6 @@ class GridDeploymentCommunication {
         if (log.isDebugEnabled())
             log.debug("Received peer class/resource loading request [originatingNodeId=" + nodeId + ", req=" + req + ']');
 
-        if (req.responseTopic() == null) {
-            try {
-                req.responseTopic(U.unmarshal(marsh, req.responseTopicBytes(), U.resolveClassLoader(ctx.config())));
-            }
-            catch (IgniteCheckedException e) {
-                U.error(log, "Failed to process deployment request (will ignore) [" +
-                    "originatingNodeId=" + nodeId + ", req=" + req + ']', e);
-
-                return;
-            }
-        }
-
         GridDeploymentResponse res = new GridDeploymentResponse();
 
         GridDeployment dep = ctx.deploy().getDeployment(req.classLoaderId());
@@ -209,8 +191,7 @@ class GridDeploymentCommunication {
             // In case the class loader is ours - skip the check
             // since it was already performed before (and was successful).
             if (!(ldr instanceof GridDeploymentClassLoader)) {
-                // First check for @GridNotPeerDeployable annotation.
-                String clsName = req.resourceName().replace('/', '.');
+                String clsName = clsNameFromResourceName(req.resourceName());
 
                 try {
                     if (clsName.endsWith(CLASS_FILE_EXTENSION))
@@ -218,6 +199,7 @@ class GridDeploymentCommunication {
 
                     Class<?> cls = Class.forName(clsName, true, ldr);
 
+                    // First check for @GridNotPeerDeployable annotation.
                     if (U.getAnnotation(cls, IgniteNotPeerDeployable.class) != null) {
                         String errMsg = "Attempt to peer deploy class that has @IgniteNotPeerDeployable " +
                             "annotation: " + clsName;
@@ -295,6 +277,17 @@ class GridDeploymentCommunication {
     }
 
     /** */
+    private static String clsNameFromResourceName(String reqResourceName) {
+        String clsName = reqResourceName.replace('/', '.');
+
+        // Java 21+ uses '/' in lambda class names, we must account for that.
+        if (!reqResourceName.contains("$$Lambda/"))
+            return clsName;
+
+        return clsName.replace("$$Lambda.", "$$Lambda/");
+    }
+
+    /** */
     private String resourceRequestDetails(UUID nodeId, GridDeploymentRequest req) {
         return new SB()
             .a("[originatingNodeId=").a(nodeId)
@@ -337,7 +330,6 @@ class GridDeploymentCommunication {
                     "(node does not exist): " + nodeId);
     }
 
-
     /**
      * @param rsrcName Resource to undeploy.
      * @param rmtNodes Nodes to send request to.
@@ -346,13 +338,11 @@ class GridDeploymentCommunication {
     void sendUndeployRequest(String rsrcName, Collection<ClusterNode> rmtNodes) throws IgniteCheckedException {
         assert !rmtNodes.contains(ctx.discovery().localNode());
 
-        Message req = new GridDeploymentRequest(null, null, rsrcName, true);
-
         if (!rmtNodes.isEmpty()) {
             ctx.io().sendToGridTopic(
                 rmtNodes,
                 TOPIC_CLASSLOAD,
-                req,
+                new GridDeploymentRequest(rsrcName),
                 GridIoPolicy.P2P_POOL);
         }
     }
@@ -384,9 +374,11 @@ class GridDeploymentCommunication {
                     ", requesters=" + nodeIds + ']');
         }
 
-        Object resTopic = TOPIC_CLASSLOAD.topic(IgniteUuid.fromUuid(ctx.localNodeId()));
+        IgniteUuid resTopicId = IgniteUuid.fromUuid(ctx.localNodeId());
 
-        GridDeploymentRequest req = new GridDeploymentRequest(resTopic, clsLdrId, rsrcName, false);
+        Object resTopic = TOPIC_CLASSLOAD.topic(resTopicId);
+
+        GridDeploymentRequest req = new GridDeploymentRequest(resTopicId, clsLdrId, rsrcName);
 
         // Send node IDs chain with request.
         req.nodeIds(nodeIds);
@@ -407,9 +399,6 @@ class GridDeploymentCommunication {
             ctx.event().addLocalEventListener(discoLsnr, EVT_NODE_FAILED, EVT_NODE_LEFT);
 
             long start = U.currentTimeMillis();
-
-            if (req.responseTopic() != null && !ctx.localNodeId().equals(dstNode.id()))
-                req.responseTopicBytes(U.marshal(marsh, req.responseTopic()));
 
             ctx.io().sendToGridTopic(dstNode, TOPIC_CLASSLOAD, req, GridIoPolicy.P2P_POOL);
 

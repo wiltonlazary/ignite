@@ -25,7 +25,9 @@ import org.junit.runners.Suite;
 @RunWith(Suite.class)
 @Suite.SuiteClasses({
     RestProcessorAuthorizationTest.class,
-    RestSetupSimpleTest.class
+    RestSetupSimpleTest.class,
+    IgniteRestExtensionTest.class,
+    JettyRestHttpsReloadTest.class
 })
 public class GridRestSuite {
 }

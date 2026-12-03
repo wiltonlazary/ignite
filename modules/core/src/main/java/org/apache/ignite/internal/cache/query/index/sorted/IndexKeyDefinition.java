@@ -17,31 +17,35 @@
 
 package org.apache.ignite.internal.cache.query.index.sorted;
 
-import org.apache.ignite.internal.cache.query.index.Order;
-import org.apache.ignite.internal.cache.query.index.sorted.keys.IndexKey;
-import org.apache.ignite.internal.cache.query.index.sorted.keys.NullIndexKey;
+import org.apache.ignite.internal.Order;
+import org.apache.ignite.plugin.extensions.communication.AbstractMessage;
 
 /**
  * Defines a signle index key.
  */
-public class IndexKeyDefinition {
-    /** Index key name. */
-    private final String name;
-
-    /** Index key type. {@link IndexKeyTypes}. */
-    private final int idxType;
+public class IndexKeyDefinition extends AbstractMessage {
+    /** Index key type. */
+    @Order(0)
+    IndexKeyType idxType;
 
     /** Order. */
-    private final Order order;
+    @Order(1)
+    boolean asc;
 
     /** Precision for variable length key types. */
-    private final int precision;
+    @Order(2)
+    int precision;
 
     /** */
-    public IndexKeyDefinition(String name, int idxType, Order order, long precision) {
-        this.idxType = idxType;
-        this.order = order;
-        this.name = name;
+    public IndexKeyDefinition() {
+        // No-op.
+    }
+
+    /** */
+    public IndexKeyDefinition(int idxTypeCode, long precision, boolean asc) {
+        idxType = IndexKeyType.forCode(idxTypeCode);
+
+        this.asc = asc;
 
         // Workaround due to wrong type conversion (int -> long).
         if (precision >= Integer.MAX_VALUE)
@@ -51,18 +55,13 @@ public class IndexKeyDefinition {
     }
 
     /** */
-    public Order order() {
-        return order;
+    public boolean ascending() {
+        return asc;
     }
 
     /** */
-    public int idxType() {
+    public IndexKeyType indexKeyType() {
         return idxType;
-    }
-
-    /** */
-    public String name() {
-        return name;
     }
 
     /** */
@@ -70,13 +69,4 @@ public class IndexKeyDefinition {
         return precision;
     }
 
-    /**
-     * @return {@code true} if specified key's type matches to the current type, otherwise {@code false}.
-     */
-    public boolean validate(IndexKey key) {
-        if (key == NullIndexKey.INSTANCE)
-            return true;
-
-        return idxType == key.type();
-    }
 }

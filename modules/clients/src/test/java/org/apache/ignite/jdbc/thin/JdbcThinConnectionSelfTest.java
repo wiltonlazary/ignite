@@ -17,7 +17,6 @@
 
 package org.apache.ignite.jdbc.thin;
 
-import java.net.InetSocketAddress;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.DriverManager;
@@ -45,15 +44,10 @@ import org.apache.ignite.configuration.IgniteConfiguration;
 import org.apache.ignite.internal.IgniteInternalFuture;
 import org.apache.ignite.internal.binary.BinaryContext;
 import org.apache.ignite.internal.binary.BinaryMarshaller;
-import org.apache.ignite.internal.binary.BinaryNoopMetadataHandler;
-import org.apache.ignite.internal.jdbc.thin.ConnectionProperties;
-import org.apache.ignite.internal.jdbc.thin.ConnectionPropertiesImpl;
 import org.apache.ignite.internal.jdbc.thin.JdbcThinConnection;
 import org.apache.ignite.internal.jdbc.thin.JdbcThinTcpIo;
-import org.apache.ignite.internal.util.HostAndPortRange;
+import org.apache.ignite.internal.util.lang.RunnableX;
 import org.apache.ignite.internal.util.typedef.internal.U;
-import org.apache.ignite.lang.IgnitePredicate;
-import org.apache.ignite.logger.NullLogger;
 import org.apache.ignite.marshaller.MarshallerContext;
 import org.apache.ignite.marshaller.jdk.JdkMarshaller;
 import org.apache.ignite.testframework.GridStringLogger;
@@ -71,9 +65,6 @@ import static java.sql.ResultSet.HOLD_CURSORS_OVER_COMMIT;
 import static java.sql.ResultSet.TYPE_FORWARD_ONLY;
 import static java.sql.Statement.NO_GENERATED_KEYS;
 import static java.sql.Statement.RETURN_GENERATED_KEYS;
-import static org.apache.ignite.configuration.ClientConnectorConfiguration.DFLT_PORT;
-import static org.apache.ignite.internal.processors.odbc.SqlStateCode.TRANSACTION_STATE_EXCEPTION;
-import static org.apache.ignite.testframework.GridTestUtils.RunnableX;
 import static org.apache.ignite.testframework.GridTestUtils.assertThrows;
 import static org.apache.ignite.testframework.GridTestUtils.assertThrowsAnyCause;
 import static org.apache.ignite.testframework.GridTestUtils.getFieldValue;
@@ -115,9 +106,6 @@ public class JdbcThinConnectionSelfTest extends JdbcThinAbstractSelfTest {
         IgniteConfiguration cfg = super.getConfiguration(igniteInstanceName);
 
         cfg.setCacheConfiguration(cacheConfiguration(DEFAULT_CACHE_NAME));
-
-        cfg.setMarshaller(new BinaryMarshaller());
-
         cfg.setGridLogger(new GridStringLogger());
 
         return cfg;
@@ -386,44 +374,32 @@ public class JdbcThinConnectionSelfTest extends JdbcThinAbstractSelfTest {
     @Test
     public void testSqlHints() throws Exception {
         try (Connection conn = DriverManager.getConnection(urlWithPartitionAwarenessProp)) {
-            assertHints(conn, false, false, false, false, false,
-                false, partitionAwareness);
+            assertHints(conn, false, false, false, false, false, partitionAwareness);
         }
 
         try (Connection conn = DriverManager.getConnection(urlWithPartitionAwarenessProp + "&distributedJoins=true")) {
-            assertHints(conn, true, false, false, false, false,
-                false, partitionAwareness);
+            assertHints(conn, true, false, false, false, false, partitionAwareness);
         }
 
         try (Connection conn = DriverManager.getConnection(urlWithPartitionAwarenessProp + "&enforceJoinOrder=true")) {
-            assertHints(conn, false, true, false, false, false,
-                false, partitionAwareness);
+            assertHints(conn, false, true, false, false, false, partitionAwareness);
         }
 
         try (Connection conn = DriverManager.getConnection(urlWithPartitionAwarenessProp + "&collocated=true")) {
-            assertHints(conn, false, false, true, false, false,
-                false, partitionAwareness);
+            assertHints(conn, false, false, true, false, false, partitionAwareness);
         }
 
         try (Connection conn = DriverManager.getConnection(urlWithPartitionAwarenessProp + "&replicatedOnly=true")) {
-            assertHints(conn, false, false, false, true, false,
-                false, partitionAwareness);
-        }
-
-        try (Connection conn = DriverManager.getConnection(urlWithPartitionAwarenessProp + "&lazy=true")) {
-            assertHints(conn, false, false, false, false, true,
-                false, partitionAwareness);
+            assertHints(conn, false, false, false, true, false, partitionAwareness);
         }
 
         try (Connection conn = DriverManager.getConnection(urlWithPartitionAwarenessProp + "&skipReducerOnUpdate=true")) {
-            assertHints(conn, false, false, false, false, false,
-                true, partitionAwareness);
+            assertHints(conn, false, false, false, false, true, partitionAwareness);
         }
 
         try (Connection conn = DriverManager.getConnection(urlWithPartitionAwarenessProp + "&distributedJoins=true&" +
-            "enforceJoinOrder=true&collocated=true&replicatedOnly=true&lazy=true&skipReducerOnUpdate=true")) {
-            assertHints(conn, true, true, true, true, true,
-                true, partitionAwareness);
+            "enforceJoinOrder=true&collocated=true&replicatedOnly=true&skipReducerOnUpdate=true")) {
+            assertHints(conn, true, true, true, true, true, partitionAwareness);
         }
     }
 
@@ -435,39 +411,32 @@ public class JdbcThinConnectionSelfTest extends JdbcThinAbstractSelfTest {
     @Test
     public void testSqlHintsSemicolon() throws Exception {
         try (Connection conn = DriverManager.getConnection(urlWithPartitionAwarenessPropSemicolon + ";distributedJoins=true")) {
-            assertHints(conn, true, false, false, false, false,
-                false, partitionAwareness);
+            assertHints(conn, true, false, false, false, false, partitionAwareness);
         }
 
         try (Connection conn = DriverManager.getConnection(urlWithPartitionAwarenessPropSemicolon + ";enforceJoinOrder=true")) {
-            assertHints(conn, false, true, false, false, false,
-                false, partitionAwareness);
+            assertHints(conn, false, true, false, false, false, partitionAwareness);
         }
 
         try (Connection conn = DriverManager.getConnection(urlWithPartitionAwarenessPropSemicolon + ";collocated=true")) {
-            assertHints(conn, false, false, true, false, false,
-                false, partitionAwareness);
+            assertHints(conn, false, false, true, false, false, partitionAwareness);
         }
 
         try (Connection conn = DriverManager.getConnection(urlWithPartitionAwarenessPropSemicolon + ";replicatedOnly=true")) {
-            assertHints(conn, false, false, false, true, false,
-                false, partitionAwareness);
+            assertHints(conn, false, false, false, true, false, partitionAwareness);
         }
 
-        try (Connection conn = DriverManager.getConnection(urlWithPartitionAwarenessPropSemicolon + ";lazy=true")) {
-            assertHints(conn, false, false, false, false, true,
-                false, partitionAwareness);
+        try (Connection conn = DriverManager.getConnection(urlWithPartitionAwarenessPropSemicolon)) {
+            assertHints(conn, false, false, false, false, false, partitionAwareness);
         }
 
         try (Connection conn = DriverManager.getConnection(urlWithPartitionAwarenessPropSemicolon + ";skipReducerOnUpdate=true")) {
-            assertHints(conn, false, false, false, false, false,
-                true, partitionAwareness);
+            assertHints(conn, false, false, false, false, true, partitionAwareness);
         }
 
         try (Connection conn = DriverManager.getConnection(urlWithPartitionAwarenessPropSemicolon + ";distributedJoins=true;" +
-            "enforceJoinOrder=true;collocated=true;replicatedOnly=true;lazy=true;skipReducerOnUpdate=true")) {
-            assertHints(conn, true, true, true, true, true,
-                true, partitionAwareness);
+            "enforceJoinOrder=true;collocated=true;replicatedOnly=true;skipReducerOnUpdate=true")) {
+            assertHints(conn, true, true, true, true, true, partitionAwareness);
         }
     }
 
@@ -479,18 +448,23 @@ public class JdbcThinConnectionSelfTest extends JdbcThinAbstractSelfTest {
      * @param enforceJoinOrder Enforce join order.
      * @param collocated Co-located.
      * @param replicatedOnly Replicated only.
-     * @param lazy Lazy.
      * @param skipReducerOnUpdate Skip reducer on update.
      * @throws Exception If failed.
      */
-    private void assertHints(Connection conn, boolean distributedJoins, boolean enforceJoinOrder, boolean collocated,
-        boolean replicatedOnly, boolean lazy, boolean skipReducerOnUpdate, boolean partitionAwarenessEnabled)throws Exception {
+    private void assertHints(
+        Connection conn,
+        boolean distributedJoins,
+        boolean enforceJoinOrder,
+        boolean collocated,
+        boolean replicatedOnly,
+        boolean skipReducerOnUpdate,
+        boolean partitionAwarenessEnabled
+    ) throws Exception {
         for (JdbcThinTcpIo io: ios(conn)) {
             assertEquals(distributedJoins, io.connectionProperties().isDistributedJoins());
             assertEquals(enforceJoinOrder, io.connectionProperties().isEnforceJoinOrder());
             assertEquals(collocated, io.connectionProperties().isCollocated());
             assertEquals(replicatedOnly, io.connectionProperties().isReplicatedOnly());
-            assertEquals(lazy, io.connectionProperties().isLazy());
             assertEquals(skipReducerOnUpdate, io.connectionProperties().isSkipReducerOnUpdate());
             assertEquals(partitionAwarenessEnabled, io.connectionProperties().isPartitionAwareness());
         }
@@ -759,7 +733,7 @@ public class JdbcThinConnectionSelfTest extends JdbcThinAbstractSelfTest {
 
         assert !conn.isValid(2) : "Connection must be closed";
 
-        assertThrows(log, new Callable<Object>() {
+        assertThrows(log, new Callable<>() {
             @Override public Object call() throws Exception {
                 conn.isValid(-2);
 
@@ -822,7 +796,7 @@ public class JdbcThinConnectionSelfTest extends JdbcThinAbstractSelfTest {
                     }
 
                     assertThrows(log,
-                        new Callable<Object>() {
+                        new Callable<>() {
                             @Override public Object call() throws Exception {
                                 return conn.createStatement(type, concur);
                             }
@@ -881,7 +855,7 @@ public class JdbcThinConnectionSelfTest extends JdbcThinAbstractSelfTest {
                         }
 
                         assertThrows(log,
-                            new Callable<Object>() {
+                            new Callable<>() {
                                 @Override public Object call() throws Exception {
                                     return conn.createStatement(type, concur, holdabililty);
                                 }
@@ -913,7 +887,7 @@ public class JdbcThinConnectionSelfTest extends JdbcThinAbstractSelfTest {
         try (Connection conn = DriverManager.getConnection(urlWithPartitionAwarenessProp)) {
             // null query text
             assertThrows(log,
-                new Callable<Object>() {
+                new Callable<>() {
                     @Override public Object call() throws Exception {
                         return conn.prepareStatement(null);
                     }
@@ -963,7 +937,7 @@ public class JdbcThinConnectionSelfTest extends JdbcThinAbstractSelfTest {
 
                         // null query text
                         assertThrows(log,
-                            new Callable<Object>() {
+                            new Callable<>() {
                                 @Override public Object call() throws Exception {
                                     return conn.prepareStatement(null, type, concur);
                                 }
@@ -976,7 +950,7 @@ public class JdbcThinConnectionSelfTest extends JdbcThinAbstractSelfTest {
                     }
 
                     assertThrows(log,
-                        new Callable<Object>() {
+                        new Callable<>() {
                             @Override public Object call() throws Exception {
                                 return conn.prepareStatement(sqlText, type, concur);
                             }
@@ -1028,7 +1002,7 @@ public class JdbcThinConnectionSelfTest extends JdbcThinAbstractSelfTest {
 
                             // null query text
                             assertThrows(log,
-                                new Callable<Object>() {
+                                new Callable<>() {
                                     @Override public Object call() throws Exception {
                                         return conn.prepareStatement(null, type, concur, holdabililty);
                                     }
@@ -1041,7 +1015,7 @@ public class JdbcThinConnectionSelfTest extends JdbcThinAbstractSelfTest {
                         }
 
                         assertThrows(log,
-                            new Callable<Object>() {
+                            new Callable<>() {
                                 @Override public Object call() throws Exception {
                                     return conn.prepareStatement(sqlText, type, concur, holdabililty);
                                 }
@@ -1075,7 +1049,7 @@ public class JdbcThinConnectionSelfTest extends JdbcThinAbstractSelfTest {
             final String sqlText = "insert into test (val) values (?)";
 
             assertThrows(log,
-                new Callable<Object>() {
+                new Callable<>() {
                     @Override public Object call() throws Exception {
                         return conn.prepareStatement(sqlText, RETURN_GENERATED_KEYS);
                     }
@@ -1085,7 +1059,7 @@ public class JdbcThinConnectionSelfTest extends JdbcThinAbstractSelfTest {
             );
 
             assertThrows(log,
-                new Callable<Object>() {
+                new Callable<>() {
                     @Override public Object call() throws Exception {
                         return conn.prepareStatement(sqlText, NO_GENERATED_KEYS);
                     }
@@ -1095,7 +1069,7 @@ public class JdbcThinConnectionSelfTest extends JdbcThinAbstractSelfTest {
             );
 
             assertThrows(log,
-                new Callable<Object>() {
+                new Callable<>() {
                     @Override public Object call() throws Exception {
                         return conn.prepareStatement(sqlText, new int[] {1});
                     }
@@ -1105,7 +1079,7 @@ public class JdbcThinConnectionSelfTest extends JdbcThinAbstractSelfTest {
             );
 
             assertThrows(log,
-                new Callable<Object>() {
+                new Callable<>() {
                     @Override public Object call() throws Exception {
                         return conn.prepareStatement(sqlText, new String[] {"ID"});
                     }
@@ -1125,7 +1099,7 @@ public class JdbcThinConnectionSelfTest extends JdbcThinAbstractSelfTest {
             final String sqlText = "exec test()";
 
             assertThrows(log,
-                new Callable<Object>() {
+                new Callable<>() {
                     @Override public Object call() throws Exception {
                         return conn.prepareCall(sqlText);
                     }
@@ -1135,7 +1109,7 @@ public class JdbcThinConnectionSelfTest extends JdbcThinAbstractSelfTest {
             );
 
             assertThrows(log,
-                new Callable<Object>() {
+                new Callable<>() {
                     @Override public Object call() throws Exception {
                         return conn.prepareCall(sqlText, TYPE_FORWARD_ONLY, CONCUR_READ_ONLY);
                     }
@@ -1145,7 +1119,7 @@ public class JdbcThinConnectionSelfTest extends JdbcThinAbstractSelfTest {
             );
 
             assertThrows(log,
-                new Callable<Object>() {
+                new Callable<>() {
                     @Override public Object call() throws Exception {
                         return conn.prepareCall(sqlText, TYPE_FORWARD_ONLY,
                             CONCUR_READ_ONLY, HOLD_CURSORS_OVER_COMMIT);
@@ -1165,7 +1139,7 @@ public class JdbcThinConnectionSelfTest extends JdbcThinAbstractSelfTest {
         try (Connection conn = DriverManager.getConnection(urlWithPartitionAwarenessProp)) {
             // null query text
             assertThrows(log,
-                new Callable<Object>() {
+                new Callable<>() {
                     @Override public Object call() throws Exception {
                         return conn.nativeSQL(null);
                     }
@@ -1222,7 +1196,7 @@ public class JdbcThinConnectionSelfTest extends JdbcThinAbstractSelfTest {
         try (Connection conn = DriverManager.getConnection(urlWithPartitionAwarenessProp)) {
             // Should not be called in auto-commit mode
             assertThrows(log,
-                new Callable<Object>() {
+                new Callable<>() {
                     @Override public Object call() throws Exception {
                         conn.commit();
 
@@ -1237,7 +1211,7 @@ public class JdbcThinConnectionSelfTest extends JdbcThinAbstractSelfTest {
 
             // Should not be called in auto-commit mode
             assertThrows(log,
-                new Callable<Object>() {
+                new Callable<>() {
                     @Override public Object call() throws Exception {
                         conn.commit();
 
@@ -1267,7 +1241,7 @@ public class JdbcThinConnectionSelfTest extends JdbcThinAbstractSelfTest {
         try (Connection conn = DriverManager.getConnection(urlWithPartitionAwarenessProp)) {
             // Should not be called in auto-commit mode
             assertThrows(log,
-                new Callable<Object>() {
+                new Callable<>() {
                     @Override public Object call() throws Exception {
                         conn.rollback();
 
@@ -1287,50 +1261,6 @@ public class JdbcThinConnectionSelfTest extends JdbcThinAbstractSelfTest {
                 }
             });
         }
-    }
-
-    /**
-     * @throws Exception if failed.
-     */
-    @Test
-    public void testBeginFailsWhenMvccIsDisabled() throws Exception {
-        try (Connection conn = DriverManager.getConnection(urlWithPartitionAwarenessProp)) {
-            conn.createStatement().execute("BEGIN");
-
-            fail("Exception is expected");
-        }
-        catch (SQLException e) {
-            assertEquals(TRANSACTION_STATE_EXCEPTION, e.getSQLState());
-        }
-    }
-
-    /**
-     * @throws Exception if failed.
-     */
-    @Test
-    public void testCommitIgnoredWhenMvccIsDisabled() throws Exception {
-        try (Connection conn = DriverManager.getConnection(urlWithPartitionAwarenessProp)) {
-            conn.setAutoCommit(false);
-            conn.createStatement().execute("COMMIT");
-
-            conn.commit();
-        }
-        // assert no exception
-    }
-
-    /**
-     * @throws Exception if failed.
-     */
-    @Test
-    public void testRollbackIgnoredWhenMvccIsDisabled() throws Exception {
-        try (Connection conn = DriverManager.getConnection(urlWithPartitionAwarenessProp)) {
-            conn.setAutoCommit(false);
-
-            conn.createStatement().execute("ROLLBACK");
-
-            conn.rollback();
-        }
-        // assert no exception
     }
 
     /**
@@ -1418,7 +1348,7 @@ public class JdbcThinConnectionSelfTest extends JdbcThinAbstractSelfTest {
         try (Connection conn = DriverManager.getConnection(urlWithPartitionAwarenessProp)) {
             // Invalid parameter value
             assertThrows(log,
-                new Callable<Object>() {
+                new Callable<>() {
                     @SuppressWarnings("MagicConstant")
                     @Override public Object call() throws Exception {
                         conn.setTransactionIsolation(-1);
@@ -1502,7 +1432,7 @@ public class JdbcThinConnectionSelfTest extends JdbcThinAbstractSelfTest {
     public void testGetSetTypeMap() throws Exception {
         try (Connection conn = DriverManager.getConnection(urlWithPartitionAwarenessProp)) {
             assertThrows(log,
-                new Callable<Object>() {
+                new Callable<>() {
                     @Override public Object call() throws Exception {
                         return conn.getTypeMap();
                     }
@@ -1512,7 +1442,7 @@ public class JdbcThinConnectionSelfTest extends JdbcThinAbstractSelfTest {
             );
 
             assertThrows(log,
-                new Callable<Object>() {
+                new Callable<>() {
                     @Override public Object call() throws Exception {
                         conn.setTypeMap(new HashMap<String, Class<?>>());
 
@@ -1527,7 +1457,7 @@ public class JdbcThinConnectionSelfTest extends JdbcThinAbstractSelfTest {
 
             // Exception when called on closed connection
             assertThrows(log,
-                new Callable<Object>() {
+                new Callable<>() {
                     @Override public Object call() throws Exception {
                         return conn.getTypeMap();
                     }
@@ -1538,7 +1468,7 @@ public class JdbcThinConnectionSelfTest extends JdbcThinAbstractSelfTest {
 
             // Exception when called on closed connection
             assertThrows(log,
-                new Callable<Object>() {
+                new Callable<>() {
                     @Override public Object call() throws Exception {
                         conn.setTypeMap(new HashMap<String, Class<?>>());
 
@@ -1568,7 +1498,7 @@ public class JdbcThinConnectionSelfTest extends JdbcThinAbstractSelfTest {
 
             // Invalid constant
             assertThrows(log,
-                new Callable<Object>() {
+                new Callable<>() {
                     @Override public Object call() throws Exception {
                         conn.setHoldability(-1);
 
@@ -1582,7 +1512,7 @@ public class JdbcThinConnectionSelfTest extends JdbcThinAbstractSelfTest {
             conn.close();
 
             assertThrows(log,
-                new Callable<Object>() {
+                new Callable<>() {
                     @Override public Object call() throws Exception {
                         return conn.getHoldability();
                     }
@@ -1592,7 +1522,7 @@ public class JdbcThinConnectionSelfTest extends JdbcThinAbstractSelfTest {
             );
 
             assertThrows(log,
-                new Callable<Object>() {
+                new Callable<>() {
                     @Override public Object call() throws Exception {
                         conn.setHoldability(HOLD_CURSORS_OVER_COMMIT);
 
@@ -1611,11 +1541,11 @@ public class JdbcThinConnectionSelfTest extends JdbcThinAbstractSelfTest {
     @Test
     public void testSetSavepoint() throws Exception {
         try (Connection conn = DriverManager.getConnection(urlWithPartitionAwarenessProp)) {
-            assert !conn.getMetaData().supportsSavepoints();
+            assert conn.getMetaData().supportsSavepoints();
 
             // Disallowed in auto-commit mode
             assertThrows(log,
-                new Callable<Object>() {
+                new Callable<>() {
                     @Override public Object call() throws Exception {
                         conn.setSavepoint();
 
@@ -1642,11 +1572,11 @@ public class JdbcThinConnectionSelfTest extends JdbcThinAbstractSelfTest {
     @Test
     public void testSetSavepointName() throws Exception {
         try (Connection conn = DriverManager.getConnection(urlWithPartitionAwarenessProp)) {
-            assert !conn.getMetaData().supportsSavepoints();
+            assert conn.getMetaData().supportsSavepoints();
 
             // Invalid arg
             assertThrows(log,
-                new Callable<Object>() {
+                new Callable<>() {
                     @Override public Object call() throws Exception {
                         conn.setSavepoint(null);
 
@@ -1661,7 +1591,7 @@ public class JdbcThinConnectionSelfTest extends JdbcThinAbstractSelfTest {
 
             // Disallowed in auto-commit mode
             assertThrows(log,
-                new Callable<Object>() {
+                new Callable<>() {
                     @Override public Object call() throws Exception {
                         conn.setSavepoint(name);
 
@@ -1686,13 +1616,50 @@ public class JdbcThinConnectionSelfTest extends JdbcThinAbstractSelfTest {
      * @throws Exception If failed.
      */
     @Test
+    public void testSavepointsDisabledFeature() throws Exception {
+        try (Connection conn = DriverManager.getConnection(urlWithPartitionAwarenessProp +
+            "&disabledFeatures=savepoints")) {
+            assertFalse(conn.getMetaData().supportsSavepoints());
+
+            conn.setAutoCommit(false);
+
+            assertThrows(log,
+                new Callable<>() {
+                    @Override public Object call() throws Exception {
+                        conn.setSavepoint();
+
+                        return null;
+                    }
+                },
+                SQLFeatureNotSupportedException.class,
+                "Savepoints are not supported."
+            );
+
+            assertThrows(log,
+                new Callable<>() {
+                    @Override public Object call() throws Exception {
+                        conn.setSavepoint("savepoint");
+
+                        return null;
+                    }
+                },
+                SQLFeatureNotSupportedException.class,
+                "Savepoints are not supported."
+            );
+        }
+    }
+
+    /**
+     * @throws Exception If failed.
+     */
+    @Test
     public void testRollbackSavePoint() throws Exception {
         try (Connection conn = DriverManager.getConnection(urlWithPartitionAwarenessProp)) {
-            assert !conn.getMetaData().supportsSavepoints();
+            assert conn.getMetaData().supportsSavepoints();
 
             // Invalid arg
             assertThrows(log,
-                new Callable<Object>() {
+                new Callable<>() {
                     @Override public Object call() throws Exception {
                         conn.rollback(null);
 
@@ -1707,7 +1674,7 @@ public class JdbcThinConnectionSelfTest extends JdbcThinAbstractSelfTest {
 
             // Disallowed in auto-commit mode
             assertThrows(log,
-                new Callable<Object>() {
+                new Callable<>() {
                     @Override public Object call() throws Exception {
                         conn.rollback(savepoint);
 
@@ -1747,11 +1714,11 @@ public class JdbcThinConnectionSelfTest extends JdbcThinAbstractSelfTest {
     @Test
     public void testReleaseSavepoint() throws Exception {
         try (Connection conn = DriverManager.getConnection(urlWithPartitionAwarenessProp)) {
-            assert !conn.getMetaData().supportsSavepoints();
+            assert conn.getMetaData().supportsSavepoints();
 
             // Invalid arg
             assertThrows(log,
-                new Callable<Object>() {
+                new Callable<>() {
                     @Override public Object call() throws Exception {
                         conn.releaseSavepoint(null);
 
@@ -1764,11 +1731,17 @@ public class JdbcThinConnectionSelfTest extends JdbcThinAbstractSelfTest {
 
             final Savepoint savepoint = getFakeSavepoint();
 
-            checkNotSupported(new RunnableX() {
-                @Override public void runx() throws Exception {
-                    conn.releaseSavepoint(savepoint);
-                }
-            });
+            assertThrows(log,
+                new Callable<>() {
+                    @Override public Object call() throws Exception {
+                        conn.releaseSavepoint(savepoint);
+
+                        return null;
+                    }
+                },
+                SQLException.class,
+                "Invalid savepoint"
+            );
 
             conn.close();
 
@@ -1786,21 +1759,13 @@ public class JdbcThinConnectionSelfTest extends JdbcThinAbstractSelfTest {
     @Test
     public void testCreateClob() throws Exception {
         try (Connection conn = DriverManager.getConnection(urlWithPartitionAwarenessProp)) {
-            // Unsupported
-            assertThrows(log,
-                new Callable<Object>() {
-                    @Override public Object call() throws Exception {
-                        return conn.createClob();
-                    }
-                },
-                SQLFeatureNotSupportedException.class,
-                "SQL-specific types are not supported"
-            );
+
+            assertNotNull(conn.createClob());
 
             conn.close();
 
             assertThrows(log,
-                new Callable<Object>() {
+                new Callable<>() {
                     @Override public Object call() throws Exception {
                         return conn.createClob();
                     }
@@ -1817,21 +1782,13 @@ public class JdbcThinConnectionSelfTest extends JdbcThinAbstractSelfTest {
     @Test
     public void testCreateBlob() throws Exception {
         try (Connection conn = DriverManager.getConnection(urlWithPartitionAwarenessProp)) {
-            // Unsupported
-            assertThrows(log,
-                new Callable<Object>() {
-                    @Override public Object call() throws Exception {
-                        return conn.createBlob();
-                    }
-                },
-                SQLFeatureNotSupportedException.class,
-                "SQL-specific types are not supported"
-            );
+
+            assertNotNull(conn.createBlob());
 
             conn.close();
 
             assertThrows(log,
-                new Callable<Object>() {
+                new Callable<>() {
                     @Override public Object call() throws Exception {
                         return conn.createBlob();
                     }
@@ -1850,7 +1807,7 @@ public class JdbcThinConnectionSelfTest extends JdbcThinAbstractSelfTest {
         try (Connection conn = DriverManager.getConnection(urlWithPartitionAwarenessProp)) {
             // Unsupported
             assertThrows(log,
-                new Callable<Object>() {
+                new Callable<>() {
                     @Override public Object call() throws Exception {
                         return conn.createNClob();
                     }
@@ -1862,7 +1819,7 @@ public class JdbcThinConnectionSelfTest extends JdbcThinAbstractSelfTest {
             conn.close();
 
             assertThrows(log,
-                new Callable<Object>() {
+                new Callable<>() {
                     @Override public Object call() throws Exception {
                         return conn.createNClob();
                     }
@@ -1881,7 +1838,7 @@ public class JdbcThinConnectionSelfTest extends JdbcThinAbstractSelfTest {
         try (Connection conn = DriverManager.getConnection(urlWithPartitionAwarenessProp)) {
             // Unsupported
             assertThrows(log,
-                new Callable<Object>() {
+                new Callable<>() {
                     @Override public Object call() throws Exception {
                         return conn.createSQLXML();
                     }
@@ -1893,7 +1850,7 @@ public class JdbcThinConnectionSelfTest extends JdbcThinAbstractSelfTest {
             conn.close();
 
             assertThrows(log,
-                new Callable<Object>() {
+                new Callable<>() {
                     @Override public Object call() throws Exception {
                         return conn.createSQLXML();
                     }
@@ -1930,7 +1887,7 @@ public class JdbcThinConnectionSelfTest extends JdbcThinAbstractSelfTest {
             });
 
             assertThrows(log,
-                new Callable<Object>() {
+                new Callable<>() {
                     @Override public Object call() throws Exception {
                         conn.setClientInfo(name, val);
 
@@ -1958,7 +1915,7 @@ public class JdbcThinConnectionSelfTest extends JdbcThinAbstractSelfTest {
 
             assertNotNull(propsResult);
 
-            assertTrue(propsResult.isEmpty());
+            assertFalse(propsResult.isEmpty());
 
             conn.close();
 
@@ -1969,7 +1926,7 @@ public class JdbcThinConnectionSelfTest extends JdbcThinAbstractSelfTest {
             });
 
             assertThrows(log,
-                new Callable<Object>() {
+                new Callable<>() {
                     @Override public Object call() throws Exception {
                         conn.setClientInfo(props);
 
@@ -1991,7 +1948,7 @@ public class JdbcThinConnectionSelfTest extends JdbcThinAbstractSelfTest {
 
             // Invalid typename
             assertThrows(log,
-                new Callable<Object>() {
+                new Callable<>() {
                     @Override public Object call() throws Exception {
                         conn.createArrayOf(null, null);
 
@@ -2028,7 +1985,7 @@ public class JdbcThinConnectionSelfTest extends JdbcThinAbstractSelfTest {
         try (Connection conn = DriverManager.getConnection(urlWithPartitionAwarenessProp)) {
             // Invalid typename
             assertThrows(log,
-                new Callable<Object>() {
+                new Callable<>() {
                     @Override public Object call() throws Exception {
                         return conn.createStruct(null, null);
                     }
@@ -2099,7 +2056,7 @@ public class JdbcThinConnectionSelfTest extends JdbcThinAbstractSelfTest {
         try (Connection conn = DriverManager.getConnection(urlWithPartitionAwarenessProp)) {
             //Invalid executor
             assertThrows(log,
-                new Callable<Object>() {
+                new Callable<>() {
                     @Override public Object call() throws Exception {
                         conn.abort(null);
 
@@ -2133,7 +2090,7 @@ public class JdbcThinConnectionSelfTest extends JdbcThinAbstractSelfTest {
 
             //Invalid timeout
             assertThrows(log,
-                new Callable<Object>() {
+                new Callable<>() {
                     @Override public Object call() throws Exception {
                         conn.setNetworkTimeout(executor, -1);
 
@@ -2165,49 +2122,10 @@ public class JdbcThinConnectionSelfTest extends JdbcThinAbstractSelfTest {
     }
 
     /**
-     * Test that attempting to supply invalid nested TX mode to driver fails on the client.
-     */
-    @Test
-    public void testInvalidNestedTxMode() {
-        assertThrows(null, new Callable<Object>() {
-            @Override public Object call() throws Exception {
-                DriverManager.getConnection(urlWithPartitionAwarenessProp + "&nestedTransactionsMode=invalid");
-
-                return null;
-            }
-        }, SQLException.class, "Invalid nested transactions handling mode");
-    }
-
-    /**
-     * Test that attempting to send unexpected name of nested TX mode to server on handshake yields an error.
-     * We have to do this without explicit {@link Connection} as long as there's no other way to bypass validation and
-     * supply a malformed {@link ConnectionProperties} to {@link JdbcThinTcpIo}.
-     */
-    @Test
-    public void testInvalidNestedTxModeOnServerSide() {
-        ConnectionPropertiesImpl connProps = new ConnectionPropertiesImpl();
-
-        connProps.setAddresses(new HostAndPortRange[] {new HostAndPortRange(LOCALHOST, DFLT_PORT, DFLT_PORT)});
-
-        connProps.nestedTxMode("invalid");
-
-        connProps.setPartitionAwareness(partitionAwareness);
-
-        assertThrows(null, new Callable<Object>() {
-            @SuppressWarnings("ResultOfObjectAllocationIgnored")
-            @Override public Object call() throws Exception {
-                new JdbcThinTcpIo(connProps, new InetSocketAddress(LOCALHOST, DFLT_PORT), getBinaryContext(), 0);
-
-                return null;
-            }
-        }, SQLException.class, "err=Invalid nested transactions handling mode: invalid");
-    }
-
-    /**
      */
     @Test
     public void testSslClientAndPlainServer() {
-        Throwable e = assertThrows(log, new Callable<Object>() {
+        Throwable e = assertThrows(log, new Callable<>() {
             @Override public Object call() throws Exception {
                 DriverManager.getConnection(urlWithPartitionAwarenessProp + "&sslMode=require" +
                     "&sslClientCertificateKeyStoreUrl=" + CLI_KEY_STORE_PATH +
@@ -2265,14 +2183,14 @@ public class JdbcThinConnectionSelfTest extends JdbcThinAbstractSelfTest {
 
             f.get();
 
-            boolean exceptionFound = false;
+            boolean exFound = false;
 
             for (SQLException e : exs) {
                 if (e != null && e.getMessage().contains("Concurrent access to JDBC connection is not allowed"))
-                    exceptionFound = true;
+                    exFound = true;
             }
 
-            assertTrue("Concurrent access to JDBC connection is not allowed", exceptionFound);
+            assertTrue("Concurrent access to JDBC connection is not allowed", exFound);
         }
     }
 
@@ -2321,10 +2239,6 @@ public class JdbcThinConnectionSelfTest extends JdbcThinAbstractSelfTest {
                 return false;
             }
 
-            @Override public IgnitePredicate<String> classNameFilter() {
-                return null;
-            }
-
             @Override public JdkMarshaller jdkMarshaller() {
                 return null;
             }
@@ -2341,10 +2255,8 @@ public class JdbcThinConnectionSelfTest extends JdbcThinAbstractSelfTest {
 
         marsh.setContext(getFakeMarshallerCtx());
 
-        BinaryContext ctx = new BinaryContext(BinaryNoopMetadataHandler.instance(),
-            new IgniteConfiguration(), new NullLogger());
+        BinaryContext ctx = U.binaryContext(marsh);
 
-        ctx.configure(marsh);
         ctx.registerUserTypesSchema();
 
         return ctx;

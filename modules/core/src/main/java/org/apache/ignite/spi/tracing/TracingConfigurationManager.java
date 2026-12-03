@@ -20,14 +20,16 @@ package org.apache.ignite.spi.tracing;
 import java.util.Collections;
 import java.util.Map;
 import org.apache.ignite.IgniteException;
-import org.apache.ignite.lang.IgniteExperimental;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 /**
  * Allows to configure tracing, read the configuration and restore it to the defaults.
+ *
+ * @deprecated The Ignite Tracing is deprecated and subject to removal in a future release. Ignite Tracing has been
+ * retired in favor of Ignite Performance Statistics and Ignite Metrics.
  */
-@IgniteExperimental
+@Deprecated(forRemoval = true)
 public interface TracingConfigurationManager {
     /** Default SQL tracing configuration. */
     static final TracingConfigurationParameters DEFAULT_SQL_CONFIGURATION =
@@ -108,8 +110,8 @@ public interface TracingConfigurationManager {
      * @throws IgniteException If failed to get tracing configuration.
      */
     default @NotNull TracingConfigurationParameters get(
-        @NotNull TracingConfigurationCoordinates coordinates) throws IgniteException
-    {
+        @NotNull TracingConfigurationCoordinates coordinates
+    ) throws IgniteException {
         switch (coordinates.scope()) {
             case TX: {
                 return DEFAULT_TX_CONFIGURATION;

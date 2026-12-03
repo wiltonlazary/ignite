@@ -45,13 +45,10 @@ import org.apache.ignite.internal.processors.cache.version.GridCacheVersion;
 import org.apache.ignite.internal.util.tostring.GridToStringExclude;
 import org.apache.ignite.internal.util.typedef.internal.S;
 import org.apache.ignite.lang.IgniteBiPredicate;
-import org.apache.ignite.mxbean.CacheMetricsMXBean;
 import org.apache.ignite.transactions.Transaction;
 import org.apache.ignite.transactions.TransactionConcurrency;
 import org.apache.ignite.transactions.TransactionIsolation;
 import org.jetbrains.annotations.Nullable;
-
-import static org.apache.ignite.internal.processors.cache.CacheOperationContext.DFLT_ALLOW_ATOMIC_OPS_IN_TX;
 
 /**
  * Cache proxy.
@@ -193,30 +190,6 @@ public class GridCacheProxyImpl<K, V> implements IgniteInternalCache<K, V>, Exte
     }
 
     /** {@inheritDoc} */
-    @Override public CacheMetricsMXBean clusterMxBean() {
-        CacheOperationContext prev = gate.enter(opCtx);
-
-        try {
-            return delegate.clusterMxBean();
-        }
-        finally {
-            gate.leave(prev);
-        }
-    }
-
-    /** {@inheritDoc} */
-    @Override public CacheMetricsMXBean localMxBean() {
-        CacheOperationContext prev = gate.enter(opCtx);
-
-        try {
-            return delegate.localMxBean();
-        }
-        finally {
-            gate.leave(prev);
-        }
-    }
-
-    /** {@inheritDoc} */
     @Override public void localLoadCache(IgniteBiPredicate<K, V> p,
         @Nullable Object[] args) throws IgniteCheckedException {
         CacheOperationContext prev = gate.enter(opCtx);
@@ -278,24 +251,46 @@ public class GridCacheProxyImpl<K, V> implements IgniteInternalCache<K, V>, Exte
     }
 
     /** {@inheritDoc} */
-    @Override public GridCacheProxyImpl<K, V> setSkipStore(boolean skipStore) {
+    @Override public GridCacheProxyImpl<K, V> withSkipStore() {
         CacheOperationContext prev = gate.enter(opCtx);
 
         try {
-            if (opCtx != null && opCtx.skipStore() == skipStore)
-                return this;
+            CacheOperationContext newOpCtx = CacheOperationContext.of(opCtx).withSkipStore();
 
-            return new GridCacheProxyImpl<>(ctx, delegate,
-                opCtx != null ? opCtx.setSkipStore(skipStore) :
-                    new CacheOperationContext(
-                        true,
-                        false,
-                        null,
-                        false,
-                        null,
-                        false,
-                        false,
-                        DFLT_ALLOW_ATOMIC_OPS_IN_TX));
+            return newOpCtx == opCtx ? this : new GridCacheProxyImpl<>(ctx, delegate, newOpCtx);
+        }
+        finally {
+            gate.leave(prev);
+        }
+    }
+
+    /** {@inheritDoc} */
+    @Override public IgniteInternalCache<K, V> withSkipReadThrough() {
+        CacheOperationContext prev = gate.enter(opCtx);
+
+        try {
+            CacheOperationContext newOpCtx = CacheOperationContext.of(opCtx).withSkipReadThrough();
+
+            return newOpCtx == opCtx ? this : new GridCacheProxyImpl<>(ctx, delegate, newOpCtx);
+        }
+        finally {
+            gate.leave(prev);
+        }
+    }
+
+    /** @return New internal cache instance based on this one, but with application attributes. */
+    @Override public GridCacheProxyImpl<K, V> withApplicationAttributes(Map<String, String> attrs) {
+        CacheOperationContext prev = gate.enter(opCtx);
+
+        CacheOperationContext newOpCtx;
+
+        try {
+            if (opCtx != null)
+                newOpCtx = opCtx.withApplicationAttributes(attrs);
+            else
+                newOpCtx = CacheOperationContext.builder().applicationAttributes(attrs).build();
+
+            return new GridCacheProxyImpl<>(ctx, delegate, newOpCtx);
         }
         finally {
             gate.leave(prev);
@@ -304,20 +299,17 @@ public class GridCacheProxyImpl<K, V> implements IgniteInternalCache<K, V>, Exte
 
     /** {@inheritDoc} */
     @Override public <K1, V1> GridCacheProxyImpl<K1, V1> keepBinary() {
-        if (opCtx != null && opCtx.isKeepBinary())
-            return (GridCacheProxyImpl<K1, V1>)this;
+        CacheOperationContext prev = gate.enter(opCtx);
 
-        return new GridCacheProxyImpl<>((GridCacheContext<K1, V1>)ctx,
-            (GridCacheAdapter<K1, V1>)delegate,
-            opCtx != null ? opCtx.keepBinary() :
-                new CacheOperationContext(false,
-                    true,
-                    null,
-                    false,
-                    null,
-                    false,
-                    false,
-                    DFLT_ALLOW_ATOMIC_OPS_IN_TX));
+        try {
+            CacheOperationContext newOpCtx = CacheOperationContext.of(opCtx).withKeepBinary();
+
+            return newOpCtx == opCtx ? (GridCacheProxyImpl<K1, V1>)this : new GridCacheProxyImpl<>((GridCacheContext<K1, V1>)ctx,
+                (GridCacheAdapter<K1, V1>)delegate, newOpCtx);
+        }
+        finally {
+            gate.leave(prev);
+        }
     }
 
     /** {@inheritDoc} */
@@ -1296,11 +1288,11 @@ public class GridCacheProxyImpl<K, V> implements IgniteInternalCache<K, V>, Exte
     }
 
     /** {@inheritDoc} */
-    @Override public void unlockAll(@Nullable Collection<? extends K> keys) throws IgniteCheckedException {
+    @Override public boolean unlockAll(@Nullable Collection<? extends K> keys) throws IgniteCheckedException {
         CacheOperationContext prev = gate.enter(opCtx);
 
         try {
-            delegate.unlockAll(keys);
+            return delegate.unlockAll(keys);
         }
         finally {
             gate.leave(prev);
@@ -1313,6 +1305,58 @@ public class GridCacheProxyImpl<K, V> implements IgniteInternalCache<K, V>, Exte
 
         try {
             return delegate.isLocked(key);
+        }
+        finally {
+            gate.leave(prev);
+        }
+    }
+
+    /** {@inheritDoc} */
+    @Override public boolean lockTxEntry(CacheEntry<K, V> entry, long waitTimeout) throws IgniteCheckedException {
+        CacheOperationContext prev = gate.enter(opCtx);
+
+        try {
+            return delegate.lockTxEntry(entry, waitTimeout);
+        }
+        finally {
+            gate.leave(prev);
+        }
+    }
+
+    /** {@inheritDoc} */
+    @Override public IgniteInternalFuture<Boolean> lockTxEntryAsync(CacheEntry<K, V> entry, long waitTimeout) {
+        CacheOperationContext prev = gate.enter(opCtx);
+
+        try {
+            return delegate.lockTxEntryAsync(entry, waitTimeout);
+        }
+        finally {
+            gate.leave(prev);
+        }
+    }
+
+    /** {@inheritDoc} */
+    @Override public boolean lockTxEntries(Collection<CacheEntry<K, V>> entries, long waitTimeout)
+        throws IgniteCheckedException {
+        CacheOperationContext prev = gate.enter(opCtx);
+
+        try {
+            return delegate.lockTxEntries(entries, waitTimeout);
+        }
+        finally {
+            gate.leave(prev);
+        }
+    }
+
+    /** {@inheritDoc} */
+    @Override public IgniteInternalFuture<Boolean> lockTxEntriesAsync(
+        Collection<CacheEntry<K, V>> entries,
+        long waitTimeout
+    ) {
+        CacheOperationContext prev = gate.enter(opCtx);
+
+        try {
+            return delegate.lockTxEntriesAsync(entries, waitTimeout);
         }
         finally {
             gate.leave(prev);
@@ -1556,18 +1600,15 @@ public class GridCacheProxyImpl<K, V> implements IgniteInternalCache<K, V>, Exte
     @Override public GridCacheProxyImpl<K, V> withExpiryPolicy(ExpiryPolicy plc) {
         CacheOperationContext prev = gate.enter(opCtx);
 
+        CacheOperationContext newOpCtx;
+
         try {
-            return new GridCacheProxyImpl<>(ctx, delegate,
-                opCtx != null ? opCtx.withExpiryPolicy(plc) :
-                    new CacheOperationContext(
-                        false,
-                        false,
-                        plc,
-                        false,
-                        null,
-                        false,
-                        false,
-                        DFLT_ALLOW_ATOMIC_OPS_IN_TX));
+            if (opCtx != null)
+                newOpCtx = opCtx.withExpiryPolicy(plc);
+            else
+                newOpCtx = CacheOperationContext.builder().expiryPolicy(plc).build();
+
+            return new GridCacheProxyImpl<>(ctx, delegate, newOpCtx);
         }
         finally {
             gate.leave(prev);
@@ -1579,16 +1620,23 @@ public class GridCacheProxyImpl<K, V> implements IgniteInternalCache<K, V>, Exte
         CacheOperationContext prev = gate.enter(opCtx);
 
         try {
-            return new GridCacheProxyImpl<>(ctx, delegate,
-                new CacheOperationContext(
-                    false,
-                    false,
-                    null,
-                    true,
-                    null,
-                    false,
-                    false,
-                    DFLT_ALLOW_ATOMIC_OPS_IN_TX));
+            CacheOperationContext newOpCtx = CacheOperationContext.of(opCtx).withNoRetries();
+
+            return newOpCtx == opCtx ? this : new GridCacheProxyImpl<>(ctx, delegate, newOpCtx);
+        }
+        finally {
+            gate.leave(prev);
+        }
+    }
+
+    /** {@inheritDoc} */
+    @Override public IgniteInternalCache<K, V> withKeepBinaryInInterceptor() {
+        CacheOperationContext prev = gate.enter(opCtx);
+
+        try {
+            CacheOperationContext newOpCtx = CacheOperationContext.of(opCtx).withKeepBinaryInInterceptor();
+
+            return newOpCtx == opCtx ? this : new GridCacheProxyImpl<>(ctx, delegate, newOpCtx);
         }
         finally {
             gate.leave(prev);
@@ -1601,18 +1649,6 @@ public class GridCacheProxyImpl<K, V> implements IgniteInternalCache<K, V>, Exte
 
         try {
             return delegate.lostPartitions();
-        }
-        finally {
-            gate.leave(prev);
-        }
-    }
-
-    /** {@inheritDoc} */
-    @Override public IgniteInternalCache<K, V> withAllowAtomicOpsInTx() {
-        CacheOperationContext prev = gate.enter(opCtx);
-
-        try {
-            return new GridCacheProxyImpl<>(ctx, delegate, opCtx.setAllowAtomicOpsInTx());
         }
         finally {
             gate.leave(prev);

@@ -17,16 +17,22 @@
 
 package org.apache.ignite.spi.systemview.view;
 
+import java.util.Map;
 import java.util.UUID;
 import org.apache.ignite.cluster.ClusterNode;
-import org.apache.ignite.internal.managers.systemview.walker.Order;
 import org.apache.ignite.internal.processors.service.ServiceInfo;
+import org.apache.ignite.internal.systemview.Order;
+import org.apache.ignite.internal.systemview.SystemViewDescriptor;
 import org.apache.ignite.lang.IgnitePredicate;
 import org.apache.ignite.lang.IgniteUuid;
+import org.apache.ignite.services.ServiceDescriptor;
 
 /**
  * Service representation for a {@link SystemView}.
+ *
+ * @see ServiceDescriptor
  */
+@SystemViewDescriptor
 public class ServiceView {
     /** Service descriptor. */
     private final ServiceInfo serviceInfo;
@@ -97,5 +103,10 @@ public class ServiceView {
     @Order(4)
     public UUID originNodeId() {
         return serviceInfo.originNodeId();
+    }
+
+    /** @return Map of number of service instances per node ID. */
+    public Map<UUID, Integer> topologySnapshot() {
+        return serviceInfo.topologySnapshot();
     }
 }

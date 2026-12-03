@@ -187,7 +187,7 @@ public class WriteAheadLogManagerSelfTest extends GridCommonAbstractTest {
      */
     @Test
     public void testAutoArchiveWithoutNullPointerException() throws Exception {
-        setRootLoggerDebugLevel();
+        setLoggerDebugLevel();
 
         LogListener logLsnr0 = LogListener.matches("Checking if WAL rollover required").build();
 
@@ -218,7 +218,7 @@ public class WriteAheadLogManagerSelfTest extends GridCommonAbstractTest {
     }
 
     /**
-     * Checking the absence of a race between the deactivation of the VAL and
+     * Checking the absence of a race between the deactivation of the WAL and
      * automatic archiving, which may lead to a fail of the node.
      *
      * @throws Exception If failed.
@@ -253,7 +253,10 @@ public class WriteAheadLogManagerSelfTest extends GridCommonAbstractTest {
 
             assertTrue(l.await(getTestTimeout(), MILLISECONDS));
 
+            dbMgr(n).forceCheckpoint("test reason");
+            dbMgr(n).enableCheckpoints(false).get(getTestTimeout());
             walMgr(n).onDeActivate(n.context());
+
             stop.set(true);
 
             fut.get(getTestTimeout());
@@ -297,6 +300,8 @@ public class WriteAheadLogManagerSelfTest extends GridCommonAbstractTest {
      * @return Timeout object.
      */
     @Nullable private GridTimeoutObject timeoutRollover(IgniteEx n) {
-        return getFieldValue(walMgr(n), "timeoutRollover");
+        synchronized (getFieldValue(walMgr(n), "timeoutRolloverMux")) {
+            return getFieldValue(walMgr(n), "timeoutRollover");
+        }
     }
 }

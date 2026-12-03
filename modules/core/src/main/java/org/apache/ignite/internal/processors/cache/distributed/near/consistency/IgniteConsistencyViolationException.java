@@ -17,20 +17,20 @@
 
 package org.apache.ignite.internal.processors.cache.distributed.near.consistency;
 
+import java.util.Set;
 import org.apache.ignite.IgniteCheckedException;
+import org.apache.ignite.internal.processors.cache.KeyCacheObject;
+import org.apache.ignite.internal.util.future.GridCompoundFuture.SkipLoggingException;
 
 /**
- * Possible consistency violation exception.
- * Each such case should be rechecked under locks.
+ * Consistency violation exception.
  */
-public class IgniteConsistencyViolationException extends IgniteCheckedException {
-    /** */
-    private static final long serialVersionUID = 0L;
+public abstract class IgniteConsistencyViolationException extends IgniteCheckedException implements SkipLoggingException {
+    /** The value equal to computed by JVM for 2.18.0. Keep it to provide compatibility. */
+    private static final long serialVersionUID = 7803760939138900218L;
 
     /**
-     * @param msg Message.
+     * Inconsistent entries keys.
      */
-    public IgniteConsistencyViolationException(String msg) {
-        super(msg);
-    }
+    public abstract Set<KeyCacheObject> keys();
 }

@@ -38,8 +38,6 @@ import org.apache.ignite.internal.processors.cache.distributed.dht.GridDhtTxMapp
 import org.apache.ignite.internal.processors.cache.distributed.dht.topology.GridDhtPartitionTopology;
 import org.apache.ignite.internal.processors.cache.transactions.IgniteInternalTx;
 import org.apache.ignite.internal.processors.cache.transactions.IgniteTxEntry;
-import org.apache.ignite.internal.processors.tracing.MTC;
-import org.apache.ignite.internal.processors.tracing.Span;
 import org.apache.ignite.internal.transactions.IgniteTxTimeoutCheckedException;
 import org.apache.ignite.internal.util.future.GridFutureAdapter;
 import org.apache.ignite.internal.util.typedef.C1;
@@ -50,8 +48,6 @@ import org.apache.ignite.internal.util.typedef.internal.U;
 import org.jetbrains.annotations.Nullable;
 
 import static org.apache.ignite.internal.processors.cache.GridCacheOperation.TRANSFORM;
-import static org.apache.ignite.internal.processors.tracing.MTC.TraceSurroundings;
-import static org.apache.ignite.internal.processors.tracing.SpanType.TX_NEAR_PREPARE;
 import static org.apache.ignite.transactions.TransactionState.PREPARED;
 import static org.apache.ignite.transactions.TransactionState.PREPARING;
 
@@ -61,9 +57,6 @@ import static org.apache.ignite.transactions.TransactionState.PREPARING;
 public class GridNearPessimisticTxPrepareFuture extends GridNearTxPrepareFutureAdapter {
     /** */
     private static final long serialVersionUID = 4014479758215810181L;
-
-    /** Tracing span. */
-    private Span span;
 
     /**
      * @param cctx Context.
@@ -178,32 +171,29 @@ public class GridNearPessimisticTxPrepareFuture extends GridNearTxPrepareFutureA
 
     /** {@inheritDoc} */
     @Override public void prepare() {
-        try (TraceSurroundings ignored =
-                 MTC.supportContinual(span = cctx.kernalContext().tracing().create(TX_NEAR_PREPARE, MTC.span()))) {
-            if (!tx.state(PREPARING)) {
-                if (tx.isRollbackOnly() || tx.setRollbackOnly()) {
-                    if (tx.remainingTime() == -1)
-                        onDone(tx.timeoutException());
-                    else
-                        onDone(tx.rollbackException());
-                }
+        if (!tx.state(PREPARING)) {
+            if (tx.isRollbackOnly() || tx.setRollbackOnly()) {
+                if (tx.remainingTime() == -1)
+                    onDone(tx.timeoutException());
                 else
-                    onDone(new IgniteCheckedException("Invalid transaction state for prepare " +
-                        "[state=" + tx.state() + ", tx=" + this + ']'));
-
-                return;
+                    onDone(tx.rollbackException());
             }
+            else
+                onDone(new IgniteCheckedException("Invalid transaction state for prepare " +
+                    "[state=" + tx.state() + ", tx=" + this + ']'));
 
-            try {
-                tx.userPrepare(Collections.<IgniteTxEntry>emptyList());
+            return;
+        }
 
-                cctx.mvcc().addFuture(this);
+        try {
+            tx.userPrepare(Collections.<IgniteTxEntry>emptyList());
 
-                preparePessimistic();
-            }
-            catch (IgniteCheckedException e) {
-                onDone(e);
-            }
+            cctx.mvcc().addFuture(this);
+
+            preparePessimistic();
+        }
+        catch (IgniteCheckedException e) {
+            onDone(e);
         }
     }
 
@@ -215,36 +205,27 @@ public class GridNearPessimisticTxPrepareFuture extends GridNearTxPrepareFutureA
      * @param writes Writes.
      * @return Request.
      */
-    private GridNearTxPrepareRequest createRequest(Map<UUID, Collection<UUID>> txNodes,
+    private GridNearTxPrepareRequest createRequest(
+        Map<UUID, Collection<UUID>> txNodes,
         GridDistributedTxMapping m,
         long timeout,
         Collection<IgniteTxEntry> reads,
-        Collection<IgniteTxEntry> writes) {
-        GridNearTxPrepareRequest req = new GridNearTxPrepareRequest(
-            futId,
-            tx.topologyVersion(),
-            tx,
-            timeout,
+        Collection<IgniteTxEntry> writes
+    ) {
+        GridNearTxPrepareRequest req = createNearPrepareRequest(
+            txNodes,
+            m,
             reads,
             writes,
-            m.hasNearCacheEntries(),
-            txNodes,
+            timeout,
             true,
-            tx.onePhaseCommit(),
-            tx.needReturnValue() && tx.implicit(),
-            tx.implicitSingle(),
-            m.explicitLock(),
-            tx.taskNameHash(),
             false,
-            true,
-            tx.activeCachesDeploymentEnabled(),
-            tx.txState().recovery());
-
-        req.queryUpdate(m.queryUpdate());
+            true
+        );
 
         for (IgniteTxEntry txEntry : writes) {
             if (txEntry.op() == TRANSFORM)
-                req.addDhtVersion(txEntry.txKey(), null);
+                req.addDhtVersionKey(txEntry.txKey());
         }
 
         return req;
@@ -271,7 +252,7 @@ public class GridNearPessimisticTxPrepareFuture extends GridNearTxPrepareFutureA
             cctx.tm().txHandler().prepareNearTxLocal(tx, req) :
             cctx.tm().txHandler().prepareColocatedTx(tx, req);
 
-        prepFut.listen(new CI1<IgniteInternalFuture<GridNearTxPrepareResponse>>() {
+        prepFut.listen(new CI1<>() {
             @Override public void apply(IgniteInternalFuture<GridNearTxPrepareResponse> prepFut) {
                 try {
                     fut.onResult(prepFut.get(), nearEntries);
@@ -288,7 +269,7 @@ public class GridNearPessimisticTxPrepareFuture extends GridNearTxPrepareFutureA
      */
     @SuppressWarnings("unchecked")
     private void preparePessimistic() {
-        assert !tx.implicitSingle() || tx.txState().mvccEnabled(); // Non-mvcc implicit-single tx goes fast commit way.
+        assert !tx.implicitSingle();
 
         Map<UUID, GridDistributedTxMapping> mappings = new HashMap<>();
 
@@ -296,65 +277,44 @@ public class GridNearPessimisticTxPrepareFuture extends GridNearTxPrepareFutureA
 
         boolean hasNearCache = false;
 
-        Map<UUID, Collection<UUID>> txNodes;
+        GridDhtTxMapping txMapping = new GridDhtTxMapping();
 
-        if (tx.txState().mvccEnabled()) {
-            Collection<GridDistributedTxMapping> mvccMappings = tx.implicitSingle()
-                ? Collections.singleton(tx.mappings().singleMapping()) : tx.mappings().mappings();
+        for (IgniteTxEntry txEntry : tx.allEntries()) {
+            txEntry.clearEntryReadVersion();
 
-            txNodes = new HashMap<>(mvccMappings.size());
+            GridCacheContext cacheCtx = txEntry.context();
 
-            for (GridDistributedTxMapping m : mvccMappings) {
-                mappings.put(m.primary().id(), m);
+            if (cacheCtx.isNear())
+                hasNearCache = true;
 
-                txNodes.put(m.primary().id(), m.backups());
-            }
-        }
-        else {
-            GridDhtTxMapping txMapping = new GridDhtTxMapping();
+            List<ClusterNode> nodes;
 
-            for (IgniteTxEntry txEntry : tx.allEntries()) {
-                txEntry.clearEntryReadVersion();
+            GridDhtPartitionTopology top = cacheCtx.topology();
+            nodes = top.nodes(cacheCtx.affinity().partition(txEntry.key()), topVer);
 
-                GridCacheContext cacheCtx = txEntry.context();
+            if (F.isEmpty(nodes)) {
+                onDone(new ClusterTopologyServerNotFoundException("Failed to map keys to nodes (partition " +
+                    "is not mapped to any node) [key=" + txEntry.key() +
+                    ", partition=" + cacheCtx.affinity().partition(txEntry.key()) + ", topVer=" + topVer + ']'));
 
-                if (cacheCtx.isNear())
-                    hasNearCache = true;
-
-                List<ClusterNode> nodes;
-
-                if (!cacheCtx.isLocal()) {
-                    GridDhtPartitionTopology top = cacheCtx.topology();
-
-                    nodes = top.nodes(cacheCtx.affinity().partition(txEntry.key()), topVer);
-                }
-                else
-                    nodes = cacheCtx.affinity().nodesByKey(txEntry.key(), topVer);
-
-                if (F.isEmpty(nodes)) {
-                    onDone(new ClusterTopologyServerNotFoundException("Failed to map keys to nodes (partition " +
-                        "is not mapped to any node) [key=" + txEntry.key() +
-                        ", partition=" + cacheCtx.affinity().partition(txEntry.key()) + ", topVer=" + topVer + ']'));
-
-                    return;
-                }
-
-                ClusterNode primary = nodes.get(0);
-
-                GridDistributedTxMapping nodeMapping = mappings.get(primary.id());
-
-                if (nodeMapping == null)
-                    mappings.put(primary.id(), nodeMapping = new GridDistributedTxMapping(primary));
-
-                txEntry.nodeId(primary.id());
-
-                nodeMapping.add(txEntry);
-
-                txMapping.addMapping(nodes);
+                return;
             }
 
-            txNodes = txMapping.transactionNodes();
+            ClusterNode primary = nodes.get(0);
+
+            GridDistributedTxMapping nodeMapping = mappings.get(primary.id());
+
+            if (nodeMapping == null)
+                mappings.put(primary.id(), nodeMapping = new GridDistributedTxMapping(primary));
+
+            txEntry.nodeId(primary.id());
+
+            nodeMapping.add(txEntry);
+
+            txMapping.addMapping(nodes);
         }
+
+        Map<UUID, Collection<UUID>> txNodes = txMapping.transactionNodes();
 
         tx.transactionNodes(txNodes);
 
@@ -402,7 +362,8 @@ public class GridNearPessimisticTxPrepareFuture extends GridNearTxPrepareFutureA
                 GridNearTxPrepareRequest req = createRequest(txNodes,
                     m,
                     timeout,
-                    m.reads(),
+                    // Read entries do not make sense in the prepare phase for pessimistic transactions.
+                    List.of(),
                     m.writes());
 
                 final MiniFuture fut = new MiniFuture(m, ++miniId);
@@ -412,7 +373,7 @@ public class GridNearPessimisticTxPrepareFuture extends GridNearTxPrepareFutureA
                 add((IgniteInternalFuture)fut);
 
                 try {
-                    cctx.io().send(primary, req, tx.ioPolicy());
+                    cctx.tm().sendTransactionMessage(primary, req, tx, tx.ioPolicy());
 
                     if (msgLog.isDebugEnabled()) {
                         msgLog.debug("Near pessimistic prepare, sent request [txId=" + tx.nearXidVersion() +
@@ -447,24 +408,22 @@ public class GridNearPessimisticTxPrepareFuture extends GridNearTxPrepareFutureA
 
     /** {@inheritDoc} */
     @Override public boolean onDone(@Nullable IgniteInternalTx res, @Nullable Throwable err) {
-        try (TraceSurroundings ignored = MTC.support(span)) {
-            if (err != null)
-                ERR_UPD.compareAndSet(GridNearPessimisticTxPrepareFuture.this, null, err);
+        if (err != null)
+            ERR_UPD.compareAndSet(GridNearPessimisticTxPrepareFuture.this, null, err);
 
-            err = this.err;
+        err = this.err;
 
-            if ((!tx.onePhaseCommit() || tx.mappings().get(cctx.localNodeId()) == null) &&
-                (err == null || tx.needCheckBackup()))
-                tx.state(PREPARED);
+        if ((!tx.onePhaseCommit() || tx.mappings().get(cctx.localNodeId()) == null) &&
+            (err == null || tx.needCheckBackup()))
+            tx.state(PREPARED);
 
-            if (super.onDone(tx, err)) {
-                cctx.mvcc().removeVersionedFuture(this);
+        if (super.onDone(tx, err)) {
+            cctx.mvcc().removeVersionedFuture(this);
 
-                return true;
-            }
-
-            return false;
+            return true;
         }
+
+        return false;
     }
 
     /** {@inheritDoc} */

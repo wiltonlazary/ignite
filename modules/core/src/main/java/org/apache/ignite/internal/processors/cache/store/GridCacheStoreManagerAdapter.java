@@ -48,6 +48,7 @@ import org.apache.ignite.internal.processors.cache.GridCacheManagerAdapter;
 import org.apache.ignite.internal.processors.cache.KeyCacheObject;
 import org.apache.ignite.internal.processors.cache.transactions.IgniteInternalTx;
 import org.apache.ignite.internal.processors.cache.version.GridCacheVersion;
+import org.apache.ignite.internal.processors.performancestatistics.OperationType;
 import org.apache.ignite.internal.util.GridEmptyIterator;
 import org.apache.ignite.internal.util.GridLeanMap;
 import org.apache.ignite.internal.util.GridSetWrapper;
@@ -323,6 +324,10 @@ public abstract class GridCacheStoreManagerAdapter extends GridCacheManagerAdapt
 
             Object val = null;
 
+            boolean perfStatEnabled = cctx.kernalContext().performanceStatistics().enabled();
+
+            long start = perfStatEnabled ? System.nanoTime() : 0;
+
             try {
                 val = singleThreadGate.load(storeKey);
 
@@ -338,6 +343,9 @@ public abstract class GridCacheStoreManagerAdapter extends GridCacheManagerAdapt
                 throw new IgniteCheckedException(new CacheLoaderException(e));
             }
             finally {
+                if (perfStatEnabled)
+                    writeStatistics(OperationType.CACHE_LOAD, start);
+
                 IgniteInternalTx tx0 = tx;
 
                 if (tx0 != null && (tx0.dht() && tx0.local()))
@@ -351,13 +359,10 @@ public abstract class GridCacheStoreManagerAdapter extends GridCacheManagerAdapt
                     "key", key, true,
                     "val", val, true));
 
-            if (convert) {
+            if (convert)
                 val = convert(val);
 
-                return val;
-            }
-            else
-                return val;
+            return val;
         }
 
         return null;
@@ -457,6 +462,10 @@ public abstract class GridCacheStoreManagerAdapter extends GridCacheManagerAdapt
 
             boolean threwEx = true;
 
+            boolean perfStatEnabled = cctx.kernalContext().performanceStatistics().enabled();
+
+            long start = perfStatEnabled ? System.nanoTime() : 0;
+
             try {
                 IgniteBiInClosure<Object, Object> c = new CI2<Object, Object>() {
                     @Override public void apply(Object k, Object val) {
@@ -497,6 +506,9 @@ public abstract class GridCacheStoreManagerAdapter extends GridCacheManagerAdapt
                 throw new IgniteCheckedException(new CacheLoaderException(e));
             }
             finally {
+                if (perfStatEnabled)
+                    writeStatistics(OperationType.CACHE_LOAD_ALL, start);
+
                 sessionEnd0(tx, threwEx);
             }
 
@@ -514,6 +526,10 @@ public abstract class GridCacheStoreManagerAdapter extends GridCacheManagerAdapt
             sessionInit0(null, StoreOperation.READ, false);
 
             boolean threwEx = true;
+
+            boolean perfStatEnabled = cctx.kernalContext().performanceStatistics().enabled();
+
+            long start = perfStatEnabled ? System.nanoTime() : 0;
 
             try {
                 store.loadCache(new IgniteBiInClosure<Object, Object>() {
@@ -545,6 +561,9 @@ public abstract class GridCacheStoreManagerAdapter extends GridCacheManagerAdapt
                 throw new IgniteCheckedException(new CacheLoaderException(e));
             }
             finally {
+                if (perfStatEnabled)
+                    writeStatistics(OperationType.CACHE_LOAD_CACHE, start);
+
                 sessionEnd0(null, threwEx);
             }
 
@@ -581,6 +600,10 @@ public abstract class GridCacheStoreManagerAdapter extends GridCacheManagerAdapt
 
             boolean threwEx = true;
 
+            boolean perfStatEnabled = cctx.kernalContext().performanceStatistics().enabled();
+
+            long start = perfStatEnabled ? System.nanoTime() : 0;
+
             try {
                 store.write(new CacheEntryImpl<>(key0, locStore ? F.t(val0, ver) : val0));
 
@@ -596,6 +619,9 @@ public abstract class GridCacheStoreManagerAdapter extends GridCacheManagerAdapt
                 throw new IgniteCheckedException(new CacheWriterException(e));
             }
             finally {
+                if (perfStatEnabled)
+                    writeStatistics(OperationType.CACHE_WRITE, start);
+
                 sessionEnd0(tx, threwEx);
             }
 
@@ -621,7 +647,7 @@ public abstract class GridCacheStoreManagerAdapter extends GridCacheManagerAdapt
 
         if (map.size() == 1) {
             Map.Entry<? extends KeyCacheObject, IgniteBiTuple<? extends CacheObject, GridCacheVersion>> e =
-                ((Map<? extends KeyCacheObject, IgniteBiTuple<? extends CacheObject, GridCacheVersion>>)map).entrySet().iterator().next();
+                map.entrySet().iterator().next();
 
             return put(tx, e.getKey(), e.getValue().get1(), e.getValue().get2());
         }
@@ -635,6 +661,10 @@ public abstract class GridCacheStoreManagerAdapter extends GridCacheManagerAdapt
                 sessionInit0(tx, StoreOperation.WRITE, false);
 
                 boolean threwEx = true;
+
+                boolean perfStatEnabled = cctx.kernalContext().performanceStatistics().enabled();
+
+                long start = perfStatEnabled ? System.nanoTime() : 0;
 
                 try {
                     store.writeAll(entries);
@@ -660,6 +690,9 @@ public abstract class GridCacheStoreManagerAdapter extends GridCacheManagerAdapt
                     throw new IgniteCheckedException(e);
                 }
                 finally {
+                    if (perfStatEnabled)
+                        writeStatistics(OperationType.CACHE_WRITE_ALL, start);
+
                     sessionEnd0(tx, threwEx);
                 }
 
@@ -689,6 +722,10 @@ public abstract class GridCacheStoreManagerAdapter extends GridCacheManagerAdapt
 
             boolean threwEx = true;
 
+            boolean perfStatEnabled = cctx.kernalContext().performanceStatistics().enabled();
+
+            long start = perfStatEnabled ? System.nanoTime() : 0;
+
             try {
                 store.delete(key0);
 
@@ -704,6 +741,9 @@ public abstract class GridCacheStoreManagerAdapter extends GridCacheManagerAdapt
                 throw new IgniteCheckedException(new CacheWriterException(e));
             }
             finally {
+                if (perfStatEnabled)
+                    writeStatistics(OperationType.CACHE_DELETE, start);
+
                 sessionEnd0(tx, threwEx);
             }
 
@@ -741,6 +781,10 @@ public abstract class GridCacheStoreManagerAdapter extends GridCacheManagerAdapt
 
             boolean threwEx = true;
 
+            boolean perfStatEnabled = cctx.kernalContext().performanceStatistics().enabled();
+
+            long start = perfStatEnabled ? System.nanoTime() : 0;
+
             try {
                 store.deleteAll(keys0);
 
@@ -759,6 +803,9 @@ public abstract class GridCacheStoreManagerAdapter extends GridCacheManagerAdapt
                 throw new IgniteCheckedException(e);
             }
             finally {
+                if (perfStatEnabled)
+                    writeStatistics(OperationType.CACHE_DELETE_ALL, start);
+
                 sessionEnd0(tx, threwEx);
             }
 
@@ -785,7 +832,7 @@ public abstract class GridCacheStoreManagerAdapter extends GridCacheManagerAdapt
 
     /** {@inheritDoc} */
     @Override public final void sessionEnd(IgniteInternalTx tx, boolean commit, boolean last,
-        boolean storeSessionEnded) throws IgniteCheckedException {
+        boolean storeSesEnded) throws IgniteCheckedException {
         assert store != null;
 
         sessionInit0(tx, commit ? StoreOperation.COMMIT : StoreOperation.ROLLBACK, false);
@@ -796,7 +843,7 @@ public abstract class GridCacheStoreManagerAdapter extends GridCacheManagerAdapt
                     lsnr.onSessionEnd(locSes, commit);
             }
 
-            if (!sesHolder.get().ended(store) && !storeSessionEnded)
+            if (!sesHolder.get().ended(store) && !storeSesEnded)
                 store.sessionEnd(commit);
         }
         catch (Throwable e) {
@@ -909,13 +956,18 @@ public abstract class GridCacheStoreManagerAdapter extends GridCacheManagerAdapt
                         break;
 
                     default:
-                        assert false : "Unexpected operation: " + op.toString();
+                        assert false : "Unexpected operation: " + op;
                 }
             }
             if (notifyLsnrs) {
                 for (CacheStoreSessionListener lsnr : sesLsnrs)
                     lsnr.onSessionStart(locSes);
             }
+        }
+        catch (RuntimeException e) {
+            U.error(log, "Exception raised during the notification of cache store session listeners: ", e);
+
+            throw e;
         }
         catch (Exception e) {
             throw new IgniteCheckedException("Failed to start store session: " + e, e);
@@ -936,6 +988,14 @@ public abstract class GridCacheStoreManagerAdapter extends GridCacheManagerAdapt
                 if (!sesHolder.get().ended(store))
                     store.sessionEnd(!threwEx);
             }
+        }
+        catch (RuntimeException e) {
+            U.error(log, "Exception raised during the notification of cache store session listeners: ", e);
+
+            if (!threwEx)
+                throw U.cast(e);
+            else
+                throw e;
         }
         catch (Exception e) {
             if (!threwEx)
@@ -958,6 +1018,20 @@ public abstract class GridCacheStoreManagerAdapter extends GridCacheManagerAdapt
     protected abstract CacheConfiguration cacheConfiguration();
 
     /**
+     * Writes cache store operation performance statistics.
+     *
+     * @param op Operation type.
+     * @param start Start time in nanoseconds.
+     */
+    protected void writeStatistics(OperationType op, long start) {
+        cctx.kernalContext().performanceStatistics().cacheOperation(
+            op,
+            cctx.cacheId(),
+            U.currentTimeMillis(),
+            System.nanoTime() - start);
+    }
+
+    /**
      *
      */
     private static class SessionData {
@@ -976,8 +1050,7 @@ public abstract class GridCacheStoreManagerAdapter extends GridCacheManagerAdapt
         private Object attach;
 
         /** */
-        private final Set<CacheStore> started =
-            new GridSetWrapper<>(new IdentityHashMap<CacheStore, Object>());
+        private final Set<CacheStore> started = new GridSetWrapper<>(new IdentityHashMap<>());
 
         /**
          * @param tx Current transaction.
@@ -1481,6 +1554,26 @@ public abstract class GridCacheStoreManagerAdapter extends GridCacheManagerAdapt
 
         /** {@inheritDoc} */
         @Override public void resume() throws IgniteException {
+            throw new UnsupportedOperationException();
+        }
+
+        /** {@inheritDoc} */
+        @Override public void savepoint(String name) {
+            throw new UnsupportedOperationException();
+        }
+
+        /** {@inheritDoc} */
+        @Override public void savepoint(String name, boolean overwrite) {
+            throw new UnsupportedOperationException();
+        }
+
+        /** {@inheritDoc} */
+        @Override public void rollbackToSavepoint(String name) {
+            throw new UnsupportedOperationException();
+        }
+
+        /** {@inheritDoc} */
+        @Override public void releaseSavepoint(String name) {
             throw new UnsupportedOperationException();
         }
 

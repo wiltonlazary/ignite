@@ -22,6 +22,9 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.Objects;
 import javax.cache.Cache;
 import javax.cache.CacheException;
 import javax.cache.configuration.CacheEntryListenerConfiguration;
@@ -51,7 +54,7 @@ import org.apache.ignite.cache.query.annotations.QuerySqlFunction;
 import org.apache.ignite.cache.store.CacheStore;
 import org.apache.ignite.cache.store.CacheStoreSessionListener;
 import org.apache.ignite.cluster.ClusterNode;
-import org.apache.ignite.internal.binary.BinaryContext;
+import org.apache.ignite.internal.binary.BinaryUtils;
 import org.apache.ignite.internal.processors.query.QueryUtils;
 import org.apache.ignite.internal.util.typedef.F;
 import org.apache.ignite.internal.util.typedef.internal.A;
@@ -62,6 +65,7 @@ import org.apache.ignite.lang.IgnitePredicate;
 import org.apache.ignite.plugin.CachePluginConfiguration;
 import org.apache.ignite.spi.encryption.EncryptionSpi;
 import org.apache.ignite.spi.encryption.keystore.KeystoreEncryptionSpi;
+import org.apache.ignite.topology.MdcTopologyValidator;
 import org.jetbrains.annotations.Nullable;
 
 import static org.apache.ignite.IgniteSystemProperties.IGNITE_DEFAULT_DISK_PAGE_COMPRESSION;
@@ -77,12 +81,9 @@ import static org.apache.ignite.IgniteSystemProperties.IGNITE_DEFAULT_DISK_PAGE_
  * can be configured from Spring XML files (or other DI frameworks). <p> Note that absolutely all configuration
  * properties are optional, so users should only change what they need.
  */
-public class CacheConfiguration<K, V> extends MutableConfiguration<K, V> {
+public class CacheConfiguration<K, V> extends MutableConfiguration<K, V> implements CacheConfigurationDefaults {
     /** */
     private static final long serialVersionUID = 0L;
-
-    /** Maximum number of partitions. */
-    public static final int MAX_PARTITIONS_COUNT = 65000;
 
     /**
      * Default size of rebalance thread pool.
@@ -112,27 +113,8 @@ public class CacheConfiguration<K, V> extends MutableConfiguration<K, V> {
     @Deprecated
     public static final long DFLT_REBALANCE_THROTTLE = IgniteConfiguration.DFLT_REBALANCE_THROTTLE;
 
-    /** Default number of backups. */
-    public static final int DFLT_BACKUPS = 0;
-
-    /** Default caching mode. */
-    public static final CacheMode DFLT_CACHE_MODE = CacheMode.PARTITIONED;
-
-    /** Default atomicity mode. */
-    public static final CacheAtomicityMode DFLT_CACHE_ATOMICITY_MODE = CacheAtomicityMode.ATOMIC;
-
-    /**
-      * Default lock timeout.
-      * @deprecated Default lock timeout configuration property has no effect.
-      */
-    @Deprecated
-    public static final long DFLT_LOCK_TIMEOUT = 0;
-
     /** Default cache size to use with eviction policy. */
     public static final int DFLT_CACHE_SIZE = 100000;
-
-    /** Default maximum inline size for sql indexes. */
-    public static final int DFLT_SQL_INDEX_MAX_INLINE_SIZE = -1;
 
     /** Initial default near cache size. */
     public static final int DFLT_NEAR_START_SIZE = 1500000 / 4;
@@ -140,21 +122,12 @@ public class CacheConfiguration<K, V> extends MutableConfiguration<K, V> {
     /** Default value for 'invalidate' flag that indicates if this is invalidation-based cache. */
     public static final boolean DFLT_INVALIDATE = false;
 
-    /** Default rebalance mode for distributed cache. */
-    public static final CacheRebalanceMode DFLT_REBALANCE_MODE = CacheRebalanceMode.ASYNC;
-
     /**
      * Default rebalance batch size in bytes.
      * @deprecated Use {@link IgniteConfiguration#DFLT_REBALANCE_BATCH_SIZE} instead.
      */
     @Deprecated
     public static final int DFLT_REBALANCE_BATCH_SIZE = IgniteConfiguration.DFLT_REBALANCE_BATCH_SIZE;
-
-    /** Default value for eager ttl flag. */
-    public static final boolean DFLT_EAGER_TTL = true;
-
-    /** Default value for 'maxConcurrentAsyncOps'. */
-    public static final int DFLT_MAX_CONCURRENT_ASYNC_OPS = 500;
 
     /** Default value for 'writeBehindEnabled' flag. */
     public static final boolean DFLT_WRITE_BEHIND_ENABLED = false;
@@ -177,14 +150,8 @@ public class CacheConfiguration<K, V> extends MutableConfiguration<K, V> {
     /** Default write coalescing for write-behind cache store. */
     public static final boolean DFLT_WRITE_BEHIND_COALESCING = true;
 
-    /** Default maximum number of query iterators that can be stored. */
-    public static final int DFLT_MAX_QUERY_ITERATOR_CNT = 1024;
-
     /** Default value for load previous value flag. */
     public static final boolean DFLT_LOAD_PREV_VAL = false;
-
-    /** Default value for 'readFromBackup' flag. */
-    public static final boolean DFLT_READ_FROM_BACKUP = true;
 
     /** Filter that accepts all nodes. */
     public static final IgnitePredicate<ClusterNode> ALL_NODES = new IgniteAllNodesPredicate();
@@ -193,21 +160,12 @@ public class CacheConfiguration<K, V> extends MutableConfiguration<K, V> {
     @Deprecated
     public static final long DFLT_LONG_QRY_WARN_TIMEOUT = 3000;
 
-    /** Default number of queries detail metrics to collect. */
-    public static final int DFLT_QRY_DETAIL_METRICS_SIZE = 0;
-
     /** Default value for keep binary in store behavior . */
     @SuppressWarnings({"UnnecessaryBoxing", "BooleanConstructorCall"})
     public static final Boolean DFLT_STORE_KEEP_BINARY = new Boolean(false);
 
     /** Default threshold for concurrent loading of keys from {@link CacheStore}. */
     public static final int DFLT_CONCURRENT_LOAD_ALL_THRESHOLD = 5;
-
-    /** Default partition loss policy. */
-    public static final PartitionLossPolicy DFLT_PARTITION_LOSS_POLICY = PartitionLossPolicy.IGNORE;
-
-    /** Default query parallelism. */
-    public static final int DFLT_QUERY_PARALLELISM = 1;
 
     /** Default value for events disabled flag. */
     public static final boolean DFLT_EVENTS_DISABLED = false;
@@ -217,6 +175,10 @@ public class CacheConfiguration<K, V> extends MutableConfiguration<K, V> {
 
     /** Default disk page compression algorithm. */
     public static final DiskPageCompression DFLT_DISK_PAGE_COMPRESSION = DiskPageCompression.DISABLED;
+
+    /** Error message template for configuring query entities through both setIndexedTypes and setQueryEntities. */
+    public static final String MIXED_QUERY_ENTITIES_API_ERROR_TEMPLATE =
+        "Query entities can be configured either with setIndexedTypes or setQueryEntities, but not both [cacheName=%s]";
 
     /** Cache name. */
     private String name;
@@ -271,9 +233,6 @@ public class CacheConfiguration<K, V> extends MutableConfiguration<K, V> {
 
     /** Platform cache configuration. Enables native cache in platforms (.NET, ...). */
     private PlatformCacheConfiguration platformCfg;
-
-    /** Default value for 'copyOnRead' flag. */
-    public static final boolean DFLT_COPY_ON_READ = true;
 
     /** Write synchronization mode. */
     private CacheWriteSynchronizationMode writeSync;
@@ -405,6 +364,9 @@ public class CacheConfiguration<K, V> extends MutableConfiguration<K, V> {
     /** Query entities. */
     private Collection<QueryEntity> qryEntities;
 
+    /** API used to configure query entities in this configuration instance. */
+    private transient QueryEntityConfigurationSource qryEntityCfgSrc;
+
     /** Partition loss policy. */
     private PartitionLossPolicy partLossPlc = DFLT_PARTITION_LOSS_POLICY;
 
@@ -432,6 +394,22 @@ public class CacheConfiguration<K, V> extends MutableConfiguration<K, V> {
 
     /** */
     private Integer diskPageCompressionLevel;
+
+    /**
+     * Root directories where partition files are stored.
+     * @see DataStorageConfiguration#setStoragePath(String)
+     * @see DataStorageConfiguration#setExtraStoragePaths(String[])
+     */
+    @IgniteExperimental
+    @Nullable private String[] storagePaths;
+
+    /**
+     * Root directory where index file are stored.
+     * @see DataStorageConfiguration#setStoragePath(String)
+     * @see DataStorageConfiguration#setExtraStoragePaths(String[])
+     */
+    @IgniteExperimental
+    @Nullable private String idxPath;
 
     /** Empty constructor (all values are initialized to their defaults). */
     public CacheConfiguration() {
@@ -500,6 +478,7 @@ public class CacheConfiguration<K, V> extends MutableConfiguration<K, V> {
         pluginCfgs = cc.getPluginConfigurations();
         qryDetailMetricsSz = cc.getQueryDetailMetricsSize();
         qryEntities = cc.getQueryEntities() == Collections.<QueryEntity>emptyList() ? null : cc.getQueryEntities();
+        qryEntityCfgSrc = cc.qryEntityCfgSrc;
         qryParallelism = cc.getQueryParallelism();
         readFromBackup = cc.isReadFromBackup();
         rebalanceBatchSize = cc.getRebalanceBatchSize();
@@ -531,6 +510,8 @@ public class CacheConfiguration<K, V> extends MutableConfiguration<K, V> {
         sqlOnheapCache = cc.isSqlOnheapCacheEnabled();
         sqlOnheapCacheMaxSize = cc.getSqlOnheapCacheMaxSize();
         evtsDisabled = cc.isEventsDisabled();
+        storagePaths = cc.getStoragePaths();
+        idxPath = cc.getIndexPath();
     }
 
     /**
@@ -791,7 +772,6 @@ public class CacheConfiguration<K, V> extends MutableConfiguration<K, V> {
      *
      * @return Platform cache configuration or null.
      */
-    @IgniteExperimental
     public PlatformCacheConfiguration getPlatformCacheConfiguration() {
         return platformCfg;
     }
@@ -812,7 +792,6 @@ public class CacheConfiguration<K, V> extends MutableConfiguration<K, V> {
      * @param platformCfg Platform cache configuration.
      * @return {@code this} for chaining.
      */
-    @IgniteExperimental
     public CacheConfiguration<K, V> setPlatformCacheConfiguration(PlatformCacheConfiguration platformCfg) {
         this.platformCfg = platformCfg;
 
@@ -924,8 +903,29 @@ public class CacheConfiguration<K, V> extends MutableConfiguration<K, V> {
     }
 
     /**
-     * Gets flag indicating whether value should be loaded from store if it is not in the cache
-     * for following cache operations:
+     * Indicates whether a value should be loaded from storage if it's missing in the cache during
+     * SQL Data Manipulation Language (DML) operations or specific cache methods:
+     * <ul>
+     *     <li>{@link IgniteCache#putIfAbsent(Object, Object)}</li>
+     *     <li>{@link IgniteCache#replace(Object, Object)}</li>
+     *     <li>{@link IgniteCache#replace(Object, Object, Object)}</li>
+     *     <li>{@link IgniteCache#remove(Object, Object)}</li>
+     *     <li>{@link IgniteCache#getAndPut(Object, Object)}</li>
+     *     <li>{@link IgniteCache#getAndRemove(Object)}</li>
+     *     <li>{@link IgniteCache#getAndReplace(Object, Object)}</li>
+     *     <li>{@link IgniteCache#getAndPutIfAbsent(Object, Object)}</li>
+     *</ul>
+     * Default value is {@link #DFLT_LOAD_PREV_VAL}.
+     *
+     * @return Load previous value flag.
+     */
+    public boolean isLoadPreviousValue() {
+        return loadPrevVal;
+    }
+
+    /**
+     * Indicates whether a value should be loaded from storage if it's missing in the cache during
+     * SQL Data Manipulation Language (DML) operations or specific cache methods:
      * <ul>
      *     <li>{@link IgniteCache#putIfAbsent(Object, Object)}</li>
      *     <li>{@link IgniteCache#replace(Object, Object)}</li>
@@ -937,25 +937,6 @@ public class CacheConfiguration<K, V> extends MutableConfiguration<K, V> {
      *     <li>{@link IgniteCache#getAndPutIfAbsent(Object, Object)}</li>
      *</ul>
      *
-     * @return Load previous value flag.
-     */
-    public boolean isLoadPreviousValue() {
-        return loadPrevVal;
-    }
-
-    /**
-     * Sets flag indicating whether value should be loaded from store if it is not in the cache
-     * for following cache operations:
-     * <ul>
-     *     <li>{@link IgniteCache#putIfAbsent(Object, Object)}</li>
-     *     <li>{@link IgniteCache#replace(Object, Object)}</li>
-     *     <li>{@link IgniteCache#replace(Object, Object, Object)}</li>
-     *     <li>{@link IgniteCache#remove(Object, Object)}</li>
-     *     <li>{@link IgniteCache#getAndPut(Object, Object)}</li>
-     *     <li>{@link IgniteCache#getAndRemove(Object)}</li>
-     *     <li>{@link IgniteCache#getAndReplace(Object, Object)}</li>
-     *     <li>{@link IgniteCache#getAndPutIfAbsent(Object, Object)}</li>
-     *</ul>
      * When not set, default value is {@link #DFLT_LOAD_PREV_VAL}.
      *
      * @param loadPrevVal Load previous value flag.
@@ -1617,7 +1598,9 @@ public class CacheConfiguration<K, V> extends MutableConfiguration<K, V> {
      * @return Rebalancing delay, {@code 0} to start rebalancing immediately, {@code -1} to
      *      start rebalancing manually, or positive value to specify delay in milliseconds
      *      after which rebalancing should start automatically.
+     * @deprecated Use baseline topology feature instead. Please, be aware this API will be removed in the next releases.
      */
+    @Deprecated
     public long getRebalanceDelay() {
         return rebalanceDelay;
     }
@@ -1627,7 +1610,9 @@ public class CacheConfiguration<K, V> extends MutableConfiguration<K, V> {
      *
      * @param rebalanceDelay Rebalance delay to set.
      * @return {@code this} for chaining.
+     * @deprecated Use baseline topology feature instead. Please, be aware this API will be removed in the next releases.
      */
+    @Deprecated
     public CacheConfiguration<K, V> setRebalanceDelay(long rebalanceDelay) {
         this.rebalanceDelay = rebalanceDelay;
 
@@ -1958,24 +1943,38 @@ public class CacheConfiguration<K, V> extends MutableConfiguration<K, V> {
      * <p>
      * To expose fields of these types onto SQL level and to index them you have to use annotations
      * from package {@link org.apache.ignite.cache.query.annotations}.
+     * <p>
+     * This method must not be used together with {@link #setQueryEntities}.
+     * <p>
+     * Repeated calls replace the indexed types and query entities configured by the previous call.
+     * Passing an empty array or {@code null} clears the indexed types and query entities.
+     * <p>
+     * Key configurations derived from affinity annotations replace existing key configurations
+     * for the same types or are added if none exist. Key configurations for other types are preserved,
+     * including those derived from previous calls. Passing an empty array or {@code null} leaves key configurations
+     * unchanged.
      *
      * @param indexedTypes Key and value type pairs.
      * @return {@code this} for chaining.
+     * @throws CacheException If query entities have already been configured through {@link #setQueryEntities}.
      */
     public CacheConfiguration<K, V> setIndexedTypes(Class<?>... indexedTypes) {
-        if (F.isEmpty(indexedTypes))
+        checkQueryEntityConfigurationSource(QueryEntityConfigurationSource.INDEXED_TYPES);
+
+        if (F.isEmpty(indexedTypes)) {
+            this.indexedTypes = new Class<?>[0];
+
+            qryEntities = new ArrayList<>();
+
+            qryEntityCfgSrc = QueryEntityConfigurationSource.INDEXED_TYPES;
+
             return this;
+        }
 
         int len = indexedTypes.length;
 
-        if (len == 0)
-            return this;
-
         A.ensure((len & 1) == 0,
             "Number of indexed types is expected to be even. Refer to method javadoc for details.");
-
-        if (this.indexedTypes != null)
-            throw new CacheException("Indexed types can be set only once.");
 
         Class<?>[] newIndexedTypes = new Class<?>[len];
 
@@ -1986,8 +1985,14 @@ public class CacheConfiguration<K, V> extends MutableConfiguration<K, V> {
             newIndexedTypes[i] = U.box(indexedTypes[i]);
         }
 
-        if (qryEntities == null)
-            qryEntities = new ArrayList<>();
+        Collection<QueryEntity> newQryEntities = new ArrayList<>();
+
+        Map<String, CacheKeyConfiguration> newKeyCfgs = new LinkedHashMap<>();
+
+        if (keyCfg != null) {
+            for (CacheKeyConfiguration keyConfiguration : keyCfg)
+                newKeyCfgs.put(keyConfiguration.getTypeName(), keyConfiguration);
+        }
 
         for (int i = 0; i < len; i += 2) {
             Class<?> keyCls = newIndexedTypes[i];
@@ -1997,8 +2002,8 @@ public class CacheConfiguration<K, V> extends MutableConfiguration<K, V> {
 
             boolean dup = false;
 
-            for (QueryEntity entity : qryEntities) {
-                if (F.eq(entity.findValueType(), newEntity.findValueType())) {
+            for (QueryEntity entity : newQryEntities) {
+                if (Objects.equals(entity.findValueType(), newEntity.findValueType())) {
                     dup = true;
 
                     break;
@@ -2006,39 +2011,25 @@ public class CacheConfiguration<K, V> extends MutableConfiguration<K, V> {
             }
 
             if (!dup)
-                qryEntities.add(newEntity);
+                newQryEntities.add(newEntity);
 
             // Set key configuration if needed.
-            String affFieldName = BinaryContext.affinityFieldName(keyCls);
+            String affFieldName = BinaryUtils.affinityFieldName(keyCls);
 
             if (affFieldName != null) {
                 CacheKeyConfiguration newKeyCfg = new CacheKeyConfiguration(newEntity.getKeyType(), affFieldName);
 
-                if (F.isEmpty(keyCfg))
-                    keyCfg = new CacheKeyConfiguration[] { newKeyCfg };
-                else {
-                    boolean keyCfgDup = false;
-
-                    for (CacheKeyConfiguration oldKeyCfg : keyCfg) {
-                        if (F.eq(oldKeyCfg.getTypeName(), newKeyCfg.getTypeName())) {
-                            keyCfgDup = true;
-
-                            break;
-                        }
-                    }
-
-                    if (!keyCfgDup) {
-                        CacheKeyConfiguration[] keyCfg0 = new CacheKeyConfiguration[keyCfg.length + 1];
-
-                        System.arraycopy(keyCfg, 0, keyCfg0, 0, keyCfg.length);
-
-                        keyCfg0[keyCfg0.length - 1] = newKeyCfg;
-
-                        keyCfg = keyCfg0;
-                    }
-                }
+                newKeyCfgs.put(newKeyCfg.getTypeName(), newKeyCfg);
             }
         }
+
+        this.indexedTypes = newIndexedTypes;
+
+        qryEntities = newQryEntities;
+
+        keyCfg = newKeyCfgs.isEmpty() ? null : newKeyCfgs.values().toArray(new CacheKeyConfiguration[0]);
+
+        qryEntityCfgSrc = QueryEntityConfigurationSource.INDEXED_TYPES;
 
         return this;
     }
@@ -2100,42 +2091,38 @@ public class CacheConfiguration<K, V> extends MutableConfiguration<K, V> {
 
     /**
      * Sets query entities configuration.
+     * <p>
+     * This method must not be used together with {@link #setIndexedTypes}.
+     * <p>
+     * Repeated calls replace the query entities configured by the previous call.
+     * Passing an empty collection or {@code null} clears the existing query entities.
      *
-     * @param qryEntities Query entities.
+     * @param qryEntities qryEntities Query entities, or {@code null} to clear the existing query entities.
      * @return {@code this} for chaining.
+     * @throws CacheException If query entities have already been configured through {@link #setIndexedTypes}.
      */
-    public CacheConfiguration<K, V> setQueryEntities(Collection<QueryEntity> qryEntities) {
-        if (this.qryEntities == null) {
-            this.qryEntities = new ArrayList<>(qryEntities);
+    public CacheConfiguration<K, V> setQueryEntities(@Nullable Collection<QueryEntity> qryEntities) {
+        checkQueryEntityConfigurationSource(QueryEntityConfigurationSource.QUERY_ENTITIES);
 
-            return this;
-        }
+        Collection<QueryEntity> safeEntities = qryEntities == null ? Collections.emptyList() : qryEntities;
 
-        for (QueryEntity entity : qryEntities) {
-            boolean found = false;
+        this.qryEntities = new ArrayList<>(safeEntities);
 
-            for (QueryEntity existing : this.qryEntities) {
-                if (F.eq(entity.findValueType(), existing.findValueType())) {
-                    found = true;
-
-                    break;
-                }
-            }
-
-            if (!found)
-                this.qryEntities.add(entity);
-        }
+        qryEntityCfgSrc = QueryEntityConfigurationSource.QUERY_ENTITIES;
 
         return this;
     }
 
     /**
-     * Clear query entities.
+     * Clears query entities.
+     * <p>
+     * Calling this method does not reset the API used to configure query entities and does not allow switching between
+     * {@link #setIndexedTypes} and {@link #setQueryEntities}.
      *
      * @return {@code this} for chaining.
      */
     public CacheConfiguration<K, V> clearQueryEntities() {
-        this.qryEntities = null;
+        qryEntities = null;
 
         return this;
     }
@@ -2196,6 +2183,14 @@ public class CacheConfiguration<K, V> extends MutableConfiguration<K, V> {
      * @return {@code this} for chaining.
      */
     public CacheConfiguration<K, V> setTopologyValidator(TopologyValidator topValidator) {
+        try {
+            if (topValidator instanceof MdcTopologyValidator)
+                ((MdcTopologyValidator)topValidator).checkConfiguration();
+        }
+        catch (Exception e) {
+            throw new CacheException(e);
+        }
+
         this.topValidator = topValidator;
 
         return this;
@@ -2452,9 +2447,76 @@ public class CacheConfiguration<K, V> extends MutableConfiguration<K, V> {
         return this;
     }
 
+    /**
+     * @return A path to the root directory where the Persistent Store for cache group will persist data and indexes.
+     */
+    @IgniteExperimental
+    @Nullable public String[] getStoragePaths() {
+        return storagePaths;
+    }
+
+    /**
+     * Sets a path to the root directory where the Persistent Store will persist data.
+     * By default, the Persistent Store's files are located under {@link DataStorageConfiguration#getStoragePath()}.
+     *
+     * @param storagePaths Persistence store path.
+     * @return {@code this} for chaining.
+     */
+    @IgniteExperimental
+    public CacheConfiguration<K, V> setStoragePaths(String... storagePaths) {
+        this.storagePaths = storagePaths;
+
+        return this;
+    }
+
+    /**
+     * @return A path to the root directory where the Persistent Store for cache group will persist index.
+     */
+    @IgniteExperimental
+    @Nullable public String getIndexPath() {
+        return idxPath;
+    }
+
+    /**
+     * Sets a path to the root directory where the Persistent Store will persist index partition.
+     * By default, the Persistent Store's files are located under {@link DataStorageConfiguration#getStoragePath()}.
+     *
+     * @param idxPath Index path.
+     * @return {@code this} for chaining.
+     */
+    @IgniteExperimental
+    public CacheConfiguration<K, V> setIndexPath(String idxPath) {
+        this.idxPath = idxPath;
+
+        return this;
+    }
+
     /** {@inheritDoc} */
     @Override public String toString() {
         return S.toString(CacheConfiguration.class, this);
+    }
+
+    /** */
+    void replaceQueryEntities(Collection<QueryEntity> qryEntities) {
+        this.qryEntities = new ArrayList<>(qryEntities);
+    }
+
+    /** */
+    private void checkQueryEntityConfigurationSource(QueryEntityConfigurationSource src) {
+        if (qryEntityCfgSrc != null && qryEntityCfgSrc != src) {
+            String cacheName = name == null ? "<unnamed>" : name;
+
+            throw new CacheException(String.format(MIXED_QUERY_ENTITIES_API_ERROR_TEMPLATE, cacheName));
+        }
+    }
+
+    /** API used to configure query entities. */
+    private enum QueryEntityConfigurationSource {
+        /** */
+        INDEXED_TYPES,
+
+        /** */
+        QUERY_ENTITIES
     }
 
     /**

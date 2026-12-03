@@ -17,25 +17,26 @@
 
 package org.apache.ignite.internal.processors.service;
 
-import java.util.Collections;
 import java.util.Map;
 import java.util.UUID;
 import org.apache.ignite.IgniteException;
 import org.apache.ignite.internal.GridKernalContext;
+import org.apache.ignite.internal.Order;
 import org.apache.ignite.internal.managers.deployment.GridDeployment;
 import org.apache.ignite.internal.util.tostring.GridToStringInclude;
 import org.apache.ignite.internal.util.typedef.internal.S;
 import org.apache.ignite.lang.IgniteUuid;
+import org.apache.ignite.plugin.extensions.communication.AbstractMessage;
+import org.apache.ignite.plugin.extensions.communication.MessageFactory;
 import org.apache.ignite.services.Service;
-import org.apache.ignite.services.ServiceConfiguration;
 import org.apache.ignite.services.ServiceDescriptor;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
-/**
- * Service's information container.
- */
-public class ServiceInfo implements ServiceDescriptor {
+import static org.apache.ignite.internal.processors.service.ServiceTopology.EMPTY;
+
+/** Service's information container. */
+public class ServiceInfo extends AbstractMessage implements ServiceDescriptor {
     /** */
     private static final long serialVersionUID = 0L;
 
@@ -43,30 +44,43 @@ public class ServiceInfo implements ServiceDescriptor {
     private transient volatile GridKernalContext ctx;
 
     /** Origin node ID. */
-    private final UUID originNodeId;
+    @Order(0)
+    UUID originNodeId;
 
     /** Service id. */
-    private final IgniteUuid srvcId;
+    @Order(1)
+    IgniteUuid srvcId;
 
     /** Service configuration. */
-    private final ServiceConfiguration cfg;
+    private LazyServiceConfiguration cfg;
+
+    /** Service configuration message. */
+    @Order(2)
+    transient LazyServiceConfigurationMessage cfgMsg;
 
     /** Statically configured flag. */
-    private final boolean staticCfg;
+    @Order(3)
+    boolean staticCfg;
 
     /** Topology snapshot. */
+    @Order(4)
     @GridToStringInclude
-    private volatile Map<UUID, Integer> top;
+    volatile ServiceTopology top = EMPTY;
 
     /** Service class. */
     private transient volatile Class<? extends Service> srvcCls;
+
+    /** Default constructor for {@link MessageFactory}. */
+    public ServiceInfo() {
+        // No-op.
+    }
 
     /**
      * @param originNodeId Initiating node id.
      * @param srvcId Service id.
      * @param cfg Service configuration.
      */
-    public ServiceInfo(@NotNull UUID originNodeId, @NotNull IgniteUuid srvcId, @NotNull ServiceConfiguration cfg) {
+    public ServiceInfo(@NotNull UUID originNodeId, @NotNull IgniteUuid srvcId, @NotNull LazyServiceConfiguration cfg) {
         this(originNodeId, srvcId, cfg, false);
     }
 
@@ -76,12 +90,14 @@ public class ServiceInfo implements ServiceDescriptor {
      * @param cfg Service configuration.
      * @param staticCfg Statically configured flag.
      */
-    public ServiceInfo(@NotNull UUID originNodeId, @NotNull IgniteUuid srvcId, @NotNull ServiceConfiguration cfg,
+    public ServiceInfo(@NotNull UUID originNodeId, @NotNull IgniteUuid srvcId, @NotNull LazyServiceConfiguration cfg,
         boolean staticCfg) {
         this.originNodeId = originNodeId;
         this.srvcId = srvcId;
         this.cfg = cfg;
         this.staticCfg = staticCfg;
+
+        cfgMsg = new LazyServiceConfigurationMessage(cfg);
     }
 
     /**
@@ -98,91 +114,84 @@ public class ServiceInfo implements ServiceDescriptor {
      *
      * @param top Topology snapshot.
      */
-    public void topologySnapshot(@NotNull Map<UUID, Integer> top) {
+    public void updateServiceTopology(@NotNull ServiceTopology top) {
         this.top = top;
     }
 
-    /**
-     * Returns service's configuration.
-     *
-     * @return Service configuration.
-     */
-    public ServiceConfiguration configuration() {
+    /** @return Service Topology. */
+    public ServiceTopology serviceTopology() {
+        return top;
+    }
+
+    /** @return Service configuration. */
+    public LazyServiceConfiguration configuration() {
+        if (cfg == null && cfgMsg != null)
+            cfg = cfgMsg.toConfiguration();
+
         return cfg;
     }
 
-    /**
-     * @return {@code true} if statically configured.
-     */
+    /** @return {@code true} if statically configured. */
     public boolean staticallyConfigured() {
         return staticCfg;
     }
 
-    /**
-     * Rerurns services id.
-     *
-     * @return Service id.
-     */
+    /** @return Service id. */
     public IgniteUuid serviceId() {
         return srvcId;
     }
 
     /** {@inheritDoc} */
     @Override public String name() {
-        return cfg.getName();
+        return configuration().getName();
     }
 
     /** {@inheritDoc} */
     @Override public Class<? extends Service> serviceClass() {
-        if (cfg instanceof LazyServiceConfiguration) {
-            if (srvcCls != null)
-                return srvcCls;
+        if (srvcCls != null)
+            return srvcCls;
 
-            String clsName = ((LazyServiceConfiguration)cfg).serviceClassName();
+        String clsName = configuration().serviceClassName();
 
-            try {
-                srvcCls = (Class<? extends Service>)Class.forName(clsName);
+        try {
+            srvcCls = (Class<? extends Service>)Class.forName(clsName);
 
-                return srvcCls;
-            }
-            catch (ClassNotFoundException e) {
-                if (ctx != null) {
-                    GridDeployment srvcDep = ctx.deploy().getDeployment(clsName);
-
-                    if (srvcDep != null) {
-                        srvcCls = (Class<? extends Service>)srvcDep.deployedClass(clsName).get1();
-
-                        if (srvcCls != null)
-                            return srvcCls;
-                    }
-                }
-
-                throw new IgniteException("Failed to find service class: " + clsName, e);
-            }
+            return srvcCls;
         }
-        else
-            return cfg.getService().getClass();
+        catch (ClassNotFoundException e) {
+            if (ctx != null) {
+                GridDeployment srvcDep = ctx.deploy().getDeployment(clsName);
+
+                if (srvcDep != null) {
+                    srvcCls = (Class<? extends Service>)srvcDep.deployedClass(clsName).get1();
+
+                    if (srvcCls != null)
+                        return srvcCls;
+                }
+            }
+
+            throw new IgniteException("Failed to find service class: " + clsName, e);
+        }
     }
 
     /** {@inheritDoc} */
     @Override public int totalCount() {
-        return cfg.getTotalCount();
+        return configuration().getTotalCount();
     }
 
     /** {@inheritDoc} */
     @Override public int maxPerNodeCount() {
-        return cfg.getMaxPerNodeCount();
+        return configuration().getMaxPerNodeCount();
     }
 
     /** {@inheritDoc} */
     @Nullable @Override public String cacheName() {
-        return cfg.getCacheName();
+        return configuration().getCacheName();
     }
 
     /** {@inheritDoc} */
-    @SuppressWarnings("unchecked")
     @Nullable @Override public <K> K affinityKey() {
-        return (K)cfg.getAffinityKey();
+        return (K)configuration().getAffinityKey();
     }
 
     /** {@inheritDoc} */
@@ -192,16 +201,7 @@ public class ServiceInfo implements ServiceDescriptor {
 
     /** {@inheritDoc} */
     @Override public Map<UUID, Integer> topologySnapshot() {
-        return top == null ? Collections.emptyMap() : Collections.unmodifiableMap(top);
-    }
-
-    /**
-     * Whether service topology was initialized.
-     *
-     * @return {@code True} if service topology was initialized.
-     */
-    public boolean topologyInitialized() {
-        return top != null;
+        return top.snapshot();
     }
 
     /** {@inheritDoc} */

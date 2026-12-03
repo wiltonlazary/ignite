@@ -33,7 +33,6 @@ namespace Apache.Ignite.Core
     using Apache.Ignite.Core.Log;
     using Apache.Ignite.Core.Lifecycle;
     using Apache.Ignite.Core.Messaging;
-    using Apache.Ignite.Core.PersistentStore;
     using Apache.Ignite.Core.Plugin;
     using Apache.Ignite.Core.Services;
     using Apache.Ignite.Core.Transactions;
@@ -135,7 +134,6 @@ namespace Apache.Ignite.Core
         /// <param name="platformCacheConfiguration">Platform cache configuration. Can be null.
         /// When not null, native .NET cache is created additionally.</param>
         /// <returns>Existing or newly created cache.</returns>
-        [IgniteExperimental]
         ICache<TK, TV> GetOrCreateCache<TK, TV>(CacheConfiguration configuration,
             NearCacheConfiguration nearConfiguration, PlatformCacheConfiguration platformCacheConfiguration);
 
@@ -178,7 +176,6 @@ namespace Apache.Ignite.Core
         /// <param name="platformCacheConfiguration">Platform cache configuration. Can be null.
         /// When not null, native .NET cache is created additionally.</param>
         /// <returns>Existing or newly created cache.</returns>
-        [IgniteExperimental]
         ICache<TK, TV> CreateCache<TK, TV>(CacheConfiguration configuration,
             NearCacheConfiguration nearConfiguration, PlatformCacheConfiguration platformCacheConfiguration);
 
@@ -240,17 +237,16 @@ namespace Apache.Ignite.Core
         IServices GetServices();
 
         /// <summary>
-        /// Gets an atomic long with specified name from cache.
-        /// Creates new atomic long in cache if it does not exist and <c>create</c> is true.
+        /// Gets an atomic long with the specified name.
+        /// Creates a new atomic long if it does not exist and <paramref name="create"/> is true.
         /// </summary>
         /// <param name="name">Name of the atomic long.</param>
         /// <param name="initialValue">
-        /// Initial value for the atomic long. Ignored if <c>create</c> is false.
+        /// Initial value for the atomic long. Ignored if <paramref name="create"/> is false.
         /// </param>
         /// <param name="create">Flag indicating whether atomic long should be created if it does not exist.</param>
-        /// <returns>Atomic long instance with specified name,
-        /// or null if it does not exist and <c>create</c> flag is not set.</returns>
-        /// <exception cref="IgniteException">If atomic long could not be fetched or created.</exception>
+        /// <returns>Atomic long instance with the specified name,
+        /// or null if it does not exist and <paramref name="create"/> is <c>false</c>.</returns>
         IAtomicLong GetAtomicLong(string name, long initialValue, bool create);
 
         /// <summary>
@@ -309,7 +305,6 @@ namespace Apache.Ignite.Core
         /// <typeparam name="TK">Cache key type.</typeparam>
         /// <typeparam name="TV">Cache value type.</typeparam>
         /// <returns>Near cache instance.</returns>
-        [IgniteExperimental]
         ICache<TK, TV> CreateNearCache<TK, TV>(string name, NearCacheConfiguration configuration,
             PlatformCacheConfiguration platformConfiguration);
 
@@ -333,7 +328,6 @@ namespace Apache.Ignite.Core
         /// <typeparam name="TK">Cache key type.</typeparam>
         /// <typeparam name="TV">Cache value type.</typeparam>
         /// <returns>Near cache instance.</returns>
-        [IgniteExperimental]
         ICache<TK, TV> GetOrCreateNearCache<TK, TV>(string name, NearCacheConfiguration configuration,
             PlatformCacheConfiguration platformConfiguration);
 
@@ -396,28 +390,6 @@ namespace Apache.Ignite.Core
         void ResetLostPartitions(params string[] cacheNames);
 
         /// <summary>
-        /// Gets a collection of memory metrics, one for each <see cref="MemoryConfiguration.MemoryPolicies"/>.
-        /// <para />
-        /// Memory metrics should be enabled with <see cref="MemoryPolicyConfiguration.MetricsEnabled"/>.
-        /// <para />
-        /// Obsolete, use <see cref="GetDataRegionMetrics()"/>.
-        /// </summary>
-        [Obsolete("Use GetDataRegionMetrics.")]
-        ICollection<IMemoryMetrics> GetMemoryMetrics();
-
-        /// <summary>
-        /// Gets the memory metrics for the specified memory policy.
-        /// <para />
-        /// To get metrics for the default memory region,
-        /// use <see cref="MemoryConfiguration.DefaultMemoryPolicyName"/>.
-        /// <para />
-        /// Obsolete, use <see cref="GetDataRegionMetrics(string)"/>.
-        /// </summary>
-        /// <param name="memoryPolicyName">Name of the memory policy.</param>
-        [Obsolete("Use GetDataRegionMetrics.")]
-        IMemoryMetrics GetMemoryMetrics(string memoryPolicyName);
-
-        /// <summary>
         /// Changes Ignite grid state to active or inactive.
         /// </summary>
         [Obsolete("Use GetCluster().SetActive instead.")]
@@ -433,19 +405,9 @@ namespace Apache.Ignite.Core
         bool IsActive();
 
         /// <summary>
-        /// Gets the persistent store metrics.
-        /// <para />
-        /// To enable metrics set <see cref="PersistentStoreConfiguration.MetricsEnabled"/> property
-        /// in <see cref="IgniteConfiguration.PersistentStoreConfiguration"/>.
-        /// </summary>
-        [Obsolete("Use GetDataStorageMetrics.")]
-        IPersistentStoreMetrics GetPersistentStoreMetrics();
-
-        /// <summary>
         /// Gets a collection of memory metrics, one for each
         /// <see cref="DataStorageConfiguration.DataRegionConfigurations"/>.
         /// <para />
-        /// Metrics should be enabled with <see cref="DataStorageConfiguration.MetricsEnabled"/>.
         /// </summary>
         ICollection<IDataRegionMetrics> GetDataRegionMetrics();
 
@@ -457,14 +419,6 @@ namespace Apache.Ignite.Core
         /// </summary>
         /// <param name="dataRegionName">Name of the data region.</param>
         IDataRegionMetrics GetDataRegionMetrics(string dataRegionName);
-
-        /// <summary>
-        /// Gets the persistent store metrics.
-        /// <para />
-        /// To enable metrics set <see cref="DataStorageConfiguration.MetricsEnabled"/> property
-        /// in <see cref="IgniteConfiguration.DataStorageConfiguration"/>.
-        /// </summary>
-        IDataStorageMetrics GetDataStorageMetrics();
 
         /// <summary>
         /// Adds cache configuration template. Name should contain *.

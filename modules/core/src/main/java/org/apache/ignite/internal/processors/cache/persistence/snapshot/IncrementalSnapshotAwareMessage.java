@@ -1,0 +1,86 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.ignite.internal.processors.cache.persistence.snapshot;
+
+import java.util.UUID;
+import org.apache.ignite.internal.Order;
+import org.apache.ignite.internal.processors.cache.GridCacheMessage;
+import org.jetbrains.annotations.Nullable;
+
+/**
+ * Message that holds a transaction message and incremental snapshot ID.
+ */
+public class IncrementalSnapshotAwareMessage extends GridCacheMessage {
+    /** Original transaction message. */
+    @Order(0)
+    GridCacheMessage payload;
+
+    /** Incremental snapshot ID. */
+    @Order(1)
+    UUID id;
+
+    /** ID of the latest incremental snapshot after which this transaction committed. */
+    @Order(2)
+    @Nullable UUID txSnpId;
+
+    /** Incremental snapshot topology version. */
+    @Order(3)
+    long topVer;
+
+    /** */
+    public IncrementalSnapshotAwareMessage() {
+    }
+
+    /** */
+    public IncrementalSnapshotAwareMessage(
+        GridCacheMessage payload,
+        UUID id,
+        @Nullable UUID txSnpId,
+        long topVer
+    ) {
+        this.payload = payload;
+        this.id = id;
+        this.txSnpId = txSnpId;
+        this.topVer = topVer;
+    }
+
+    /** @return Incremental snapshot ID. */
+    public UUID id() {
+        return id;
+    }
+
+    /** ID of the latest incremental snapshot after which this transaction committed. */
+    public UUID txIncrementalSnapshotId() {
+        return txSnpId;
+    }
+
+    /** */
+    public GridCacheMessage payload() {
+        return payload;
+    }
+
+    /** @return Incremental snapshot topology version. */
+    public long snapshotTopologyVersion() {
+        return topVer;
+    }
+
+    /** {@inheritDoc} */
+    @Override public boolean addDeploymentInfo() {
+        return false;
+    }
+}

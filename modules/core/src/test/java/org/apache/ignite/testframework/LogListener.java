@@ -81,7 +81,7 @@ public abstract class LogListener implements Consumer<String> {
             if (check())
                 return true;
 
-            Thread.sleep(1000);
+            Thread.sleep(200);
         }
 
         return check();
@@ -329,6 +329,8 @@ public abstract class LogListener implements Consumer<String> {
         private LogMessageListener(@NotNull Function<String, Integer> func, @NotNull ValueRange exp) {
             this.func = func;
             this.exp = exp;
+
+            matches.set(0);
         }
 
         /** {@inheritDoc} */

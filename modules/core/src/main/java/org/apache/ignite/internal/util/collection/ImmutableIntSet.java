@@ -18,6 +18,7 @@
 
 package org.apache.ignite.internal.util.collection;
 
+import java.util.BitSet;
 import java.util.Collection;
 import java.util.Iterator;
 import java.util.Set;
@@ -89,6 +90,19 @@ public class ImmutableIntSet implements IntSet {
     }
 
     /** {@inheritDoc} */
+    @Override public BitSet toBitSet() {
+        if (delegate instanceof IntSet)
+            return ((IntSet)delegate).toBitSet();
+        else {
+            BitSet bitSet = new BitSet();
+
+            forEach(bitSet::set);
+
+            return bitSet;
+        }
+    }
+
+    /** {@inheritDoc} */
     @NotNull @Override public <T> T[] toArray(@NotNull T[] a) {
         return delegate.toArray(a);
     }
@@ -104,6 +118,22 @@ public class ImmutableIntSet implements IntSet {
     /** {@inheritDoc} */
     @Override public String toString() {
         return delegate.toString();
+    }
+
+    /** {@inheritDoc} */
+    @Override public boolean equals(Object o) {
+        if (this == o)
+            return true;
+
+        if (o == null || getClass() != o.getClass())
+            return false;
+
+        return delegate.equals(((ImmutableIntSet)o).delegate);
+    }
+
+    /** {@inheritDoc} */
+    @Override public int hashCode() {
+        return delegate.hashCode();
     }
 
     /** {@inheritDoc} */

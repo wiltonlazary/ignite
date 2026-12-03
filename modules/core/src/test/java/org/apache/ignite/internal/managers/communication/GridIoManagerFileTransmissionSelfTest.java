@@ -18,7 +18,6 @@
 package org.apache.ignite.internal.managers.communication;
 
 import java.io.File;
-import java.io.FilenameFilter;
 import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.io.Serializable;
@@ -44,6 +43,7 @@ import org.apache.ignite.IgniteCheckedException;
 import org.apache.ignite.IgniteDataStreamer;
 import org.apache.ignite.IgniteException;
 import org.apache.ignite.cluster.ClusterNode;
+import org.apache.ignite.cluster.ClusterState;
 import org.apache.ignite.configuration.CacheConfiguration;
 import org.apache.ignite.configuration.DataRegionConfiguration;
 import org.apache.ignite.configuration.DataStorageConfiguration;
@@ -52,13 +52,13 @@ import org.apache.ignite.internal.GridTopic;
 import org.apache.ignite.internal.IgniteEx;
 import org.apache.ignite.internal.IgniteInternalFuture;
 import org.apache.ignite.internal.NodeStoppingException;
-import org.apache.ignite.internal.processors.cache.IgniteInternalCache;
 import org.apache.ignite.internal.processors.cache.persistence.file.FileIO;
 import org.apache.ignite.internal.processors.cache.persistence.file.FileIODecorator;
 import org.apache.ignite.internal.processors.cache.persistence.file.FileIOFactory;
-import org.apache.ignite.internal.processors.cache.persistence.file.FilePageStoreManager;
 import org.apache.ignite.internal.processors.cache.persistence.file.RandomAccessFileIOFactory;
+import org.apache.ignite.internal.processors.cache.persistence.filename.NodeFileTree;
 import org.apache.ignite.internal.processors.cache.persistence.wal.crc.FastCrc;
+import org.apache.ignite.internal.util.typedef.F;
 import org.apache.ignite.internal.util.typedef.T2;
 import org.apache.ignite.internal.util.typedef.internal.U;
 import org.apache.ignite.lang.IgniteUuid;
@@ -67,14 +67,13 @@ import org.apache.ignite.spi.IgniteSpiException;
 import org.apache.ignite.spi.communication.tcp.TcpCommunicationSpi;
 import org.apache.ignite.testframework.GridTestUtils;
 import org.apache.ignite.testframework.junits.common.GridCommonAbstractTest;
-import org.junit.After;
-import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
-import static org.apache.ignite.internal.processors.cache.persistence.file.FilePageStoreManager.FILE_SUFFIX;
 import static org.apache.ignite.internal.util.IgniteUtils.fileCount;
+import static org.apache.ignite.testframework.GridTestUtils.getFieldValue;
 import static org.apache.ignite.testframework.GridTestUtils.setFieldValue;
+import static org.apache.ignite.testframework.GridTestUtils.waitForCondition;
 
 /**
  * Test file transmission manager operations.
@@ -95,9 +94,6 @@ public class GridIoManagerFileTransmissionSelfTest extends GridCommonAbstractTes
     /** The topic to send files to. */
     private static Object topic;
 
-    /** File filter. */
-    private static FilenameFilter fileBinFilter;
-
     /** Locally used fileIo to interact with output file. */
     private final FileIO[] fileIo = new FileIO[1];
 
@@ -117,30 +113,20 @@ public class GridIoManagerFileTransmissionSelfTest extends GridCommonAbstractTes
     @BeforeClass
     public static void beforeAll() {
         topic = GridTopic.TOPIC_CACHE.topic("test", 0);
-
-        fileBinFilter = new FilenameFilter() {
-            @Override public boolean accept(File dir, String name) {
-                return name.endsWith(FILE_SUFFIX);
-            }
-        };
     }
 
-    /**
-     * @throws Exception if failed.
-     */
-    @Before
-    public void before() throws Exception {
+    /** {@inheritDoc} */
+    @Override public void beforeTest() throws Exception {
         cleanPersistenceDir();
 
         tempStore = U.resolveWorkDirectory(U.defaultWorkDirectory(), TEMP_FILES_DIR, true);
     }
 
-    /** Called after test run. */
-    @After
-    public void after() {
+    /** {@inheritDoc} */
+    @Override public void afterTest() throws Exception {
         try {
-            ensureResourcesFree(snd);
-            ensureResourcesFree(rcv);
+            NodeFileTransmissionResources.extractFrom(snd).awaitIsEmpty(getTestTimeout());
+            NodeFileTransmissionResources.extractFrom(rcv).awaitIsEmpty(getTestTimeout());
         }
         finally {
             stopAllGrids();
@@ -176,7 +162,7 @@ public class GridIoManagerFileTransmissionSelfTest extends GridCommonAbstractTes
         snd = startGrid(0);
         rcv = startGrid(1);
 
-        snd.cluster().active(true);
+        snd.cluster().state(ClusterState.ACTIVE);
 
         addCacheData(snd, DEFAULT_CACHE_NAME);
 
@@ -186,12 +172,10 @@ public class GridIoManagerFileTransmissionSelfTest extends GridCommonAbstractTes
         Map<String, Integer> fileCrcs = new HashMap<>();
         Map<String, Serializable> fileParams = new HashMap<>();
 
-        assertTrue(snd.context().io().fileTransmissionSupported(rcv.localNode()));
-
         rcv.context().io().addTransmissionHandler(topic, new TransmissionHandlerAdapter() {
             @Override public void onEnd(UUID rmtNodeId) {
-                ensureResourcesFree(snd);
-                ensureResourcesFree(rcv);
+                NodeFileTransmissionResources.extractFrom(snd).assertIsEmpty();
+                NodeFileTransmissionResources.extractFrom(rcv).assertIsEmpty();
             }
 
             @Override public String filePath(UUID nodeId, TransmissionMeta fileMeta) {
@@ -199,7 +183,7 @@ public class GridIoManagerFileTransmissionSelfTest extends GridCommonAbstractTes
             }
 
             @Override public Consumer<File> fileHandler(UUID nodeId, TransmissionMeta initMeta) {
-                return new Consumer<File>() {
+                return new Consumer<>() {
                     @Override public void accept(File file) {
                         assertTrue(fileSizes.containsKey(file.getName()));
                         // Save all params.
@@ -209,9 +193,9 @@ public class GridIoManagerFileTransmissionSelfTest extends GridCommonAbstractTes
             }
         });
 
-        File cacheDirIg0 = cacheWorkDir(snd, DEFAULT_CACHE_NAME);
+        File cacheDirIg0 = snd.context().pdsFolderResolver().fileTree().defaultCacheStorage(snd.cachex(DEFAULT_CACHE_NAME).configuration());
 
-        File[] cacheParts = cacheDirIg0.listFiles(fileBinFilter);
+        File[] cacheParts = cacheDirIg0.listFiles(NodeFileTree::binFile);
 
         for (File file : cacheParts) {
             fileSizes.put(file.getName(), file.length());
@@ -233,7 +217,7 @@ public class GridIoManagerFileTransmissionSelfTest extends GridCommonAbstractTes
 
         stopAllGrids();
 
-        assertEquals(fileSizes.size(), tempStore.listFiles(fileBinFilter).length);
+        assertEquals(fileSizes.size(), tempStore.listFiles(NodeFileTree::binFile).length);
 
         for (File file : cacheParts) {
             // Check received file lengths.
@@ -246,7 +230,7 @@ public class GridIoManagerFileTransmissionSelfTest extends GridCommonAbstractTes
         }
 
         // Check received file CRCs.
-        for (File file : tempStore.listFiles(fileBinFilter)) {
+        for (File file : tempStore.listFiles(NodeFileTree::binFile)) {
             assertEquals("Received file CRC-32 checksum is incorrect: " + file.getName(),
                 fileCrcs.get(file.getName()), new Integer(FastCrc.calcCrc(file)));
         }
@@ -257,7 +241,7 @@ public class GridIoManagerFileTransmissionSelfTest extends GridCommonAbstractTes
      */
     @Test(expected = IgniteCheckedException.class)
     public void testFileHandlerFilePathThrowsEx() throws Exception {
-        final String exTestMessage = "Test exception. Handler initialization failed at onBegin.";
+        final String exTestMsg = "Test exception. Handler initialization failed at onBegin.";
 
         snd = startGrid(0);
         rcv = startGrid(1);
@@ -266,7 +250,7 @@ public class GridIoManagerFileTransmissionSelfTest extends GridCommonAbstractTes
 
         rcv.context().io().addTransmissionHandler(topic, new DefaultTransmissionHandler(rcv, fileToSend, tempStore) {
             @Override public String filePath(UUID nodeId, TransmissionMeta fileMeta) {
-                throw new IgniteException(exTestMessage);
+                throw new IgniteException(exTestMsg);
             }
 
             @Override public Consumer<File> fileHandler(UUID nodeId, TransmissionMeta initMeta) {
@@ -282,7 +266,7 @@ public class GridIoManagerFileTransmissionSelfTest extends GridCommonAbstractTes
             }
 
             @Override public void onException(UUID nodeId, Throwable err) {
-                assertEquals(exTestMessage, err.getMessage());
+                assertEquals(exTestMsg, err.getMessage());
             }
         });
 
@@ -534,7 +518,7 @@ public class GridIoManagerFileTransmissionSelfTest extends GridCommonAbstractTes
     @Test
     public void testFileHandlerNextWriterOpened() throws Exception {
         final int fileSizeBytes = 5 * 1024 * 1024;
-        final AtomicBoolean networkExThrown = new AtomicBoolean();
+        final AtomicBoolean netkExThrown = new AtomicBoolean();
 
         snd = startGrid(0);
         rcv = startGrid(1);
@@ -548,7 +532,7 @@ public class GridIoManagerFileTransmissionSelfTest extends GridCommonAbstractTes
             }
 
             @Override public String filePath(UUID nodeId, TransmissionMeta fileMeta) {
-                if (networkExThrown.compareAndSet(false, true))
+                if (netkExThrown.compareAndSet(false, true))
                     return null;
 
                 return rcvFile.getAbsolutePath();
@@ -569,7 +553,7 @@ public class GridIoManagerFileTransmissionSelfTest extends GridCommonAbstractTes
 
         assertNotNull("Transmission must ends with an exception", expectedErr);
 
-        // Open next session and complete successfull.
+        // Open next session and complete successful.
         try (GridIoManager.TransmissionSender sender = snd.context()
             .io()
             .openTransmissionSender(rcv.localNode().id(), topic)) {
@@ -605,7 +589,7 @@ public class GridIoManagerFileTransmissionSelfTest extends GridCommonAbstractTes
     @Test(expected = IgniteCheckedException.class)
     public void testFileHandlerChannelCloseIfAnotherOpened() throws Exception {
         final int fileSizeBytes = 5 * 1024 * 1024;
-        final CountDownLatch waitLatch = new CountDownLatch(2);
+        final CountDownLatch waitLatch = new CountDownLatch(1);
         final CountDownLatch completionWait = new CountDownLatch(2);
 
         snd = startGrid(0);
@@ -655,13 +639,12 @@ public class GridIoManagerFileTransmissionSelfTest extends GridCommonAbstractTes
                 }
             });
 
-            waitLatch.await(5, TimeUnit.SECONDS);
+            assertTrue(waitLatch.await(5, TimeUnit.SECONDS));
+            assertTrue(completionWait.await(5, TimeUnit.SECONDS));
 
             // Expected that one of the writers will throw exception.
             assertFalse("An error must be thrown if connected to the same topic during processing",
                 errs[0] == null);
-
-            completionWait.await(5, TimeUnit.SECONDS);
 
             throw errs[0];
         }
@@ -728,7 +711,7 @@ public class GridIoManagerFileTransmissionSelfTest extends GridCommonAbstractTes
                     }
                 }
 
-                return new Consumer<ByteBuffer>() {
+                return new Consumer<>() {
                     @Override public void accept(ByteBuffer buff) {
                         try {
                             assertTrue(buff.order() == ByteOrder.nativeOrder());
@@ -756,9 +739,9 @@ public class GridIoManagerFileTransmissionSelfTest extends GridCommonAbstractTes
         assertEquals("Remote node must accept all chunks",
             fileToSend.length() / rcv.configuration().getDataStorageConfiguration().getPageSize(),
             acceptedChunks.get());
-        assertEquals("Received file and sent files have not the same lengtgh", fileToSend.length(), file.length());
+        assertEquals("Received file and sent files have not the same length", fileToSend.length(), file.length());
         assertCrcEquals(fileToSend, file);
-        assertNull(fileIo[0]);
+        assertTrue(waitForCondition(() -> fileIo[0] == null, getTestTimeout()));
     }
 
     /**
@@ -793,14 +776,14 @@ public class GridIoManagerFileTransmissionSelfTest extends GridCommonAbstractTes
         snd = startGrid(0);
         rcv = startGrid(1);
 
-        snd.cluster().active(true);
+        snd.cluster().state(ClusterState.ACTIVE);
 
         File fileToSend = createFileRandomData("testFile", 1024 * 1024);
 
         rcv.context().io().addTransmissionHandler(topic, new TransmissionHandlerAdapter() {
             /** {@inheritDoc} */
             @Override public Consumer<ByteBuffer> chunkHandler(UUID nodeId, TransmissionMeta initMeta) {
-                return new Consumer<ByteBuffer>() {
+                return new Consumer<>() {
                     @Override public void accept(ByteBuffer buffer) {
                         throw new TransmissionCancelledException("Operation cancelled by the user");
                     }
@@ -839,7 +822,7 @@ public class GridIoManagerFileTransmissionSelfTest extends GridCommonAbstractTes
             }
 
             @Override public Consumer<File> fileHandler(UUID nodeId, TransmissionMeta initMeta) {
-                return new Consumer<File>() {
+                return new Consumer<>() {
                     @Override public void accept(File file) {
                         assertEquals(from1To0.getName(), file.getName());
                     }
@@ -853,7 +836,7 @@ public class GridIoManagerFileTransmissionSelfTest extends GridCommonAbstractTes
             }
 
             @Override public Consumer<File> fileHandler(UUID nodeId, TransmissionMeta initMeta) {
-                return new Consumer<File>() {
+                return new Consumer<>() {
                     @Override public void accept(File file) {
                         assertEquals(from0To1.getName(), file.getName());
                     }
@@ -901,22 +884,6 @@ public class GridIoManagerFileTransmissionSelfTest extends GridCommonAbstractTes
     }
 
     /**
-     * @param ig Ignite instance to check.
-     */
-    private static void ensureResourcesFree(IgniteEx ig) {
-        if (ig == null)
-            return;
-
-        final GridIoManager io = ig.context().io();
-
-        ConcurrentMap<Object, Object> ctxs = GridTestUtils.getFieldValue(io, "rcvCtxs");
-        ConcurrentMap<T2<UUID, IgniteUuid>, AtomicBoolean> sndrFlags = GridTestUtils.getFieldValue(io, "senderStopFlags");
-
-        assertTrue("Receiver context map must be empty: " + ctxs, ctxs.isEmpty());
-        assertTrue("Sender stop flags must be empty: " + sndrFlags, sndrFlags.isEmpty());
-    }
-
-    /**
      * @param ignite Ignite instance.
      * @param cacheName Cache name to add data to.
      */
@@ -927,22 +894,6 @@ public class GridIoManagerFileTransmissionSelfTest extends GridCommonAbstractTes
             for (int i = 0; i < CACHE_SIZE; i++)
                 dataStreamer.addData(i, i + cacheName.hashCode());
         }
-    }
-
-    /**
-     * @param ignite An ignite instance.
-     * @param cacheName Cache name.
-     * @return The cache working directory.
-     */
-    private File cacheWorkDir(IgniteEx ignite, String cacheName) {
-        // Resolve cache directory.
-        IgniteInternalCache<?, ?> cache = ignite.cachex(cacheName);
-
-        FilePageStoreManager pageStoreMgr = (FilePageStoreManager)cache.context()
-            .shared()
-            .pageStore();
-
-        return pageStoreMgr.cacheWorkDir(cache.configuration());
     }
 
     /**
@@ -985,20 +936,20 @@ public class GridIoManagerFileTransmissionSelfTest extends GridCommonAbstractTes
         }
     }
 
-    /** The defailt implementation of transmit session. */
+    /** The default implementation of transmit session. */
     private static class DefaultTransmissionHandler extends TransmissionHandlerAdapter {
-        /** Ignite recevier node. */
+        /** Ignite receiver node. */
         private final IgniteEx rcv;
 
-        /** File to be send. */
+        /** File to be sent. */
         private final File fileToSend;
 
         /** Temporary local storage. */
         private final File tempStorage;
 
         /**
-         * @param rcv Ignite recevier node.
-         * @param fileToSend File to be send.
+         * @param rcv Ignite receiver node.
+         * @param fileToSend File to be sent.
          * @param tempStorage Temporary local storage.
          */
         public DefaultTransmissionHandler(IgniteEx rcv, File fileToSend, File tempStorage) {
@@ -1014,7 +965,7 @@ public class GridIoManagerFileTransmissionSelfTest extends GridCommonAbstractTes
 
         /** {@inheritDoc} */
         @Override public Consumer<File> fileHandler(UUID nodeId, TransmissionMeta initMeta) {
-            return new Consumer<File>() {
+            return new Consumer<>() {
                 @Override public void accept(File file) {
                     assertEquals(fileToSend.length(), file.length());
                     assertCrcEquals(fileToSend, file);
@@ -1038,7 +989,7 @@ public class GridIoManagerFileTransmissionSelfTest extends GridCommonAbstractTes
                 if (block) {
                     U.log(log, "Start waiting on trying open a new channel");
 
-                    latch.await(5, TimeUnit.SECONDS);
+                    assertTrue(latch.await(5, TimeUnit.SECONDS));
                 }
             }
             catch (InterruptedException e) {
@@ -1050,7 +1001,7 @@ public class GridIoManagerFileTransmissionSelfTest extends GridCommonAbstractTes
     }
 
     /**
-     * The defailt implementation of transmit session.
+     * The default implementation of transmit session.
      */
     private static class TransmissionHandlerAdapter implements TransmissionHandler {
         /** {@inheritDoc} */
@@ -1076,6 +1027,54 @@ public class GridIoManagerFileTransmissionSelfTest extends GridCommonAbstractTes
         /** {@inheritDoc} */
         @Override public void onException(UUID nodeId, Throwable err) {
             // No-op.
+        }
+    }
+
+    /** */
+    private static class NodeFileTransmissionResources {
+        /** */
+        private final ConcurrentMap<Object, Object> receiverContexts;
+
+        /** */
+        private final ConcurrentMap<T2<UUID, IgniteUuid>, AtomicBoolean> activeSessions;
+
+        /** */
+        private NodeFileTransmissionResources(
+            ConcurrentMap<Object, Object> receiverContexts,
+            ConcurrentMap<T2<UUID, IgniteUuid>, AtomicBoolean> activeSessions
+        ) {
+            this.receiverContexts = receiverContexts;
+            this.activeSessions = activeSessions;
+        }
+
+        /** */
+        void assertIsEmpty() {
+            assertTrue(description(), isEmpty());
+        }
+
+        /** */
+        void awaitIsEmpty(long timeout) throws Exception {
+            assertTrue(description(), waitForCondition(this::isEmpty, timeout));
+        }
+
+        /** */
+        private boolean isEmpty() {
+            return F.isEmpty(receiverContexts) && F.isEmpty(activeSessions);
+        }
+
+        /** */
+        private String description() {
+            return "Receiver contexts: " + receiverContexts + ", Active sessions: " + activeSessions;
+        }
+
+        /** */
+        static NodeFileTransmissionResources extractFrom(IgniteEx ignite) {
+            if (ignite == null)
+                return new NodeFileTransmissionResources(null, null);
+
+            final GridIoManager io = ignite.context().io();
+
+            return new NodeFileTransmissionResources(getFieldValue(io, "rcvCtxs"), getFieldValue(io, "senderStopFlags"));
         }
     }
 }

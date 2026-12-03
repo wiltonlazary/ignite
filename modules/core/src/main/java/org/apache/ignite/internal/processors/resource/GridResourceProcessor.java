@@ -28,10 +28,10 @@ import org.apache.ignite.compute.ComputeLoadBalancer;
 import org.apache.ignite.compute.ComputeTask;
 import org.apache.ignite.compute.ComputeTaskContinuousMapper;
 import org.apache.ignite.compute.ComputeTaskSession;
-import org.apache.ignite.internal.GridInternalWrapper;
 import org.apache.ignite.internal.GridJobContextImpl;
 import org.apache.ignite.internal.GridKernalContext;
 import org.apache.ignite.internal.GridTaskSessionImpl;
+import org.apache.ignite.internal.IgniteInternalWrapper;
 import org.apache.ignite.internal.IgnitionEx;
 import org.apache.ignite.internal.managers.deployment.GridDeployment;
 import org.apache.ignite.internal.processors.GridProcessorAdapter;
@@ -39,6 +39,8 @@ import org.apache.ignite.internal.util.typedef.X;
 import org.apache.ignite.internal.util.typedef.internal.S;
 import org.apache.ignite.lifecycle.LifecycleBean;
 import org.apache.ignite.services.Service;
+import org.apache.ignite.services.ServiceContext;
+import org.apache.ignite.session.SessionContextProvider;
 import org.apache.ignite.spi.IgniteSpi;
 import org.jetbrains.annotations.Nullable;
 
@@ -230,6 +232,17 @@ public class GridResourceProcessor extends GridProcessorAdapter {
     }
 
     /**
+     * Inject resources to object contained a user defined function.
+     *
+     * @param obj Object to inject resources.
+     * @param sesCtxProv Session context provider.
+     * @throws IgniteCheckedException If failed to inject.
+     */
+    public void injectToUdf(Object obj, SessionContextProvider sesCtxProv) throws IgniteCheckedException {
+        inject(obj, GridResourceIoc.AnnotationSet.USER_DEFINED_FUNCTION, sesCtxProv);
+    }
+
+    /**
      * @param obj Object to inject.
      * @param annSet Supported annotations.
      * @param params Parameters.
@@ -247,8 +260,8 @@ public class GridResourceProcessor extends GridProcessorAdapter {
 
         inject(obj, annSet, null, null, params);
 
-        if (obj instanceof GridInternalWrapper) {
-            Object usrObj = ((GridInternalWrapper<?>)obj).userObject();
+        if (obj instanceof IgniteInternalWrapper) {
+            Object usrObj = ((IgniteInternalWrapper<?>)obj).delegate();
 
             if (usrObj != null)
                 inject(usrObj, annSet, null, null, params);
@@ -329,6 +342,8 @@ public class GridResourceProcessor extends GridProcessorAdapter {
             case LOAD_BALANCER:
             case TASK_CONTINUOUS_MAPPER:
             case CACHE_STORE_SESSION:
+            case SERVICE_CONTEXT:
+            case SESSION_CONTEXT_PROVIDER:
                 res = new GridResourceBasicInjector<>(param);
                 break;
 
@@ -399,8 +414,8 @@ public class GridResourceProcessor extends GridProcessorAdapter {
 
         injectToJob(dep, taskCls, obj, ses, jobCtx);
 
-        if (obj instanceof GridInternalWrapper) {
-            Object usrObj = ((GridInternalWrapper<?>)obj).userObject();
+        if (obj instanceof IgniteInternalWrapper) {
+            Object usrObj = ((IgniteInternalWrapper<?>)obj).delegate();
 
             if (usrObj != null)
                 injectToJob(dep, taskCls, usrObj, ses, jobCtx);
@@ -514,10 +529,13 @@ public class GridResourceProcessor extends GridProcessorAdapter {
      * Injects resources into service.
      *
      * @param svc Service to inject.
+     * @param svcCtx Service context to be injected into the service.
      * @throws IgniteCheckedException If failed.
      */
-    public void inject(Service svc) throws IgniteCheckedException {
+    public void inject(Service svc, ServiceContext svcCtx) throws IgniteCheckedException {
         injectGeneric(svc);
+
+        inject(svc, GridResourceIoc.ResourceAnnotation.SERVICE_CONTEXT, null, null, svcCtx);
     }
 
     /**

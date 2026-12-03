@@ -28,7 +28,6 @@ import org.apache.ignite.configuration.DataPageEvictionMode;
 import org.apache.ignite.configuration.IgniteConfiguration;
 import org.apache.ignite.internal.IgniteEx;
 import org.apache.ignite.internal.processors.cache.persistence.tree.reuse.ReuseList;
-import org.junit.Ignore;
 import org.junit.Test;
 
 /**
@@ -68,52 +67,8 @@ public class PageEvictionPagesRecyclingAndReusingTest extends PageEvictionAbstra
      * @throws Exception If failed.
      */
     @Test
-    public void testPagesRecyclingAndReusingAtomicLocal() throws Exception {
-        testPagesRecyclingAndReusing(CacheAtomicityMode.ATOMIC, CacheMode.LOCAL);
-    }
-
-    /**
-     * @throws Exception If failed.
-     */
-    @Test
     public void testPagesRecyclingAndReusingTxReplicated() throws Exception {
         testPagesRecyclingAndReusing(CacheAtomicityMode.TRANSACTIONAL, CacheMode.REPLICATED);
-    }
-
-    /**
-     * @throws Exception If failed.
-     */
-    @Test
-    public void testPagesRecyclingAndReusingTxLocal() throws Exception {
-        testPagesRecyclingAndReusing(CacheAtomicityMode.TRANSACTIONAL, CacheMode.LOCAL);
-    }
-
-    /**
-     * @throws Exception If failed.
-     */
-    @Ignore("https://issues.apache.org/jira/browse/IGNITE-10738")
-    @Test
-    public void testPagesRecyclingAndReusingMvccTxPartitioned() throws Exception {
-        testPagesRecyclingAndReusing(CacheAtomicityMode.TRANSACTIONAL_SNAPSHOT, CacheMode.PARTITIONED);
-    }
-
-
-    /**
-     * @throws Exception If failed.
-     */
-    @Ignore("https://issues.apache.org/jira/browse/IGNITE-10738")
-    @Test
-    public void testPagesRecyclingAndReusingMvccTxReplicated() throws Exception {
-        testPagesRecyclingAndReusing(CacheAtomicityMode.TRANSACTIONAL_SNAPSHOT, CacheMode.REPLICATED);
-    }
-
-    /**
-     * @throws Exception If failed.
-     */
-    @Ignore("https://issues.apache.org/jira/browse/IGNITE-7956,https://issues.apache.org/jira/browse/IGNITE-9530")
-    @Test
-    public void testPagesRecyclingAndReusingMvccTxLocal() throws Exception {
-        testPagesRecyclingAndReusing(CacheAtomicityMode.TRANSACTIONAL_SNAPSHOT, CacheMode.LOCAL);
     }
 
     /**
@@ -133,12 +88,18 @@ public class PageEvictionPagesRecyclingAndReusingTest extends PageEvictionAbstra
         putRemoveCycles(cache, reuseList);
 
         long recycledPagesCnt1 = reuseList.recycledPagesCount();
+        long loadedPagesCnt1 = loadedPages(ignite);
 
         putRemoveCycles(cache, reuseList);
 
         long recycledPagesCnt2 = reuseList.recycledPagesCount();
+        long loadedPagesCnt2 = loadedPages(ignite);
 
-        assert recycledPagesCnt1 == recycledPagesCnt2 : "Possible recycled pages leak!";
+        // The reservation counts the headroom below the threshold as free, so an unreserved allocation (B+tree, free list
+        // metadata) may take a new page instead of a recycled one: loaded pages may grow a little, but none may get lost.
+        assertEquals("Possible recycled pages leak!", loadedPagesCnt1 - recycledPagesCnt1, loadedPagesCnt2 - recycledPagesCnt2);
+        assertTrue("Loaded pages must not grow beyond the empty pages pool",
+            loadedPagesCnt2 - loadedPagesCnt1 <= defaultRegion(ignite).config().getEmptyPagesPoolSize());
     }
 
     /**

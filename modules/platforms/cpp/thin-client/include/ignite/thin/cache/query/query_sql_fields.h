@@ -68,8 +68,9 @@ namespace ignite
                         loc(false),
                         distributedJoins(false),
                         enforceJoinOrder(false),
-                        lazy(false),
                         collocated(false),
+                        parts(),
+                        updateBatchSize(1),
                         args()
                     {
                         // No-op.
@@ -89,8 +90,9 @@ namespace ignite
                         loc(other.loc),
                         distributedJoins(other.distributedJoins),
                         enforceJoinOrder(other.enforceJoinOrder),
-                        lazy(other.lazy),
                         collocated(other.collocated),
+                        parts(other.parts),
+                        updateBatchSize(other.updateBatchSize),
                         args()
                     {
                         args.reserve(other.args.size());
@@ -145,8 +147,8 @@ namespace ignite
                             swap(loc, other.loc);
                             swap(distributedJoins, other.distributedJoins);
                             swap(enforceJoinOrder, other.enforceJoinOrder);
-                            swap(lazy, other.lazy);
                             swap(collocated, other.collocated);
+                            swap(parts, other.parts);
                             swap(args, other.args);
                         }
                     }
@@ -259,7 +261,9 @@ namespace ignite
                     /**
                      * Get local flag.
                      *
-                     * @return Local flag.
+                     * @return Local flag. If true, query will be executed only on the single connected node,
+                     *     so only local entries will be returned as query result. Should be used with caution because
+                     *     if the client connected to multiple nodes, a single node will be selected randomly.
                      */
                     bool IsLocal() const
                     {
@@ -269,7 +273,9 @@ namespace ignite
                     /**
                      * Set local flag.
                      *
-                     * @param loc Local flag.
+                     * @param loc Local flag. If true, query will be executed only on the single connected node,
+                     *     so only local entries will be returned as query result. Should be used with caution because
+                     *     if the client connected to multiple nodes, a single node will be selected randomly.
                      */
                     void SetLocal(bool loc)
                     {
@@ -326,38 +332,6 @@ namespace ignite
                     }
 
                     /**
-                     * Gets lazy query execution flag.
-                     *
-                     * See SetLazy(bool) for more information.
-                     *
-                     * @return Lazy flag.
-                     */
-                    bool IsLazy() const
-                    {
-                        return lazy;
-                    }
-
-                    /**
-                     * Sets lazy query execution flag.
-                     *
-                     * By default Ignite attempts to fetch the whole query result set to memory and send it to the
-                     * client. For small and medium result sets this provides optimal performance and minimize duration
-                     * of internal database locks, thus increasing concurrency.
-                     *
-                     * If result set is too big to fit in available memory this could lead to excessive GC pauses and
-                     * even OutOfMemoryError. Use this flag as a hint for Ignite to fetch result set lazily, thus
-                     * minimizing memory consumption at the cost of moderate performance hit.
-                     *
-                     * Defaults to @c false, meaning that the whole result set is fetched to memory eagerly.
-                     *
-                     * @param lazy Lazy query execution flag.
-                     */
-                    void SetLazy(bool lazy)
-                    {
-                        this->lazy = lazy;
-                    }
-
-                    /**
                      * Checks if this query is collocated.
                      *
                      * @return @c true If the query is collocated.
@@ -384,9 +358,53 @@ namespace ignite
                     }
 
                     /**
+                     * Get partitions for the query.
+                     *
+                     * The query will be executed only on nodes which are primary for specified partitions.
+                     *
+                     * @return Partitions for the query.
+                     */
+                    const std::vector<int32_t>& GetPartitions() const
+                    {
+                        return parts;
+                    }
+
+                    /**
+                     * Set partitions for the query.
+                     *
+                     * The query will be executed only on nodes which are primary for specified partitions.
+                     *
+                     * @param partitions Partitions for the query.
+                     */
+                    void SetPartitions(const std::vector<int32_t>& partitions)
+                    {
+                        this->parts = partitions;
+                    }
+
+                    /**
+                     * Set batch size for update queries.
+                     *
+                     * @param size Batch size for update queries.
+                     */
+                    void SetUpdateBatchSize(int32_t size)
+                    {
+                        updateBatchSize = size;
+                    }
+
+                    /**
+                     * Get batch size for update queries.
+                     *
+                     * @return Batch size for update queries.
+                     */
+                    int32_t GetUpdateBatchSize() const
+                    {
+                        return updateBatchSize;
+                    }
+
+                    /**
                      * Add argument for the query.
                      *
-                     * @tparam T Type of argument. Should be should be copy-constructable and assignable. BinaryType
+                     * @tparam T Type of argument. Should be copy-constructable and assignable. BinaryType
                      * class template should be specialized for this type.
                      *
                      * @param arg Argument.
@@ -448,11 +466,14 @@ namespace ignite
                     /** Enforce join order flag. */
                     bool enforceJoinOrder;
 
-                    /** Lazy flag. */
-                    bool lazy;
-
                     /** Collocated flag. */
                     bool collocated;
+
+                    /** Partitions. */
+                    std::vector<int32_t> parts;
+
+                    /** Max rows to fetch. */
+                    int32_t updateBatchSize;
 
                     /** Arguments. */
                     std::vector<impl::thin::CopyableWritable*> args;

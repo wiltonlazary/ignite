@@ -12,7 +12,7 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-= Java Thin Client
+= Java Thin Client [[java_thin_client]]
 
 :sourceCodeFile: {javaCodeDir}/JavaThinClient.java
 == Overview
@@ -59,6 +59,8 @@ Alternatively, you can use the `ignite-core-{version}.jar` library from the Igni
 
 To initialize a thin client, use the `Ignition.startClient(ClientConfiguration)` method. The method accepts a `ClientConfiguration` object, which defines client connection parameters.
 
+Use `ClientConfiguration.setHandshakeTimeout(int)` to configure the time allowed to establish the client handshake (10 seconds by default), and `ClientConfiguration.setRequestTimeout(int)` to configure the time allowed for operation requests (60 seconds by default). A value of `0` means an infinite timeout. `ClientConfiguration.setTimeout(int)` is deprecated; it sets both timeouts for backward compatibility.
+
 The method returns the `IgniteClient` interface, which provides various methods for accessing data. `IgniteClient` is an auto-closable resource. Use the _try-with-resources_ statement to close the thin client and release the resources associated with the connection.
 
 [source, java]
@@ -75,15 +77,63 @@ include::{sourceCodeFile}[tag=connect-to-many-nodes,indent=0]
 
 Note that the code above provides a failover mechanism in case of server node failures. Refer to the <<Handling Node Failures>> section for more information.
 
-== Partition Awareness
+[[discovery]]
+=== Automatic Server Node Discovery
+
+Thin client can discover server nodes in the cluster automatically.
+This behavior is enabled when `ClientConfiguration.clusterDiscoveryEnabled` is enabled (`true` by default).
+
+Server discovery is an asynchronous process - it happens in the background.
+Additionally, thin client receives topology updates only when it performs some operations (to minimize server load and network traffic from idle connections).
+
+[WARNING]
+====
+Server discovery may not work when servers are behind a NAT server or a proxy.
+Server nodes provide their addresses and ports to the client, but when the client is in a different subnet, those addresses won't work.
+====
+
+==== Host Names and TLS
+
+By default, server nodes advertise their IP addresses during discovery.
+If clients must connect using host names (for example, when TLS is enabled and certificates contain host names),
+configure each server node to advertise its host name by setting `IgniteConfiguration#localHost` on the *server* side.
+
+[source, java]
+----
+IgniteConfiguration cfg = new IgniteConfiguration()
+        .setLocalHost("my-server1-hostname");
+----
+
+== Partition Awareness [[partition_awareness]]
 
 include::includes/partition-awareness.adoc[]
+
+Partition awareness functionality helps to avoid an additional network hop in the following scenarios:
+
+1. Single-key operations API, like put(), get(), etc. However, the functionality has no effect on those operations within explicit transactions (initiated via ClientTransaction#txStart() described in <<Transactions>> section).
+
+2. ScanQuery and IndexQuery accept a partition number as a parameter with which the query is routed to a particular server node that stores the requested data. Refer to <<Executing Scan Queries>> and link:key-value-api/using-cache-queries#executing-index-queries[Executing Index Queries] sections for more information.
 
 The following code sample illustrates how to use the partition awareness feature with the java thin client.
 
 [source, java]
 ----
 include::{sourceCodeFile}[tag=partition-awareness,indent=0]
+----
+
+In link:clustering/multi-data-center[multi data center deployments], the Java thin client can prefer server nodes
+located in the same data center as the client.
+Set the `IGNITE_DATA_CENTER_ID` system property or set the same key in `ClientConfiguration#setUserAttributes(...)`
+to enable data-center-aware routing. The system property takes precedence over the client user attribute.
+For partition-aware reads from local backup nodes, the cache must have `readFromBackup=true` and a write
+synchronization mode other than `PRIMARY_SYNC`.
+
+The code sample below shows how to use a custom cache key to partition mapping function to enable affinity awareness on
+a thin client side if the cache already exists in a cluster or/and was created with custom AffinityFunction or AffinityKeyMapper.
+
+[source, java]
+----
+include::{sourceCodeFile}[tag=partition-awareness-with-mapper,indent=0]
 ----
 
 If a list of server nodes is dynamically changing or scaling, then it is possible to configure the connection with custom implementation of `ClientAddressFinder`. It should provide a number of current server addresses every time a client asks for them.
@@ -100,7 +150,12 @@ The code snippet shows how an example implementation might look like if you want
 * The `fetchServerAddress()` is a custom function that dynamically provides server addresses.
 * Configure client with `ClientConfiguration.setAddressFinder(finder)`.
 
-Also, you can check a real example of the interface implementation. `ThinClientKubernetesAddressFinder` is created to handle scalable Kubernetes environment.
+Also, you can check a link:https://github.com/apache/ignite/blob/master/examples/src/main/java/org/apache/ignite/examples/client/ClientKubernetesPutGetExample.java#L50[real example] of the interface implementation. `ThinClientKubernetesAddressFinder` is created to handle scalable Kubernetes environment.
+
+[NOTE]
+====
+Partition Awareness also enables link:services/services#service_awareness[Service Awareness]
+====
 
 == Using Key-Value API
 
@@ -117,6 +172,8 @@ The `ClientCache` interface provides the key-value API. You can use the followin
 
 Use `IgniteClient.cacheNames()` to list all existing caches.
 
+When creating a cache with `ClientCacheConfiguration`, use `ClientAffinityConfiguration` to configure the default rendezvous affinity settings, such as the number of cache partitions.
+
 [source, java]
 -------------------------------------------------------------------------------
 include::{sourceCodeFile}[tag=getOrCreateCache,indent=0]
@@ -125,20 +182,42 @@ include::{sourceCodeFile}[tag=getOrCreateCache,indent=0]
 === Basic Cache Operations
 
 The following code snippet demonstrates how to execute basic cache operations from the thin client.
+Use `ClientCache.sizeLong(...)` to get the cache size as a `long`.
+The older `ClientCache.size(...)` method returns `int` and is deprecated.
 
 [source, java]
 -------------------------------------------------------------------------------
 include::{sourceCodeFile}[tag=key-value-operations,indent=0]
 -------------------------------------------------------------------------------
 
-=== Executing Scan Queries
-Use the `ScanQuery<K, V>` class to get a set of entries that satisfy a given condition. The thin client sends the query to the cluster node where it is executed as a normal link:key-value-api/using-scan-queries[scan query].
+=== Entry Processor
 
-The query condition is specified by an `IgniteBiPredicate<K, V>` object that is passed to the query constructor as an argument. The predicate is applied on the server side. If you don't provide any predicate, the query returns all cache entries.
+An entry processor is used to process cache entries on the nodes where they are stored. An entry processor does not require the entry to be transferred to the client in order to perform an operation on it. The operation is performed remotely, and only the results are transmitted to the client.
+
+Define an entry processor as follows:
+
+[source, java]
+----
+include::{sourceCodeFile}[tags=entry-processor-class,indent=0]
+----
+
+NOTE: The classes of the entry processors must be available on the server nodes of the cluster.
+
+Then invoke the entry processor:
+
+[source, java]
+----
+include::{sourceCodeFile}[tags=entry-processor,indent=0]
+----
+
+=== Executing Scan Queries
+Use the `ScanQuery<K, V>` class to get a set of entries that satisfy a given condition. The thin client sends the query to the cluster node where it is executed as a regular link:key-value-api/using-cache-queries[scan query].
+
+The query condition is specified by an `IgniteBiPredicate<K, V>` object that is passed to the query constructor as an argument. The predicate is applied on the server side. If there is no predicate provided, the query returns all cache entries.
 
 NOTE: The classes of the predicates must be available on the server nodes of the cluster.
 
-The results of the query are transferred to the client page by page. Each page contains a specific number of entries and is fetched to the client only when the entries from that page are requested. To change the number of entries in a page, use the `ScanQuery.setPageSize(int pageSize)` method (default value is 1024).
+The results of the query are transferred to the client page by page. Each page contains a specific number of entries and is fetched to the client only when the entries from a page are requested. To change the number of entries in a page, use the `ScanQuery.setPageSize(int pageSize)` method (default value is 1024).
 
 [source, java]
 -------------------------------------------------------------------------------
@@ -241,7 +320,7 @@ interface is the entry-point to the APIs that can be used as follows:
 
 * Get or change the state of a cluster
 * Get a list of all cluster nodes
-* Create logical groups our of cluster nodes and use other Ignite APIs to perform certain operations on the group
+* Create logical groups of cluster nodes and use other Ignite APIs to perform certain operations on the group
 
 Use the instance of `IgniteClient` to obtain a reference to the `ClientCluster` interface:
 [source, java]
@@ -371,6 +450,7 @@ include::{sourceCodeFile}[tag=client-authentication,indent=0]
 == Async APIs
 
 Most network-bound thin client APIs have an async counterpart, for example, `ClientCache.get` and `ClientCache.getAsync`.
+For cache size operations, prefer `ClientCache.sizeLongAsync(...)`; the older `ClientCache.sizeAsync(...)` method returns `IgniteClientFuture<Integer>` and is deprecated.
 
 [source, java]
 -------------------------------------------------------------------------------

@@ -24,6 +24,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import org.apache.ignite.cache.CacheAtomicityMode;
 import org.apache.ignite.cache.CacheMode;
 import org.apache.ignite.cache.CacheRebalanceMode;
+import org.apache.ignite.cluster.ClusterState;
 import org.apache.ignite.configuration.CacheConfiguration;
 import org.apache.ignite.configuration.DataRegionConfiguration;
 import org.apache.ignite.configuration.DataStorageConfiguration;
@@ -32,7 +33,7 @@ import org.apache.ignite.configuration.WALMode;
 import org.apache.ignite.internal.IgniteEx;
 import org.apache.ignite.internal.IgniteInternalFuture;
 import org.apache.ignite.internal.processors.cache.IgniteInternalCache;
-import org.apache.ignite.internal.util.typedef.T2;
+import org.apache.ignite.internal.processors.cache.distributed.dht.preloader.GroupPartitionIdPair;
 import org.apache.ignite.testframework.junits.common.GridCommonAbstractTest;
 import org.junit.Test;
 
@@ -95,7 +96,7 @@ public class WalPreloadingConcurrentTest extends GridCommonAbstractTest {
 
         final int entryCnt = 3200;
 
-        ig.cluster().active(true);
+        ig.cluster().state(ClusterState.ACTIVE);
 
         IgniteInternalCache<Object, Object> cache = ig.cachex(DEFAULT_CACHE_NAME);
 
@@ -117,7 +118,7 @@ public class WalPreloadingConcurrentTest extends GridCommonAbstractTest {
 
                 while (!stop.get()) {
                     db.reserveHistoryForPreloading(Collections.singletonMap(
-                        new T2<Integer, Integer>(cache.context().groupId(), randomPart),
+                        new GroupPartitionIdPair(cache.context().groupId(), randomPart),
                         0L
                     ));
                 }

@@ -17,7 +17,6 @@
 
 package org.apache.ignite.internal.processors.metastorage;
 
-import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -26,8 +25,7 @@ import org.apache.ignite.internal.IgniteEx;
 import org.apache.ignite.internal.processors.cache.persistence.IgniteCacheDatabaseSharedManager;
 import org.apache.ignite.internal.processors.cache.persistence.metastorage.MetaStorage;
 import org.apache.ignite.internal.processors.metastorage.persistence.DistributedMetaStorageImpl;
-import org.apache.ignite.internal.util.typedef.internal.U;
-import org.apache.ignite.marshaller.jdk.JdkMarshaller;
+import org.apache.ignite.plugin.extensions.communication.Message;
 import org.apache.ignite.spi.IgniteSpiException;
 import org.apache.ignite.spi.discovery.DiscoveryDataBag;
 import org.apache.ignite.spi.discovery.DiscoverySpiDataExchange;
@@ -73,7 +71,7 @@ public class DistributedMetaStoragePersistentTest extends DistributedMetaStorage
     public void testRestart() throws Exception {
         IgniteEx ignite = startGrid(0);
 
-        ignite.cluster().active(true);
+        ignite.cluster().state(ClusterState.ACTIVE);
 
         ignite.context().distributedMetastorage().write("key", "value");
 
@@ -81,7 +79,7 @@ public class DistributedMetaStoragePersistentTest extends DistributedMetaStorage
 
         ignite = startGrid(0);
 
-        ignite.cluster().active(true);
+        ignite.cluster().state(ClusterState.ACTIVE);
 
         assertEquals("value", ignite.context().distributedMetastorage().read("key"));
     }
@@ -95,7 +93,7 @@ public class DistributedMetaStoragePersistentTest extends DistributedMetaStorage
 
         startGrid(1);
 
-        ignite.cluster().active(true);
+        ignite.cluster().state(ClusterState.ACTIVE);
 
         ignite.context().distributedMetastorage().write("key1", "value1");
 
@@ -105,7 +103,7 @@ public class DistributedMetaStoragePersistentTest extends DistributedMetaStorage
 
         ignite = startGrid(0);
 
-        ignite.cluster().active(true);
+        ignite.cluster().state(ClusterState.ACTIVE);
 
         ignite.context().distributedMetastorage().write("key2", "value2");
 
@@ -128,7 +126,7 @@ public class DistributedMetaStoragePersistentTest extends DistributedMetaStorage
 
         startGrid(1);
 
-        ignite.cluster().active(true);
+        ignite.cluster().state(ClusterState.ACTIVE);
 
         ignite.context().distributedMetastorage().write("key1", "value1");
 
@@ -138,7 +136,7 @@ public class DistributedMetaStoragePersistentTest extends DistributedMetaStorage
 
         ignite = startGrid(0);
 
-        ignite.cluster().active(true);
+        ignite.cluster().state(ClusterState.ACTIVE);
 
         ignite.context().distributedMetastorage().write("key2", "value2");
 
@@ -164,7 +162,7 @@ public class DistributedMetaStoragePersistentTest extends DistributedMetaStorage
 
         startGrid(1);
 
-        ignite.cluster().active(true);
+        ignite.cluster().state(ClusterState.ACTIVE);
 
         ignite.context().distributedMetastorage().write("key1", "value1");
 
@@ -197,7 +195,7 @@ public class DistributedMetaStoragePersistentTest extends DistributedMetaStorage
 
         startGrid(1);
 
-        ignite.cluster().active(true);
+        ignite.cluster().state(ClusterState.ACTIVE);
 
         ignite.context().distributedMetastorage().write("key1", "value1");
 
@@ -231,7 +229,7 @@ public class DistributedMetaStoragePersistentTest extends DistributedMetaStorage
     public void testNamesCollision() throws Exception {
         IgniteEx ignite = startGrid(0);
 
-        ignite.cluster().active(true);
+        ignite.cluster().state(ClusterState.ACTIVE);
 
         IgniteCacheDatabaseSharedManager dbSharedMgr = ignite.context().cache().context().database();
 
@@ -272,7 +270,7 @@ public class DistributedMetaStoragePersistentTest extends DistributedMetaStorage
 
         startGridsMultiThreaded(cnt);
 
-        grid(0).cluster().active(true);
+        grid(0).cluster().state(ClusterState.ACTIVE);
 
         metastorage(2).write("key1", "value1");
 
@@ -309,7 +307,7 @@ public class DistributedMetaStoragePersistentTest extends DistributedMetaStorage
 
         startGridsMultiThreaded(cnt);
 
-        grid(0).cluster().active(true);
+        grid(0).cluster().state(ClusterState.ACTIVE);
 
         metastorage(4).write("key1", "value1");
 
@@ -358,7 +356,7 @@ public class DistributedMetaStoragePersistentTest extends DistributedMetaStorage
 
         startGridsMultiThreaded(cnt);
 
-        grid(0).cluster().active(true);
+        grid(0).cluster().state(ClusterState.ACTIVE);
 
         metastorage(3).write("key1", "value1");
 
@@ -403,7 +401,7 @@ public class DistributedMetaStoragePersistentTest extends DistributedMetaStorage
 
         startGridsMultiThreaded(cnt);
 
-        grid(0).cluster().active(true);
+        grid(0).cluster().state(ClusterState.ACTIVE);
 
         metastorage(4).write("key1", "value1");
 
@@ -465,13 +463,13 @@ public class DistributedMetaStoragePersistentTest extends DistributedMetaStorage
     public void testDeactivateActivateRestart() throws Exception {
         startGrid(0);
 
-        grid(0).cluster().active(true);
+        grid(0).cluster().state(ClusterState.ACTIVE);
 
-        grid(0).cluster().active(false);
+        grid(0).cluster().state(ClusterState.INACTIVE);
 
         metastorage(0).write("key", "value");
 
-        grid(0).cluster().active(true);
+        grid(0).cluster().state(ClusterState.ACTIVE);
 
         stopGrid(0);
 
@@ -491,7 +489,7 @@ public class DistributedMetaStoragePersistentTest extends DistributedMetaStorage
 
         startGrid(1);
 
-        grid(0).cluster().active(true);
+        grid(0).cluster().state(ClusterState.ACTIVE);
 
         stopGrid(0);
 
@@ -501,7 +499,7 @@ public class DistributedMetaStoragePersistentTest extends DistributedMetaStorage
 
         startGrid(0);
 
-        grid(0).cluster().active(true);
+        grid(0).cluster().state(ClusterState.ACTIVE);
 
         metastorage(0).write("key", "value2");
 
@@ -521,7 +519,7 @@ public class DistributedMetaStoragePersistentTest extends DistributedMetaStorage
 
         assumeThat(grid(0).context().config().getDiscoverySpi(), is(instanceOf(TcpDiscoverySpi.class)));
 
-        startGrid(1).cluster().active(true);
+        startGrid(1).cluster().state(ClusterState.ACTIVE);
 
         metastorage(0).write("key0", "value0");
         metastorage(0).write("key1", "value1");
@@ -538,7 +536,7 @@ public class DistributedMetaStoragePersistentTest extends DistributedMetaStorage
 
         DiscoverySpiDataExchange exchange = GridTestUtils.getFieldValue(spi, TcpDiscoverySpi.class, "exchange");
 
-        List<Map<Integer, Serializable>> dataBags = new ArrayList<>();
+        List<Map<Integer, Message>> dataBags = new ArrayList<>();
 
         spi.setDataExchange(new DiscoverySpiDataExchange() {
             @Override public DiscoveryDataBag collect(DiscoveryDataBag dataBag) {
@@ -556,11 +554,9 @@ public class DistributedMetaStoragePersistentTest extends DistributedMetaStorage
 
         assertEquals(1, dataBags.size());
 
-        byte[] joiningNodeDataMarshalled = (byte[])dataBags.get(0).get(META_STORAGE.ordinal());
+        Object joiningNodeData = dataBags.get(0).get(META_STORAGE.ordinal());
 
-        assertNotNull(joiningNodeDataMarshalled);
-
-        Object joiningNodeData = JdkMarshaller.DEFAULT.unmarshal(joiningNodeDataMarshalled, U.gridClassLoader());
+        assertNotNull(joiningNodeData);
 
         Object[] hist = GridTestUtils.getFieldValue(joiningNodeData, "hist");
 

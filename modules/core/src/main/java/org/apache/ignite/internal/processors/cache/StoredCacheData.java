@@ -20,37 +20,77 @@ package org.apache.ignite.internal.processors.cache;
 import java.io.Serializable;
 import java.util.Collection;
 import org.apache.ignite.cache.QueryEntity;
+import org.apache.ignite.cdc.CdcCacheEvent;
 import org.apache.ignite.configuration.CacheConfiguration;
+import org.apache.ignite.internal.JdkMarshalled;
+import org.apache.ignite.internal.Marshalled;
+import org.apache.ignite.internal.Order;
+import org.apache.ignite.internal.managers.encryption.GroupKeyEncrypted;
 import org.apache.ignite.internal.pagemem.store.IgnitePageStoreManager;
 import org.apache.ignite.internal.util.tostring.GridToStringInclude;
 import org.apache.ignite.internal.util.typedef.T2;
 import org.apache.ignite.internal.util.typedef.internal.A;
+import org.apache.ignite.internal.util.typedef.internal.CU;
 import org.apache.ignite.internal.util.typedef.internal.S;
 import org.apache.ignite.marshaller.jdk.JdkMarshaller;
+import org.apache.ignite.plugin.extensions.communication.AbstractMessage;
+import org.apache.ignite.plugin.extensions.communication.MessageFactory;
 
 /**
  * Cache data to write to and read from {@link IgnitePageStoreManager}. In a nutshell, contains (most importantly)
  * {@link CacheConfiguration} and additional information about cache which is not a part of configuration.
  * This class is {@link Serializable} and is intended to be read-written with {@link JdkMarshaller}
  * in order to be serialization wise agnostic to further additions or removals of fields.
+ * <p>
+ * All changes must be made with the respect of RU rules.
+ * <p>
+ * Travels both transports: Discovery when a cache starts, Communication when a snapshot is restored.
  */
-public class StoredCacheData implements Serializable {
+@JdkMarshalled
+public class StoredCacheData extends AbstractMessage implements Serializable, CdcCacheEvent {
     /** */
     private static final long serialVersionUID = 0L;
 
     /** Cache configuration. */
     @GridToStringInclude
-    private CacheConfiguration<?, ?> ccfg;
+    @Marshalled("ccfgBytes")
+    CacheConfiguration<?, ?> ccfg;
+
+    /** Serialized {@link #ccfg}. */
+    @Order(0)
+    transient byte[] ccfgBytes;
 
     /** Query entities. */
     @GridToStringInclude
-    private Collection<QueryEntity> qryEntities;
+    @Marshalled("qryEntitiesBytes")
+    Collection<QueryEntity> qryEntities;
+
+    /** Serialized {@link #qryEntities}. */
+    @Order(1)
+    transient byte[] qryEntitiesBytes;
 
     /** SQL flag - {@code true} if cache was created with {@code CREATE TABLE}. */
-    private boolean sql;
+    @Order(2)
+    boolean sql;
 
     /** Cache configuration enrichment. */
-    private CacheConfigurationEnrichment cacheConfigurationEnrichment;
+    @Order(3)
+    CacheConfigurationEnrichment cacheConfigurationEnrichment;
+
+    /**
+     * Encryption key. {@code Null} if encryption is disabled.
+     * <p>
+     * To restore an encrypted snapshot, we have to read the keys it was encrypted with. The better place for the is
+     * Metastore. But it is currently unreadable as simple structure. Once it is done, we should move snapshot
+     * encryption keys there.
+     */
+    @Order(4)
+    GroupKeyEncrypted grpKeyEncrypted;
+
+    /** Default constructor for {@link MessageFactory}. */
+    public StoredCacheData() {
+        // No-op.
+    }
 
     /**
      * Constructor.
@@ -61,17 +101,18 @@ public class StoredCacheData implements Serializable {
         A.notNull(ccfg, "ccfg");
 
         this.ccfg = ccfg;
-        this.qryEntities = ccfg.getQueryEntities();
+        qryEntities = ccfg.getQueryEntities();
     }
 
     /**
      * @param cacheData Cache data.
      */
     public StoredCacheData(StoredCacheData cacheData) {
-        this.ccfg = cacheData.ccfg;
-        this.qryEntities = cacheData.qryEntities;
-        this.sql = cacheData.sql;
-        this.cacheConfigurationEnrichment = cacheData.cacheConfigurationEnrichment;
+        ccfg = cacheData.ccfg;
+        qryEntities = cacheData.qryEntities;
+        sql = cacheData.sql;
+        cacheConfigurationEnrichment = cacheData.cacheConfigurationEnrichment;
+        grpKeyEncrypted = cacheData.grpKeyEncrypted;
     }
 
     /**
@@ -91,7 +132,7 @@ public class StoredCacheData implements Serializable {
     /**
      * @return Query entities.
      */
-    public Collection<QueryEntity> queryEntities() {
+    @Override public Collection<QueryEntity> queryEntities() {
         return qryEntities;
     }
 
@@ -119,10 +160,24 @@ public class StoredCacheData implements Serializable {
     }
 
     /**
+     * @return Ciphered encryption key for this cache or cache group. {@code Null} if not encrypted.
+     */
+    public GroupKeyEncrypted groupKeyEncrypted() {
+        return grpKeyEncrypted;
+    }
+
+    /**
+     * @param grpKeyEncrypted Ciphered encryption key for this cache or cache group.
+     */
+    public void groupKeyEncrypted(GroupKeyEncrypted grpKeyEncrypted) {
+        this.grpKeyEncrypted = grpKeyEncrypted;
+    }
+
+    /**
      * @param ccfgEnrichment Configuration enrichment.
      */
     public StoredCacheData cacheConfigurationEnrichment(CacheConfigurationEnrichment ccfgEnrichment) {
-        this.cacheConfigurationEnrichment = ccfgEnrichment;
+        cacheConfigurationEnrichment = ccfgEnrichment;
 
         return this;
     }
@@ -158,23 +213,19 @@ public class StoredCacheData implements Serializable {
         return this;
     }
 
-    /**
-     * @param enricher Cache configuration enricher.
-     * @return Cache data with fully enriched cache configuration.
-     */
-    public StoredCacheData withOldCacheConfig(CacheConfigurationEnricher enricher) {
-        if (cacheConfigurationEnrichment == null)
-            return this;
-
-        ccfg = enricher.enrichFully(ccfg, cacheConfigurationEnrichment);
-
-        cacheConfigurationEnrichment = null;
-
-        return this;
-    }
-
     /** {@inheritDoc} */
     @Override public String toString() {
         return S.toString(StoredCacheData.class, this);
     }
+
+    /** {@inheritDoc} */
+    @Override public int cacheId() {
+        return CU.cacheId(ccfg.getName());
+    }
+
+    /** {@inheritDoc} */
+    @Override public CacheConfiguration<?, ?> configuration() {
+        return ccfg;
+    }
+
 }

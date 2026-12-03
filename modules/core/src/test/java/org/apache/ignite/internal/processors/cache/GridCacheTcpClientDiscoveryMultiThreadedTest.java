@@ -142,7 +142,7 @@ public class GridCacheTcpClientDiscoveryMultiThreadedTest extends GridCacheAbstr
                                 cache.put(i, i);
 
                             for (int i = 100 * clientIdx; i < 100 * (clientIdx + 1); i++) {
-                                assertEquals(i, (int) cache.get(i));
+                                assertEquals(i, (int)cache.get(i));
 
                                 if (isNearCacheNode)
                                     assertEquals((Integer)i, cache.localPeek(i, CachePeekMode.ONHEAP));
@@ -168,26 +168,5 @@ public class GridCacheTcpClientDiscoveryMultiThreadedTest extends GridCacheAbstr
 
         for (int i = 0; i < srvNodesCnt; i++)
             startGrid(i);
-    }
-
-    /**
-     * @throws Exception If failed.
-     */
-    private void stopServerNodes() throws Exception {
-        for (int i = 0; i < srvNodesCnt; i++)
-            stopGrid(i);
-    }
-
-    /**
-     * Executes simple operation on the cache.
-     *
-     * @param cache Cache instance to use.
-     */
-    private void performSimpleOperationsOnCache(IgniteCache<Integer, Integer> cache) {
-        for (int i = 100; i < 200; i++)
-            cache.put(i, i);
-
-        for (int i = 100; i < 200; i++)
-            assertEquals(i, (int) cache.get(i));
     }
 }

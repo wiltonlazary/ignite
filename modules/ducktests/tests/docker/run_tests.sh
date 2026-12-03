@@ -24,11 +24,14 @@ SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
 IGNITE_NUM_CONTAINERS=${IGNITE_NUM_CONTAINERS:-13}
 
 # Image name to run nodes
-JDK_VERSION="${JDK_VERSION:-8}"
-IMAGE_PREFIX="ducker-ignite-openjdk"
+JDK_VERSION="${JDK_VERSION:-17}"
+PYTHON_VERSION="${PYTHON_VERSION:-3.11}"
+IMAGE_PREFIX="ducker-ignite-eclipse-temurin"
 
 ###
 # DuckerTest parameters are specified with options to the script
+
+NO_CACHE_FLAG=""
 
 # Path to ducktests
 TC_PATHS="./ignitetest/"
@@ -75,11 +78,24 @@ The options are as follows:
 -t|--tc-paths
     Path to ducktests. Must be relative path to 'IGNITE/modules/ducktests/tests' directory
 
+--subnet
+    Subnet to assign nodes IP addresses, like --subnet 172.20.0.0/16
+
 --jdk
-    Set jdk version to build, default is 8
+    Set jdk version to build, default is 17
+
+--python
+    Set python version to build, default is 3.11
+
+--no-cache
+    Rebuild the Docker image from scratch without using cached layers.
 
 --image
     Set custom docker image to run tests on.
+
+--test-runner-timeout
+    Milliseconds ducktape waits for a sign of life from a running test before killing the
+    session, 1800000 by default.
 
 EOF
     exit 0
@@ -92,7 +108,7 @@ die() {
 }
 
 _extend_json() {
-    python - "$1" "$2" <<EOF
+    python3 - "$1" "$2" <<EOF
 import sys
 import json
 
@@ -124,16 +140,21 @@ while [[ $# -ge 1 ]]; do
         -t|--tc-paths) TC_PATHS="$2"; shift 2;;
         -n|--num-nodes) IGNITE_NUM_CONTAINERS="$2"; shift 2;;
         -j|--max-parallel) MAX_PARALLEL="$2"; shift 2;;
+        -r|--repeat) REPEAT="$2"; shift 2;;
+        --subnet) SUBNET="--subnet $2"; shift 2;;
         --jdk) JDK_VERSION="$2"; shift 2;;
+        --python) PYTHON_VERSION="$2"; shift 2;;
+        --no-cache) NO_CACHE_FLAG="--no-cache"; shift;;
         --image) IMAGE_NAME="$2"; shift 2;;
+        --test-runner-timeout) TEST_RUNNER_TIMEOUT="$2"; shift 2;;
         -f|--force) FORCE=$1; shift;;
         *) break;;
     esac
 done
 
 if [ -z "$IMAGE_NAME" ]; then
-    IMAGE_NAME="$IMAGE_PREFIX-$JDK_VERSION"
-    "$SCRIPT_DIR"/ducker-ignite build -j "openjdk:$JDK_VERSION" $IMAGE_NAME || die "ducker-ignite build failed"
+    IMAGE_NAME="$IMAGE_PREFIX-$JDK_VERSION-py$PYTHON_VERSION"
+    "$SCRIPT_DIR"/ducker-ignite build -j "eclipse-temurin:$JDK_VERSION" -p "$PYTHON_VERSION" $NO_CACHE_FLAG $IMAGE_NAME || die "ducker-ignite build failed"
 else
     echo "[WARN] Used non-default image $IMAGE_NAME. Be sure you use actual version of the image. " \
          "Otherwise build it with 'ducker-ignite build' command"
@@ -146,8 +167,8 @@ fi
 
 # Up cluster if nothing is running
 if "$SCRIPT_DIR"/ducker-ignite ssh | grep -q '(none)'; then
-    # do not quote FORCE as bash recognize "" as input param instead of image name
-    "$SCRIPT_DIR"/ducker-ignite up $FORCE -n "$IGNITE_NUM_CONTAINERS" "$IMAGE_NAME" || die "ducker-ignite up failed"
+    # do not quote FORCE and SUBNET as bash recognize "" as input param instead of image name
+    "$SCRIPT_DIR"/ducker-ignite up $FORCE $SUBNET -n "$IGNITE_NUM_CONTAINERS" "$IMAGE_NAME" || die "ducker-ignite up failed"
 fi
 
 DUCKTAPE_OPTIONS="--globals '$GLOBALS'"
@@ -160,5 +181,13 @@ if [[ -n "$MAX_PARALLEL" ]]; then
   DUCKTAPE_OPTIONS="$DUCKTAPE_OPTIONS --max-parallel $MAX_PARALLEL"
 fi
 
-"$SCRIPT_DIR"/ducker-ignite test "$TC_PATHS" "$DUCKTAPE_OPTIONS" \
+if [[ -n "$REPEAT" ]]; then
+  DUCKTAPE_OPTIONS="$DUCKTAPE_OPTIONS --repeat $REPEAT"
+fi
+
+if [[ -n "$TEST_RUNNER_TIMEOUT" ]]; then
+  DUCKTAPE_OPTIONS="$DUCKTAPE_OPTIONS --test-runner-timeout $TEST_RUNNER_TIMEOUT"
+fi
+
+"$SCRIPT_DIR"/ducker-ignite test $TC_PATHS "$DUCKTAPE_OPTIONS" \
   || die "ducker-ignite test failed"

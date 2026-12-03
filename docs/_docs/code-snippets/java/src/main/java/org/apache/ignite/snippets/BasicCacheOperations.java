@@ -21,6 +21,7 @@ import org.apache.ignite.IgniteCache;
 import org.apache.ignite.IgniteCompute;
 import org.apache.ignite.Ignition;
 import org.apache.ignite.cache.CacheAtomicityMode;
+import org.apache.ignite.cache.ReadRepairStrategy;
 import org.apache.ignite.configuration.CacheConfiguration;
 import org.apache.ignite.lang.IgniteFuture;
 import org.junit.jupiter.api.Test;
@@ -129,9 +130,10 @@ public class BasicCacheOperations {
 
         try (Ignite ignite = Ignition.start()) {
             //tag::read-repair[]
-            IgniteCache<Object, Object> cache = ignite.cache("my_cache").withReadRepair();
+            IgniteCache<Object, Object> cache =
+                ignite.cache("my_cache").withReadRepair(ReadRepairStrategy.CHECK_ONLY);
 
-            Object value = cache.get(10);
+            Object value = cache.get(42);
             //end::read-repair[]
         }
 

@@ -84,7 +84,7 @@ final class BinaryMetadataTransport {
     private final boolean clientNode;
 
     /** */
-    private final ConcurrentMap<Integer, BinaryMetadataHolder> metaLocCache;
+    private final ConcurrentMap<Integer, BinaryMetadataVersionInfo> metaLocCache;
 
     /** */
     private final BinaryMetadataFileStore metadataFileStore;
@@ -123,7 +123,7 @@ final class BinaryMetadataTransport {
      * @param log Logger.
      */
     BinaryMetadataTransport(
-        ConcurrentMap<Integer, BinaryMetadataHolder> metaLocCache,
+        ConcurrentMap<Integer, BinaryMetadataVersionInfo> metaLocCache,
         BinaryMetadataFileStore metadataFileStore,
         BinaryContext binCtx,
         final GridKernalContext ctx,
@@ -199,32 +199,32 @@ final class BinaryMetadataTransport {
         MetadataUpdateResultFuture resFut;
 
         do {
-            BinaryMetadataHolder metaHolder = metaLocCache.get(typeId);
+            BinaryMetadataVersionInfo metaVerInfo = metaLocCache.get(typeId);
 
-            if (metaHolder != null && metaHolder.removing())
+            if (metaVerInfo != null && metaVerInfo.removing())
                 throw new IgniteException("The metadata is removing for type [typeId=" + typeId + ']');
 
-            BinaryMetadata oldMeta = Optional.ofNullable(metaHolder)
-                .map(BinaryMetadataHolder::metadata)
+            BinaryMetadata oldMeta = Optional.ofNullable(metaVerInfo)
+                .map(BinaryMetadataVersionInfo::metadata)
                 .orElse(null);
 
             BinaryMetadata mergedMeta = mergeMetadata(oldMeta, newMeta, null);
 
             if (mergedMeta == oldMeta) {
-                if (metaHolder.pendingVersion() == metaHolder.acceptedVersion())
+                if (metaVerInfo.pendingVersion() == metaVerInfo.acceptedVersion())
                     return null;
 
-                return awaitMetadataUpdate(typeId, metaHolder.pendingVersion());
+                return awaitMetadataUpdate(typeId, metaVerInfo.pendingVersion());
             }
 
             resFut = new MetadataUpdateResultFuture(typeId);
         }
         while (!putAndWaitPendingUpdate(typeId, resFut));
 
-        BinaryMetadataHolder metadataHolder = metaLocCache.get(typeId);
+        BinaryMetadataVersionInfo metaVerInfo = metaLocCache.get(typeId);
 
-        BinaryMetadata oldMeta = Optional.ofNullable(metadataHolder)
-            .map(BinaryMetadataHolder::metadata)
+        BinaryMetadata oldMeta = Optional.ofNullable(metaVerInfo)
+            .map(BinaryMetadataVersionInfo::metadata)
             .orElse(null);
 
         Set<Integer> changedSchemas = new LinkedHashSet<>();
@@ -242,7 +242,7 @@ final class BinaryMetadataTransport {
             log.debug("Requesting metadata update [typeId=" + typeId +
                 ", typeName=" + mergedMeta.typeName() +
                 ", changedSchemas=" + changedSchemas +
-                ", holder=" + metadataHolder +
+                ", versionInfo=" + metaVerInfo +
                 ", fut=" + resFut +
                 ']');
         }
@@ -308,9 +308,9 @@ final class BinaryMetadataTransport {
         if (oldFut != null)
             resFut = oldFut;
 
-        BinaryMetadataHolder holder = metaLocCache.get(typeId);
+        BinaryMetadataVersionInfo metaVerInfo = metaLocCache.get(typeId);
 
-        if (holder.acceptedVersion() >= ver)
+        if (metaVerInfo.acceptedVersion() >= ver)
             resFut.onDone(MetadataUpdateResult.createSuccessfulResult(-1));
 
         return resFut;
@@ -354,13 +354,15 @@ final class BinaryMetadataTransport {
     }
 
     /**
-     * Allows client node to request latest version of binary metadata for a given typeId from the cluster in case
+     * Allows client node to request the latest version of binary metadata for a given typeId from the cluster in case
      * client is able to detect that it has obsolete metadata in its local cache.
      *
      * @param typeId ID of binary type.
      * @return future to wait for request arrival on.
      */
     GridFutureAdapter<MetadataUpdateResult> requestUpToDateMetadata(int typeId) {
+        assert ctx.clientNode();
+
         ClientMetadataRequestFuture newFut = new ClientMetadataRequestFuture(ctx, typeId, clientReqSyncMap);
 
         ClientMetadataRequestFuture oldFut = clientReqSyncMap.putIfAbsent(typeId, newFut);
@@ -382,8 +384,7 @@ final class BinaryMetadataTransport {
 
     /** */
     void onDisconnected() {
-        cancelFutures(MetadataUpdateResult.createFailureResult(
-                new BinaryObjectException("Failed to update or wait for metadata, client node disconnected")));
+        cancelFutures(MetadataUpdateResult.createFailureResult("Failed to update or wait for metadata, client node disconnected"));
     }
 
     /**
@@ -536,27 +537,27 @@ final class BinaryMetadataTransport {
                     ", typeName=" + msg.metadata().typeName() +
                     ", pendingVer=" + msg.pendingVersion() +
                     ", acceptedVer=" + msg.acceptedVersion() +
-                    ", schemasCnt=" + msg.metadata().schemas().size() + ']');
+                    ", schemasCnt=" + msg.metadata().schemaIds().size() + ']');
 
             int typeId = msg.typeId();
 
-            BinaryMetadataHolder holder = metaLocCache.get(typeId);
+            BinaryMetadataVersionInfo metaVerInfo = metaLocCache.get(typeId);
 
             int pendingVer;
             int acceptedVer;
 
             if (msg.pendingVersion() == 0) {
                 //coordinator receives update request
-                if (holder != null) {
-                    if (holder.removing()) {
+                if (metaVerInfo != null) {
+                    if (metaVerInfo.removing()) {
                         msg.markRejected(new BinaryObjectException("The type is removing now [typeId=" + typeId + ']'));
 
                         pendingVer = REMOVED_VERSION;
                         acceptedVer = REMOVED_VERSION;
                     }
                     else {
-                        pendingVer = holder.pendingVersion() + 1;
-                        acceptedVer = holder.acceptedVersion();
+                        pendingVer = metaVerInfo.pendingVersion() + 1;
+                        acceptedVer = metaVerInfo.acceptedVersion();
                     }
                 }
                 else {
@@ -568,7 +569,7 @@ final class BinaryMetadataTransport {
                     msg.pendingVersion(pendingVer);
                     msg.acceptedVersion(acceptedVer);
 
-                    BinaryMetadata locMeta = holder != null ? holder.metadata() : null;
+                    BinaryMetadata locMeta = metaVerInfo != null ? metaVerInfo.metadata() : null;
 
                     try {
                         Set<Integer> changedSchemas = new LinkedHashSet<>();
@@ -604,45 +605,22 @@ final class BinaryMetadataTransport {
                     fut.onDone(MetadataUpdateResult.createFailureResult(msg.rejectionError()));
                 else {
                     if (clientNode) {
-                        BinaryMetadataHolder newHolder = new BinaryMetadataHolder(msg.metadata(), pendingVer, acceptedVer);
+                        boolean success = casBinaryMetadata(typeId, new BinaryMetadataVersionInfo(msg.metadata(), pendingVer, acceptedVer));
 
-                        holder = metaLocCache.putIfAbsent(typeId, newHolder);
-
-                        if (holder != null) {
-                            boolean obsoleteUpd = false;
-
-                            do {
-                                holder = metaLocCache.get(typeId);
-
-                                if (obsoleteUpdate(
-                                    holder.pendingVersion(),
-                                    holder.acceptedVersion(),
-                                    pendingVer,
-                                    acceptedVer)) {
-                                    obsoleteUpd = true;
-
-                                    fut.onDone(MetadataUpdateResult.createSuccessfulResult(-1));
-
-                                    break;
-                                }
-                            }
-                            while (!metaLocCache.replace(typeId, holder, newHolder));
-
-                            if (!obsoleteUpd)
-                                initSyncFor(typeId, pendingVer, fut);
-                        }
-                        else
+                        if (success)
                             initSyncFor(typeId, pendingVer, fut);
+                        else
+                            fut.onDone(MetadataUpdateResult.createSuccessfulResult(-1));
                     }
                     else {
                         initSyncFor(typeId, pendingVer, fut);
 
-                        BinaryMetadataHolder newHolder = new BinaryMetadataHolder(msg.metadata(), pendingVer, acceptedVer);
+                        BinaryMetadataVersionInfo newMetaVerInfo = new BinaryMetadataVersionInfo(msg.metadata(), pendingVer, acceptedVer);
 
                         if (log.isDebugEnabled())
-                            log.debug("Updated metadata on originating node: " + newHolder);
+                            log.debug("Updated metadata on originating node: " + newMetaVerInfo);
 
-                        metaLocCache.put(typeId, newHolder);
+                        metaLocCache.put(typeId, newMetaVerInfo);
 
                         metadataFileStore.prepareMetadataWriting(msg.metadata(), pendingVer);
                     }
@@ -650,39 +628,23 @@ final class BinaryMetadataTransport {
             }
             else {
                 if (!msg.rejected()) {
-                    BinaryMetadata locMeta = holder != null && !holder.removing() ? holder.metadata() : null;
+                    BinaryMetadata locMeta = metaVerInfo != null && !metaVerInfo.removing() ? metaVerInfo.metadata() : null;
 
                     Set<Integer> changedSchemas = new LinkedHashSet<>();
 
                     try {
                         BinaryMetadata mergedMeta = mergeMetadata(locMeta, msg.metadata(), changedSchemas);
 
-                        BinaryMetadataHolder newHolder = new BinaryMetadataHolder(mergedMeta, pendingVer, acceptedVer);
+                        BinaryMetadataVersionInfo newMetaVerInfo = new BinaryMetadataVersionInfo(mergedMeta, pendingVer, acceptedVer);
 
-                        if (clientNode) {
-                            holder = metaLocCache.putIfAbsent(typeId, newHolder);
-
-                            if (holder != null) {
-                                do {
-                                    holder = metaLocCache.get(typeId);
-
-                                    if (obsoleteUpdate(
-                                        holder.pendingVersion(),
-                                        holder.acceptedVersion(),
-                                        pendingVer,
-                                        acceptedVer))
-                                        break;
-
-                                }
-                                while (!metaLocCache.replace(typeId, holder, newHolder));
-                            }
-                        }
+                        if (clientNode)
+                            casBinaryMetadata(typeId, newMetaVerInfo);
                         else {
                             if (log.isDebugEnabled())
-                                log.debug("Updated metadata on server node [holder=" + newHolder +
+                                log.debug("Updated metadata on server node [versionInfo=" + newMetaVerInfo +
                                     ", changedSchemas=" + changedSchemas + ']');
 
-                            metaLocCache.put(typeId, newHolder);
+                            metaLocCache.put(typeId, newMetaVerInfo);
 
                             metadataFileStore.prepareMetadataWriting(mergedMeta, pendingVer);
                         }
@@ -710,32 +672,27 @@ final class BinaryMetadataTransport {
 
             int typeId = msg.typeId();
 
-            BinaryMetadataHolder holder = metaLocCache.get(typeId);
+            BinaryMetadataVersionInfo metaVerInfo = metaLocCache.get(typeId);
 
-            assert holder != null : "No metadata found for typeId " + typeId;
+            assert metaVerInfo != null : "No metadata found for typeId " + typeId;
 
             int newAcceptedVer = msg.acceptedVersion();
 
             if (clientNode) {
-                BinaryMetadataHolder newHolder = new BinaryMetadataHolder(holder.metadata(),
-                    holder.pendingVersion(), newAcceptedVer);
+                boolean success = casBinaryMetadata(typeId,
+                    new BinaryMetadataVersionInfo(metaVerInfo.metadata(), metaVerInfo.pendingVersion(), newAcceptedVer));
 
-                do {
-                    holder = metaLocCache.get(typeId);
+                ClientMetadataRequestFuture fut = clientReqSyncMap.get(typeId);
 
-                    int oldAcceptedVer = holder.acceptedVersion();
-
-                    if (oldAcceptedVer > newAcceptedVer)
-                        break;
-                }
-                while (!metaLocCache.replace(typeId, holder, newHolder));
+                if (success && fut != null)
+                    fut.onDone(MetadataUpdateResult.createSuccessfulResult(-1));
             }
             else {
-                int oldAcceptedVer = holder.acceptedVersion();
+                int oldAcceptedVer = metaVerInfo.acceptedVersion();
 
                 if (oldAcceptedVer >= newAcceptedVer) {
                     if (log.isDebugEnabled())
-                        log.debug("Marking ack as duplicate [holder=" + holder +
+                        log.debug("Marking ack as duplicate [versionInfo=" + metaVerInfo +
                             ", newAcceptedVer=" + newAcceptedVer + ']');
 
                     //this is duplicate ack
@@ -749,18 +706,18 @@ final class BinaryMetadataTransport {
                 metadataFileStore.writeMetadataAsync(typeId, newAcceptedVer);
 
                 metaLocCache.put(typeId,
-                    new BinaryMetadataHolder(holder.metadata(), holder.pendingVersion(), newAcceptedVer));
+                    new BinaryMetadataVersionInfo(metaVerInfo.metadata(), metaVerInfo.pendingVersion(), newAcceptedVer));
             }
 
             for (BinaryMetadataUpdatedListener lsnr : binaryUpdatedLsnrs)
-                lsnr.binaryMetadataUpdated(holder.metadata());
+                lsnr.binaryMetadataUpdated(metaVerInfo.metadata());
 
             GridFutureAdapter<MetadataUpdateResult> fut = syncMap.get(new SyncKey(typeId, newAcceptedVer));
 
-            holder = metaLocCache.get(typeId);
+            metaVerInfo = metaLocCache.get(typeId);
 
             if (log.isDebugEnabled())
-                log.debug("Completing future " + fut + " for " + holder);
+                log.debug("Completing future " + fut + " for " + metaVerInfo);
 
             if (!schemaWaitFuts.isEmpty()) {
                 Iterator<Map.Entry<SyncKey, GridFutureAdapter<?>>> iter = schemaWaitFuts.entrySet().iterator();
@@ -770,7 +727,7 @@ final class BinaryMetadataTransport {
 
                     SyncKey key = entry.getKey();
 
-                    if (key.typeId() == typeId && holder.metadata().hasSchema(key.version())) {
+                    if (key.typeId() == typeId && metaVerInfo.metadata().hasSchema(key.version())) {
                         entry.getValue().onDone();
 
                         iter.remove();
@@ -781,6 +738,29 @@ final class BinaryMetadataTransport {
             if (fut != null)
                 fut.onDone(MetadataUpdateResult.createSuccessfulResult(newAcceptedVer));
         }
+    }
+
+    /**
+     * @param typeId Type id.
+     * @param newMetaVerInfo New binary metadata version info.
+     * @return {@code true} if new version info was added successfully.
+     */
+    private boolean casBinaryMetadata(int typeId, BinaryMetadataVersionInfo newMetaVerInfo) {
+        BinaryMetadataVersionInfo oldMetaVerInfo;
+
+        do {
+            oldMetaVerInfo = metaLocCache.putIfAbsent(typeId, newMetaVerInfo);
+
+            if (oldMetaVerInfo == null)
+                return true;
+
+            if (obsoleteUpdate(oldMetaVerInfo.pendingVersion(), oldMetaVerInfo.acceptedVersion(),
+                newMetaVerInfo.pendingVersion(), newMetaVerInfo.acceptedVersion()))
+                return false;
+        }
+        while (!metaLocCache.replace(typeId, oldMetaVerInfo, newMetaVerInfo));
+
+        return true;
     }
 
     /**
@@ -857,24 +837,11 @@ final class BinaryMetadataTransport {
 
             int typeId = msg0.typeId();
 
-            BinaryMetadataHolder metaHolder = metaLocCache.get(typeId);
+            BinaryMetadataVersionInfo metaVerInfo = metaLocCache.get(typeId);
 
             MetadataResponseMessage resp = new MetadataResponseMessage(typeId);
 
-            byte[] binMetaBytes = null;
-
-            if (metaHolder != null) {
-                try {
-                    binMetaBytes = U.marshal(ctx, metaHolder);
-                }
-                catch (IgniteCheckedException e) {
-                    U.error(log, "Failed to marshal binary metadata for [typeId=" + typeId + ']', e);
-
-                    resp.markErrorOnRequest();
-                }
-            }
-
-            resp.binaryMetadataBytes(binMetaBytes);
+            resp.metadataVersionInfo(metaVerInfo);
 
             try {
                 ioMgr.sendToGridTopic(nodeId, GridTopic.TOPIC_METADATA_REQ, resp, SYSTEM_POOL);
@@ -901,44 +868,22 @@ final class BinaryMetadataTransport {
 
             int typeId = msg0.typeId();
 
-            byte[] binMetaBytes = msg0.binaryMetadataBytes();
-
             ClientMetadataRequestFuture fut = clientReqSyncMap.get(typeId);
 
             if (fut == null)
                 return;
 
-            if (msg0.metadataNotFound()) {
+            BinaryMetadataVersionInfo metaVerInfo = msg0.metadataVersionInfo();
+
+            if (metaVerInfo == null) {
                 fut.onDone(MetadataUpdateResult.createSuccessfulResult(-1));
 
                 return;
             }
 
-            try {
-                BinaryMetadataHolder newHolder = U.unmarshal(ctx, binMetaBytes, U.resolveClassLoader(ctx.config()));
+            casBinaryMetadata(typeId, metaVerInfo);
 
-                BinaryMetadataHolder oldHolder = metaLocCache.putIfAbsent(typeId, newHolder);
-
-                if (oldHolder != null) {
-                    do {
-                        oldHolder = metaLocCache.get(typeId);
-
-                        // typeId metadata cannot be removed after initialization.
-                        if (obsoleteUpdate(
-                            oldHolder.pendingVersion(),
-                            oldHolder.acceptedVersion(),
-                            newHolder.pendingVersion(),
-                            newHolder.acceptedVersion()))
-                            break;
-                    }
-                    while (!metaLocCache.replace(typeId, oldHolder, newHolder));
-                }
-
-                fut.onDone(MetadataUpdateResult.createSuccessfulResult(-1));
-            }
-            catch (IgniteCheckedException e) {
-                fut.onDone(MetadataUpdateResult.createFailureResult(new BinaryObjectException(e)));
-            }
+            fut.onDone(MetadataUpdateResult.createSuccessfulResult(-1));
         }
     }
 
@@ -954,29 +899,24 @@ final class BinaryMetadataTransport {
 
             int typeId = msg.typeId();
 
-            BinaryMetadataHolder metaHld = metaLocCache.get(typeId);
+            BinaryMetadataVersionInfo metaVerInfo = metaLocCache.get(typeId);
 
-            assert metaHld != null : "No metadata found for typeId: " + typeId;
+            assert metaVerInfo != null : "No metadata found for typeId: " + typeId;
 
             if (msg.isOnCoordinator()) {
-                if (metaHld == null)
-                    msg.markRejected(new BinaryObjectException("Type not found [typeId=" + typeId + ']'));
+                if (metaVerInfo == null)
+                    msg.markRejected("Type not found [typeId=" + typeId + ']');
 
-                if (metaHld.pendingVersion() != metaHld.acceptedVersion()) {
-                    msg.markRejected(new BinaryObjectException(
-                        "Remove type failed. " +
-                            "Type is being updated now [typeId=" + typeId
-                            + ", pendingVersion=" + metaHld.pendingVersion()
-                            + ", acceptedVersion=" + metaHld.acceptedVersion()
-                            + ']'));
+                if (metaVerInfo.pendingVersion() != metaVerInfo.acceptedVersion()) {
+                    msg.markRejected("Remove type failed. " +
+                        "Type is being updated now [typeId=" + typeId
+                        + ", pendingVersion=" + metaVerInfo.pendingVersion()
+                        + ", acceptedVersion=" + metaVerInfo.acceptedVersion()
+                        + ']');
                 }
 
-                if (metaHld.removing()) {
-                    msg.markRejected(new BinaryObjectException(
-                        "Remove type failed. " +
-                            "Type is being removed now [typeId=" + typeId
-                            + ']'));
-                }
+                if (metaVerInfo.removing())
+                    msg.markRejected("Remove type failed. Type is being removed now [typeId=" + typeId + ']');
 
                 msg.setOnCoordinator(false);
             }
@@ -988,13 +928,13 @@ final class BinaryMetadataTransport {
 
             if (msg.rejected()) {
                 if (fut != null)
-                    fut.onDone(MetadataUpdateResult.createFailureResult(msg.rejectionError()));
+                    fut.onDone(MetadataUpdateResult.createFailureResult(msg.rejectionErrorMessage()));
             }
             else {
                 if (fut != null)
                     initSyncFor(typeId, REMOVED_VERSION, fut);
 
-                metaLocCache.put(typeId, metaHld.createRemoving());
+                metaLocCache.put(typeId, metaVerInfo.createRemoving());
 
                 if (isPersistenceEnabled)
                     metadataFileStore.prepareMetadataRemove(typeId);

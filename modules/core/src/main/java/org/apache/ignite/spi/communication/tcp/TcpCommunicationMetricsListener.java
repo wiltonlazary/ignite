@@ -28,13 +28,15 @@ import org.apache.ignite.Ignite;
 import org.apache.ignite.cluster.ClusterNode;
 import org.apache.ignite.internal.managers.communication.GridIoMessage;
 import org.apache.ignite.internal.managers.communication.IgniteMessageFactoryImpl;
-import org.apache.ignite.internal.processors.metric.MetricRegistry;
+import org.apache.ignite.internal.processors.metric.MetricRegistryImpl;
 import org.apache.ignite.internal.processors.metric.impl.LongAdderMetric;
+import org.apache.ignite.internal.util.collection.CopyOnWriteIntMap;
 import org.apache.ignite.internal.util.collection.IntHashMap;
 import org.apache.ignite.internal.util.collection.IntMap;
 import org.apache.ignite.lang.IgniteBiTuple;
-import org.apache.ignite.plugin.extensions.communication.IgniteMessageFactory;
+import org.apache.ignite.metric.MetricRegistry;
 import org.apache.ignite.plugin.extensions.communication.Message;
+import org.apache.ignite.plugin.extensions.communication.MessageFactory;
 import org.apache.ignite.spi.IgniteSpiContext;
 import org.apache.ignite.spi.metric.LongMetric;
 import org.apache.ignite.spi.metric.Metric;
@@ -43,6 +45,8 @@ import org.apache.ignite.spi.metric.ReadOnlyMetricRegistry;
 import static java.util.stream.Collectors.toMap;
 import static org.apache.ignite.internal.processors.metric.impl.MetricUtils.SEPARATOR;
 import static org.apache.ignite.internal.processors.metric.impl.MetricUtils.metricName;
+import static org.apache.ignite.internal.util.nio.GridNioServer.OUTBOUND_MESSAGES_QUEUE_SIZE_METRIC_DESC;
+import static org.apache.ignite.internal.util.nio.GridNioServer.OUTBOUND_MESSAGES_QUEUE_SIZE_METRIC_NAME;
 import static org.apache.ignite.internal.util.nio.GridNioServer.RECEIVED_BYTES_METRIC_DESC;
 import static org.apache.ignite.internal.util.nio.GridNioServer.RECEIVED_BYTES_METRIC_NAME;
 import static org.apache.ignite.internal.util.nio.GridNioServer.SENT_BYTES_METRIC_DESC;
@@ -72,7 +76,7 @@ public class TcpCommunicationMetricsListener {
     private final Ignite ignite;
 
     /** Metrics registry. */
-    private final MetricRegistry mreg;
+    private final MetricRegistryImpl mreg;
 
     /** All registered metrics. */
     private final Set<ThreadMetrics> allMetrics = Collections.newSetFromMap(new ConcurrentHashMap<>());
@@ -104,14 +108,14 @@ public class TcpCommunicationMetricsListener {
     /** Received messages count metric. */
     private final LongAdderMetric rcvdMsgsMetric;
 
+    /** Outbound messages queue size metric. */
+    private final LongAdderMetric outboundMessagesQueueSizeMetric;
+
     /** Counters of sent and received messages by direct type. */
     private final IntMap<IgniteBiTuple<LongAdderMetric, LongAdderMetric>> msgCntrsByType;
 
-    /** Method to synchronize access to message type map. */
-    private final Object msgTypeMapMux = new Object();
-
-    /** Message type map. */
-    private volatile Map<Short, String> msgTypeMap;
+    /** Message class names by direct type, filled on the first message of each type. */
+    private final IntMap<String> msgTypeMap = new CopyOnWriteIntMap<>();
 
     /**
      * @param ignite Ignite instance.
@@ -121,9 +125,9 @@ public class TcpCommunicationMetricsListener {
         this.ignite = ignite;
         this.spiCtx = spiCtx;
 
-        mreg = (MetricRegistry)spiCtx.getOrCreateMetricRegistry(COMMUNICATION_METRICS_GROUP_NAME);
+        mreg = (MetricRegistryImpl)spiCtx.getOrCreateMetricRegistry(COMMUNICATION_METRICS_GROUP_NAME);
 
-        msgCntrsByType = createMessageCounters((IgniteMessageFactory)spiCtx.messageFactory());
+        msgCntrsByType = createMessageCounters(spiCtx.messageFactory());
 
         sentMsgsCntByConsistentIdMetricFactory = consistentId -> {
             String name = metricName(COMMUNICATION_METRICS_GROUP_NAME, consistentId.toString());
@@ -145,17 +149,22 @@ public class TcpCommunicationMetricsListener {
         sentMsgsMetric = mreg.longAdderMetric(SENT_MESSAGES_METRIC_NAME, SENT_MESSAGES_METRIC_DESC);
         rcvdMsgsMetric = mreg.longAdderMetric(RECEIVED_MESSAGES_METRIC_NAME, RECEIVED_MESSAGES_METRIC_DESC);
 
+        outboundMessagesQueueSizeMetric = mreg.longAdderMetric(
+            OUTBOUND_MESSAGES_QUEUE_SIZE_METRIC_NAME,
+            OUTBOUND_MESSAGES_QUEUE_SIZE_METRIC_DESC
+        );
+
         spiCtx.addMetricRegistryCreationListener(mreg -> {
-            // Metrics for the specific nodes.
-            if (!mreg.name().startsWith(COMMUNICATION_METRICS_GROUP_NAME + SEPARATOR))
+            // Metrics for the specific nodes or other communication metrics.
+            if (!TcpCommunicationSpi.isCommunicationMetrics(mreg.name()))
                 return;
 
-            ((MetricRegistry)mreg).longAdderMetric(
+            ((MetricRegistryImpl)mreg).longAdderMetric(
                     SENT_MESSAGES_BY_NODE_CONSISTENT_ID_METRIC_NAME,
                     SENT_MESSAGES_BY_NODE_CONSISTENT_ID_METRIC_DESC
             );
 
-            ((MetricRegistry)mreg).longAdderMetric(
+            ((MetricRegistryImpl)mreg).longAdderMetric(
                     RECEIVED_MESSAGES_BY_NODE_CONSISTENT_ID_METRIC_NAME,
                     RECEIVED_MESSAGES_BY_NODE_CONSISTENT_ID_METRIC_DESC
             );
@@ -168,7 +177,7 @@ public class TcpCommunicationMetricsListener {
      * @param factory Message factory.
      * @return Counters of sent and received messages grouped by direct type.
      */
-    private IntMap<IgniteBiTuple<LongAdderMetric, LongAdderMetric>> createMessageCounters(IgniteMessageFactory factory) {
+    private IntMap<IgniteBiTuple<LongAdderMetric, LongAdderMetric>> createMessageCounters(MessageFactory factory) {
         IgniteMessageFactoryImpl msgFactory = (IgniteMessageFactoryImpl)factory;
 
         short[] directTypes = msgFactory.registeredDirectTypes();
@@ -204,7 +213,7 @@ public class TcpCommunicationMetricsListener {
         assert consistentId != null;
 
         if (msg instanceof GridIoMessage) {
-            msg = ((GridIoMessage) msg).message();
+            msg = ((GridIoMessage)msg).message();
 
             updateMessageTypeMap(msg);
 
@@ -225,7 +234,7 @@ public class TcpCommunicationMetricsListener {
         assert consistentId != null;
 
         if (msg instanceof GridIoMessage) {
-            msg = ((GridIoMessage) msg).message();
+            msg = ((GridIoMessage)msg).message();
 
             updateMessageTypeMap(msg);
 
@@ -276,6 +285,15 @@ public class TcpCommunicationMetricsListener {
     }
 
     /**
+     * Gets outbound messages queue size.
+     *
+     * @return Outbound messages queue size.
+     */
+    public int outboundMessagesQueueSize() {
+        return (int)outboundMessagesQueueSizeMetric.value();
+    }
+
+    /**
      * Gets received messages counts (grouped by type).
      *
      * @return Map containing message types and respective counts.
@@ -321,14 +339,10 @@ public class TcpCommunicationMetricsListener {
             if (metric.name().startsWith(prefix)) {
                 short directType = Short.parseShort(metric.name().substring(prefix.length()));
 
-                Map<Short, String> msgTypeMap0 = msgTypeMap;
+                String typeName = msgTypeMap.get(directType);
 
-                if (msgTypeMap0 != null) {
-                    String typeName = msgTypeMap0.get(directType);
-
-                    if (typeName != null)
-                        res.put(typeName, ((LongMetric)metric).value());
-                }
+                if (typeName != null)
+                    res.put(typeName, ((LongMetric)metric).value());
             }
         }
 
@@ -379,7 +393,7 @@ public class TcpCommunicationMetricsListener {
         }
 
         for (ReadOnlyMetricRegistry mreg : spiCtx.metricRegistries()) {
-            if (mreg.name().startsWith(COMMUNICATION_METRICS_GROUP_NAME + SEPARATOR)) {
+            if (TcpCommunicationSpi.isCommunicationMetrics(mreg.name())) {
                 mreg.findMetric(SENT_MESSAGES_BY_NODE_CONSISTENT_ID_METRIC_NAME).reset();
 
                 mreg.findMetric(RECEIVED_MESSAGES_BY_NODE_CONSISTENT_ID_METRIC_NAME).reset();
@@ -410,28 +424,8 @@ public class TcpCommunicationMetricsListener {
     private void updateMessageTypeMap(Message msg) {
         short typeId = msg.directType();
 
-        Map<Short, String> msgTypeMap0 = msgTypeMap;
-
-        if (msgTypeMap0 == null || !msgTypeMap0.containsKey(typeId)) {
-            synchronized (msgTypeMapMux) {
-                if (msgTypeMap == null) {
-                    msgTypeMap0 = new HashMap<>();
-
-                    msgTypeMap0.put(typeId, msg.getClass().getName());
-
-                    msgTypeMap = msgTypeMap0;
-                }
-                else {
-                    if (!msgTypeMap.containsKey(typeId)) {
-                        msgTypeMap0 = new HashMap<>(msgTypeMap);
-
-                        msgTypeMap0.put(typeId, msg.getClass().getName());
-
-                        msgTypeMap = msgTypeMap0;
-                    }
-                }
-            }
-        }
+        if (!msgTypeMap.containsKey(typeId))
+            msgTypeMap.putIfAbsent(typeId, msg.getClass().getName());
     }
 
     /**

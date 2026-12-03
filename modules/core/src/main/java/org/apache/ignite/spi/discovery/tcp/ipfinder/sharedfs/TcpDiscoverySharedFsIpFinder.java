@@ -185,8 +185,13 @@ public class TcpDiscoverySharedFsIpFinder extends TcpDiscoveryIpFinderAdapter {
         initFolder();
 
         Collection<InetSocketAddress> addrs = new LinkedList<>();
+        String[] fileNames = folder.list();
 
-        for (String fileName : folder.list()) {
+        if (fileNames == null)
+            throw new IgniteSpiException("Failed to list files in shared FS directory: " + folder
+                + ". Verify that the directory exists and the shared filesystem is accessible.");
+
+        for (String fileName : fileNames) {
             StringTokenizer st = new StringTokenizer(fileName, DELIM);
 
             if (st.countTokens() != 2)
@@ -254,8 +259,8 @@ public class TcpDiscoverySharedFsIpFinder extends TcpDiscoveryIpFinderAdapter {
     private Iterable<String> distinctNames(Iterable<InetSocketAddress> addresses) {
         Set<String> result = new HashSet<>();
 
-        for (InetSocketAddress address : addresses) {
-            result.add(name(address));
+        for (InetSocketAddress addr : addresses) {
+            result.add(name(addr));
         }
 
         return result;

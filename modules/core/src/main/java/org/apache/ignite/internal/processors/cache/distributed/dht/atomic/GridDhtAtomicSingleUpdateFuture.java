@@ -19,7 +19,6 @@ package org.apache.ignite.internal.processors.cache.distributed.dht.atomic;
 
 import java.util.List;
 import java.util.UUID;
-import org.apache.ignite.cache.CacheWriteSynchronizationMode;
 import org.apache.ignite.cluster.ClusterNode;
 import org.apache.ignite.internal.processors.affinity.AffinityTopologyVersion;
 import org.apache.ignite.internal.processors.cache.GridCacheContext;
@@ -77,11 +76,11 @@ class GridDhtAtomicSingleUpdateFuture extends GridDhtAtomicAbstractUpdateFuture 
         UUID nodeId,
         long futId,
         GridCacheVersion writeVer,
-        CacheWriteSynchronizationMode syncMode,
         @NotNull AffinityTopologyVersion topVer,
         long ttl,
         long conflictExpireTime,
-        @Nullable GridCacheVersion conflictVer
+        @Nullable GridCacheVersion conflictVer,
+        boolean readRepairRecovery
     ) {
         if (canUseSingleRequest(ttl, conflictExpireTime, conflictVer)) {
             return new GridDhtAtomicSingleUpdateRequest(
@@ -89,12 +88,12 @@ class GridDhtAtomicSingleUpdateFuture extends GridDhtAtomicAbstractUpdateFuture 
                 nodeId,
                 futId,
                 writeVer,
-                syncMode,
                 topVer,
                 updateReq.taskNameHash(),
-                cctx.deploymentEnabled(),
                 updateReq.keepBinary(),
-                updateReq.skipStore());
+                updateReq.keepBinaryInInterceptor(),
+                updateReq.skipStore(),
+                readRepairRecovery);
         }
         else {
             return new GridDhtAtomicUpdateRequest(
@@ -102,14 +101,12 @@ class GridDhtAtomicSingleUpdateFuture extends GridDhtAtomicAbstractUpdateFuture 
                 nodeId,
                 futId,
                 writeVer,
-                syncMode,
                 topVer,
                 updateReq.taskNameHash(),
-                null,
-                cctx.deploymentEnabled(),
                 updateReq.keepBinary(),
+                updateReq.keepBinaryInInterceptor(),
                 updateReq.skipStore(),
-                false);
+                readRepairRecovery);
         }
     }
 

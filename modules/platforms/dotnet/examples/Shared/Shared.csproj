@@ -1,10 +1,14 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFramework>netcoreapp3.1</TargetFramework>
+    <TargetFramework>net6.0</TargetFramework>
     <RootNamespace>Apache.Ignite.Examples.Shared</RootNamespace>
     <NoWarn>CS0649</NoWarn>
   </PropertyGroup>
+
+  <ItemGroup>
+    <None Update="ignite-config.xml" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
 
   <!-- Standalone examples mode: use NuGet -->
   <ItemGroup Condition="$(IgniteBinaryDistro) == '' And $(IgniteDevMode) == ''">

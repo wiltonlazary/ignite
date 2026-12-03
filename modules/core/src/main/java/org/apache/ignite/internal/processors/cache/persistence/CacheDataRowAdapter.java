@@ -28,17 +28,18 @@ import org.apache.ignite.internal.pagemem.impl.PageMemoryNoStoreImpl;
 import org.apache.ignite.internal.processors.cache.CacheGroupContext;
 import org.apache.ignite.internal.processors.cache.CacheObject;
 import org.apache.ignite.internal.processors.cache.CacheObjectContext;
+import org.apache.ignite.internal.processors.cache.CacheObjectValueContext;
 import org.apache.ignite.internal.processors.cache.GridCacheSharedContext;
 import org.apache.ignite.internal.processors.cache.IncompleteCacheObject;
 import org.apache.ignite.internal.processors.cache.IncompleteObject;
 import org.apache.ignite.internal.processors.cache.KeyCacheObject;
-import org.apache.ignite.internal.processors.cache.mvcc.txlog.TxState;
 import org.apache.ignite.internal.processors.cache.persistence.tree.BPlusTreeRuntimeException;
 import org.apache.ignite.internal.processors.cache.persistence.tree.io.CacheVersionIO;
 import org.apache.ignite.internal.processors.cache.persistence.tree.io.DataPageIO;
 import org.apache.ignite.internal.processors.cache.persistence.tree.io.DataPagePayload;
 import org.apache.ignite.internal.processors.cache.persistence.tree.io.PageIO;
 import org.apache.ignite.internal.processors.cache.version.GridCacheVersion;
+import org.apache.ignite.internal.processors.cacheobject.IgniteCacheObjectProcessor;
 import org.apache.ignite.internal.util.GridLongList;
 import org.apache.ignite.internal.util.GridUnsafe;
 import org.apache.ignite.internal.util.lang.IgniteThrowableFunction;
@@ -50,11 +51,7 @@ import org.jetbrains.annotations.Nullable;
 
 import static org.apache.ignite.internal.pagemem.PageIdUtils.itemId;
 import static org.apache.ignite.internal.pagemem.PageIdUtils.pageId;
-import static org.apache.ignite.internal.processors.cache.mvcc.MvccUtils.MVCC_COUNTER_NA;
-import static org.apache.ignite.internal.processors.cache.mvcc.MvccUtils.MVCC_CRD_COUNTER_NA;
-import static org.apache.ignite.internal.processors.cache.mvcc.MvccUtils.MVCC_OP_COUNTER_NA;
 import static org.apache.ignite.internal.processors.cache.persistence.CacheDataRowAdapter.RowData.KEY_ONLY;
-import static org.apache.ignite.internal.processors.cache.persistence.CacheDataRowAdapter.RowData.LINK_WITH_HEADER;
 import static org.apache.ignite.internal.processors.cache.persistence.tree.io.PageIO.T_DATA;
 import static org.apache.ignite.internal.util.GridUnsafe.wrapPointer;
 
@@ -62,6 +59,15 @@ import static org.apache.ignite.internal.util.GridUnsafe.wrapPointer;
  * Cache data row adapter.
  */
 public class CacheDataRowAdapter implements CacheDataRow {
+    /** Version is ready flag. */
+    protected static final byte FLAG_VER_READY = 0x01;
+
+    /** Store cache ID flag. */
+    protected static final byte FLAG_STORE_CACHE_ID = 0x02;
+
+    /** Allow null as value. */
+    protected static final byte FLAG_ALLOW_NULL_VAL = 0x04;
+
     /** */
     @GridToStringExclude
     protected long link;
@@ -72,7 +78,7 @@ public class CacheDataRowAdapter implements CacheDataRow {
 
     /** */
     @GridToStringInclude
-    protected CacheObject val;
+    @Nullable protected CacheObject val;
 
     /** */
     @GridToStringInclude
@@ -82,8 +88,8 @@ public class CacheDataRowAdapter implements CacheDataRow {
     @GridToStringInclude
     protected GridCacheVersion ver;
 
-    /** Whether version is ready. */
-    protected boolean verReady;
+    /** */
+    protected byte flags;
 
     /** */
     @GridToStringInclude
@@ -109,7 +115,7 @@ public class CacheDataRowAdapter implements CacheDataRow {
         this.ver = ver;
         this.expireTime = expireTime;
 
-        verReady = true;
+        flags = FLAG_VER_READY;
     }
 
     /**
@@ -162,6 +168,9 @@ public class CacheDataRowAdapter implements CacheDataRow {
         int grpId = grp != null ? grp.groupId() : 0;
         IoStatisticsHolder statHolder = grp != null ? grp.statisticsHolderData() : IoStatisticsHolderNoOp.INSTANCE;
 
+        if (readCacheId)
+            flags |= FLAG_STORE_CACHE_ID;
+
         doInitFromLink(link, sharedCtx, coctx, pageMem, grpId, statHolder, readCacheId, rowData, null, skipVer);
     }
 
@@ -191,6 +200,9 @@ public class CacheDataRowAdapter implements CacheDataRow {
         ByteBuffer buff = pageBuff;
         IncompleteObject<?> incomplete = null;
 
+        if (readCacheId)
+            flags |= FLAG_STORE_CACHE_ID;
+
         for (;;) {
             long pageAddr = GridUnsafe.bufferAddress(buff);
 
@@ -213,59 +225,6 @@ public class CacheDataRowAdapter implements CacheDataRow {
         }
 
         assert isReady() : "Entry must has the 'ready' state, when the init ends";
-    }
-
-    /**
-     * @param io Data page IO.
-     * @param pageAddr Data page address.
-     * @param itemId Row item Id.
-     * @param grp Cache group.
-     * @param sharedCtx Cache shared context.
-     * @param pageMem Page memory.
-     * @param rowData Required row data.
-     * @param skipVer Whether version read should be skipped.
-     * @throws IgniteCheckedException If failed.
-     */
-    public final void initFromDataPage(
-        DataPageIO io,
-        long pageAddr,
-        int itemId,
-        @Nullable CacheGroupContext grp,
-        GridCacheSharedContext<?, ?> sharedCtx,
-        PageMemory pageMem,
-        RowData rowData,
-        boolean skipVer
-    ) throws IgniteCheckedException {
-        // Group is null if try evict page, with persistence evictions should be disabled.
-        assert grp != null || pageMem instanceof PageMemoryNoStoreImpl;
-
-        CacheObjectContext coctx = grp != null ? grp.cacheObjectContext() : null;
-        boolean readCacheId = grp == null || grp.storeCacheIdInDataPage();
-        int grpId = grp != null ? grp.groupId() : 0;
-        IoStatisticsHolder statHolder = grp != null ? grp.statisticsHolderData() : IoStatisticsHolderNoOp.INSTANCE;
-
-        IncompleteObject<?> incomplete = readIncomplete(null, sharedCtx, coctx, pageMem.pageSize(),
-            pageMem.realPageSize(grpId), pageAddr, itemId, io, rowData, readCacheId, skipVer);
-
-        if (incomplete != null) {
-            // Initialize the remaining part of the large row from other pages.
-            long nextLink = incomplete.getNextLink();
-
-            if (nextLink != 0L) {
-                doInitFromLink(
-                    nextLink,
-                    sharedCtx,
-                    coctx,
-                    pageMem,
-                    grpId,
-                    statHolder,
-                    readCacheId,
-                    rowData,
-                    incomplete,
-                    skipVer
-                );
-            }
-        }
     }
 
     /**
@@ -296,58 +255,103 @@ public class CacheDataRowAdapter implements CacheDataRow {
         assert key == null : "key";
 
         long nextLink = link;
+        long pageId = pageId(link);
+        long page = 0L;
+        long pageAddr = 0L;
 
-        do {
-            final long pageId = pageId(nextLink);
-
+        try {
             try {
-                final long page = pageMem.acquirePage(grpId, pageId, statHolder);
+                page = pageMem.acquirePage(grpId, pageId, statHolder);
+                pageAddr = readLockFragmentPage(pageMem, grpId, pageId, page, link);
 
-                try {
-                    long pageAddr = pageMem.readLock(grpId, pageId, page); // Non-empty data page must not be recycled.
+                while (true) {
+                    DataPageIO io = DataPageIO.VERSIONS.forPage(pageAddr);
 
-                    assert pageAddr != 0L : nextLink;
+                    int itemId = itemId(nextLink);
+
+                    incomplete = readIncomplete(incomplete, sharedCtx, coctx, pageMem.pageSize(),
+                        pageMem.realPageSize(grpId), pageAddr, itemId, io, rowData, readCacheId, skipVer);
+
+                    if (incomplete == null || (rowData == KEY_ONLY && key != null))
+                        return;
+
+                    nextLink = incomplete.getNextLink();
+
+                    if (nextLink == 0)
+                        break;
+
+                    // Lock coupling: acquire the read lock on the next fragment page before releasing the current one.
+                    // In-place update of the fragmented row traverses fragments in the same order with the same lock
+                    // coupling (see AbstractFreeList#updateFragmentedRow), so it can't overtake this read and the row
+                    // is read either entirely old or entirely new.
+                    long nextPageId = pageId(nextLink);
+                    long nextPage = pageMem.acquirePage(grpId, nextPageId, statHolder);
+                    long nextPageAddr;
 
                     try {
-                        DataPageIO io = DataPageIO.VERSIONS.forPage(pageAddr);
+                        nextPageAddr = readLockFragmentPage(pageMem, grpId, nextPageId, nextPage, nextLink);
+                    }
+                    catch (Throwable e) {
+                        pageMem.releasePage(grpId, nextPageId, nextPage);
 
-                        int itemId = itemId(nextLink);
+                        throw e;
+                    }
 
-                        incomplete = readIncomplete(incomplete, sharedCtx, coctx, pageMem.pageSize(),
-                            pageMem.realPageSize(grpId), pageAddr, itemId, io, rowData, readCacheId, skipVer);
-
-                        if (incomplete == null || (rowData == KEY_ONLY && key != null))
-                            return;
-
-                        nextLink = incomplete.getNextLink();
+                    try {
+                        pageMem.readUnlock(grpId, pageId, page);
+                        pageMem.releasePage(grpId, pageId, page);
                     }
                     finally {
-                        pageMem.readUnlock(grpId, pageId, page);
+                        pageId = nextPageId;
+                        page = nextPage;
+                        pageAddr = nextPageAddr;
                     }
                 }
-                finally {
-                    pageMem.releasePage(grpId, pageId, page);
-                }
             }
-            catch (RuntimeException | AssertionError e) {
-                // Collect all pages from first link to pageId.
-                long[] pageIds;
+            finally {
+                if (pageAddr != 0L)
+                    pageMem.readUnlock(grpId, pageId, page);
 
-                try {
-                    pageIds = relatedPageIds(grpId, link, pageId, pageMem, statHolder);
-
-                }
-                catch (IgniteCheckedException e0) {
-                    // Ignore exception if failed to resolve related page ids.
-                    pageIds = new long[] {pageId};
-                }
-
-                throw new BPlusTreeRuntimeException(e, grpId, pageIds);
+                if (page != 0L)
+                    pageMem.releasePage(grpId, pageId, page);
             }
         }
-        while (nextLink != 0);
+        catch (RuntimeException | AssertionError e) {
+            // Collect all pages from first link to pageId.
+            long[] pageIds;
+
+            try {
+                pageIds = relatedPageIds(grpId, link, pageId, pageMem, statHolder);
+            }
+            catch (IgniteCheckedException e0) {
+                // Ignore exception if failed to resolve related page ids.
+                pageIds = new long[] {pageId};
+            }
+
+            throw new BPlusTreeRuntimeException(e, grpId, pageIds);
+        }
 
         assert isReady() : "ready";
+    }
+
+    /**
+     * Acquires the read lock on the fragment page of the row.
+     *
+     * @param pageMem Page memory.
+     * @param grpId Cache group ID.
+     * @param pageId Page ID.
+     * @param page Page pointer.
+     * @param link Fragment link (for diagnostics).
+     * @return Page address.
+     */
+    private static long readLockFragmentPage(PageMemory pageMem, int grpId, long pageId, long page, long link) {
+        long pageAddr = pageMem.readLock(grpId, pageId, page);
+
+        // Non-empty data page must not be recycled.
+        assert pageAddr != 0L : "Cannot lock page [link=" + U.hexLong(link) +
+            ", tag=" + PageIdUtils.tag(pageId) + ", pageLockState=[" + pageMem.pageLockStateInfo(page) + "]]";
+
+        return pageAddr;
     }
 
     /**
@@ -381,8 +385,6 @@ public class CacheDataRowAdapter implements CacheDataRow {
 
         long nextLink = data.nextLink();
 
-        int hdrLen = 0;
-
         if (incomplete == null) {
             if (nextLink == 0) {
                 // Fast path for a single page row.
@@ -390,18 +392,12 @@ public class CacheDataRowAdapter implements CacheDataRow {
 
                 return null;
             }
-
-            // Assume that row header is always located entirely on the very first page.
-            hdrLen = readHeader(sharedCtx, pageAddr, data.offset(), rowData);
-
-            if (rowData == LINK_WITH_HEADER)
-                return null;
         }
 
         ByteBuffer buf = wrapPointer(pageAddr, pageSize);
 
-        int off = data.offset() + hdrLen;
-        int payloadSize = data.payloadSize() - hdrLen;
+        int off = data.offset();
+        int payloadSize = data.payloadSize();
 
         buf.position(off);
         buf.limit(off + payloadSize);
@@ -414,20 +410,6 @@ public class CacheDataRowAdapter implements CacheDataRow {
             incomplete.setNextLink(nextLink);
 
         return incomplete;
-    }
-
-    /**
-     * Reads row header (i.e. MVCC info) which should be located on the very first page od data.
-     *
-     * @param sharedCtx Shared context.
-     * @param addr Address.
-     * @param off Offset
-     * @param rowData Required row data.
-     * @return Number of bytes read.
-     */
-    protected int readHeader(GridCacheSharedContext<?, ?> sharedCtx, long addr, int off, RowData rowData) {
-        // No-op.
-        return 0;
     }
 
     /**
@@ -471,7 +453,7 @@ public class CacheDataRowAdapter implements CacheDataRow {
 
         // Read key.
         if (key == null) {
-            incomplete = readIncompleteKey(coctx, buf, (IncompleteCacheObject)incomplete);
+            incomplete = readIncompleteKey(sharedCtx.kernalContext().cacheObjects(), coctx, buf, (IncompleteCacheObject)incomplete);
 
             if (key == null) {
                 assert incomplete != null;
@@ -497,7 +479,7 @@ public class CacheDataRowAdapter implements CacheDataRow {
 
         // Read value.
         if (val == null) {
-            incomplete = readIncompleteValue(coctx, buf, (IncompleteCacheObject)incomplete);
+            incomplete = readIncompleteValue(sharedCtx.kernalContext().cacheObjects(), coctx, buf, (IncompleteCacheObject)incomplete);
 
             if (val == null) {
                 assert incomplete != null;
@@ -508,7 +490,7 @@ public class CacheDataRowAdapter implements CacheDataRow {
         }
 
         // Read version.
-        if (!verReady) {
+        if ((flags & FLAG_VER_READY) == 0) {
             incomplete = readIncompleteVersion(buf, incomplete, skipVer);
 
             assert skipVer || ver != null || incomplete != null;
@@ -536,11 +518,6 @@ public class CacheDataRowAdapter implements CacheDataRow {
     ) throws IgniteCheckedException {
         int off = 0;
 
-        off += readHeader(sharedCtx, addr, off, rowData);
-
-        if (rowData == LINK_WITH_HEADER)
-            return;
-
         if (readCacheId) {
             cacheId = PageUtils.getInt(addr, off);
 
@@ -553,14 +530,14 @@ public class CacheDataRowAdapter implements CacheDataRow {
         int len = PageUtils.getInt(addr, off);
         off += 4;
 
-        if (rowData != RowData.NO_KEY && rowData != RowData.NO_KEY_WITH_HINTS) {
+        if (rowData != RowData.NO_KEY) {
             byte type = PageUtils.getByte(addr, off);
             off++;
 
             byte[] bytes = PageUtils.getBytes(addr, off, len);
             off += len;
 
-            key = coctx.kernalContext().cacheObjects().toKeyCacheObject(coctx, type, bytes);
+            key = sharedCtx.kernalContext().cacheObjects().toKeyCacheObject(coctx, type, bytes);
 
             if (rowData == RowData.KEY_ONLY)
                 return;
@@ -577,7 +554,7 @@ public class CacheDataRowAdapter implements CacheDataRow {
         byte[] bytes = PageUtils.getBytes(addr, off, len);
         off += len;
 
-        val = coctx.kernalContext().cacheObjects().toCacheObject(coctx, type, bytes);
+        val = sharedCtx.kernalContext().cacheObjects().toCacheObject(coctx, type, bytes);
 
         int verLen;
 
@@ -592,7 +569,7 @@ public class CacheDataRowAdapter implements CacheDataRow {
             verLen = CacheVersionIO.size(ver, false);
         }
 
-        verReady = true;
+        flags |= FLAG_VER_READY;
 
         off += verLen;
 
@@ -641,6 +618,7 @@ public class CacheDataRowAdapter implements CacheDataRow {
     }
 
     /**
+     * @param coProc Cache object processor.
      * @param coctx Cache object context.
      * @param buf Buffer.
      * @param incomplete Incomplete object.
@@ -648,11 +626,12 @@ public class CacheDataRowAdapter implements CacheDataRow {
      * @throws IgniteCheckedException If failed.
      */
     protected IncompleteCacheObject readIncompleteKey(
+        IgniteCacheObjectProcessor coProc,
         CacheObjectContext coctx,
         ByteBuffer buf,
         IncompleteCacheObject incomplete
     ) throws IgniteCheckedException {
-        incomplete = coctx.kernalContext().cacheObjects().toKeyCacheObject(coctx, buf, incomplete);
+        incomplete = coProc.toKeyCacheObject(coctx, buf, incomplete);
 
         if (incomplete.isReady()) {
             key = (KeyCacheObject)incomplete.object();
@@ -666,6 +645,7 @@ public class CacheDataRowAdapter implements CacheDataRow {
     }
 
     /**
+     * @param coProc Cache object processor.
      * @param coctx Cache object context.
      * @param buf Buffer.
      * @param incomplete Incomplete object.
@@ -673,11 +653,12 @@ public class CacheDataRowAdapter implements CacheDataRow {
      * @throws IgniteCheckedException If failed.
      */
     protected IncompleteCacheObject readIncompleteValue(
+        IgniteCacheObjectProcessor coProc,
         CacheObjectContext coctx,
         ByteBuffer buf,
         IncompleteCacheObject incomplete
     ) throws IgniteCheckedException {
-        incomplete = coctx.kernalContext().cacheObjects().toCacheObject(coctx, buf, incomplete);
+        incomplete = coProc.toCacheObject(coctx, buf, incomplete);
 
         if (incomplete.isReady()) {
             val = incomplete.object();
@@ -763,7 +744,7 @@ public class CacheDataRowAdapter implements CacheDataRow {
                     assert ver != null;
                 }
 
-                verReady = true;
+                flags |= FLAG_VER_READY;
 
                 return null;
             }
@@ -785,7 +766,7 @@ public class CacheDataRowAdapter implements CacheDataRow {
                 assert ver != null;
             }
 
-            verReady = true;
+            flags |= FLAG_VER_READY;
         }
 
         assert !buf.hasRemaining();
@@ -844,14 +825,14 @@ public class CacheDataRowAdapter implements CacheDataRow {
 
         pageIds.add(pageId);
 
-        return pageIds.array();
+        return pageIds.arrayCopy();
     }
 
     /**
      * @return {@code True} if entry is ready.
      */
     public boolean isReady() {
-        return verReady && val != null && key != null;
+        return ((flags & FLAG_VER_READY) != 0) && val != null && key != null;
     }
 
     /** {@inheritDoc} */
@@ -871,20 +852,25 @@ public class CacheDataRowAdapter implements CacheDataRow {
     }
 
     /** {@inheritDoc} */
+    @Override public boolean storeCacheId() {
+        return (flags & FLAG_STORE_CACHE_ID) != 0;
+    }
+
+    /** {@inheritDoc} */
     @Override public int cacheId() {
         return cacheId;
     }
 
     /** {@inheritDoc} */
     @Override public CacheObject value() {
-        assert val != null : "Value is not ready: " + this;
+        assert val != null || (flags & FLAG_ALLOW_NULL_VAL) != 0 : "Value is not ready: " + this;
 
         return val;
     }
 
     /** {@inheritDoc} */
     @Override public GridCacheVersion version() {
-        assert verReady : "Version is not ready: " + this;
+        assert (flags & FLAG_VER_READY) != 0 : "Version is not ready: " + this;
 
         return ver;
     }
@@ -916,56 +902,32 @@ public class CacheDataRowAdapter implements CacheDataRow {
 
     /** {@inheritDoc} */
     @Override public int size() throws IgniteCheckedException {
-        int len = key().valueBytesLength(null);
-
-        len += value().valueBytesLength(null) + CacheVersionIO.size(version(), false) + 8;
-
-        return len + (cacheId() != 0 ? 4 : 0);
+        return rowSize(key(), value(), CacheVersionIO.size(version(), false), null, storeCacheId());
     }
 
-    /** {@inheritDoc} */
-    @Override public int headerSize() {
-        return 0;
-    }
+    /**
+     * Computes the size a row with the given key and value occupies in page memory.
+     *
+     * @param key Row key.
+     * @param val Row value ({@code null} if unknown — under-reserves safely).
+     * @param verSize Serialized version size (see {@link CacheVersionIO#size(GridCacheVersion, boolean)}).
+     * @param coctx Cache object context to compute key/value bytes lengths.
+     * @param storeCacheId {@code True} if cache ID stored in the data page.
+     * @return Row size in bytes.
+     * @throws IgniteCheckedException If failed to compute key or value bytes length.
+     */
+    public static int rowSize(
+        KeyCacheObject key,
+        @Nullable CacheObject val,
+        int verSize,
+        CacheObjectValueContext coctx,
+        boolean storeCacheId
+    ) throws IgniteCheckedException {
+        int len = key.valueBytesLength(coctx);
 
-    /** {@inheritDoc} */
-    @Override public long mvccCoordinatorVersion() {
-        return MVCC_CRD_COUNTER_NA;
-    }
+        len += (val != null ? val.valueBytesLength(coctx) : 0) + verSize + 8;
 
-    /** {@inheritDoc} */
-    @Override public long mvccCounter() {
-        return MVCC_COUNTER_NA;
-    }
-
-    /** {@inheritDoc} */
-    @Override public int mvccOperationCounter() {
-        return MVCC_OP_COUNTER_NA;
-    }
-
-    /** {@inheritDoc} */
-    @Override public byte mvccTxState() {
-        return TxState.NA;
-    }
-
-    /** {@inheritDoc} */
-    @Override public long newMvccCoordinatorVersion() {
-        return MVCC_CRD_COUNTER_NA;
-    }
-
-    /** {@inheritDoc} */
-    @Override public long newMvccCounter() {
-        return MVCC_COUNTER_NA;
-    }
-
-    /** {@inheritDoc} */
-    @Override public int newMvccOperationCounter() {
-        return MVCC_OP_COUNTER_NA;
-    }
-
-    /** {@inheritDoc} */
-    @Override public byte newMvccTxState() {
-        return TxState.NA;
+        return len + (storeCacheId ? 4 : 0);
     }
 
     /**
@@ -979,19 +941,7 @@ public class CacheDataRowAdapter implements CacheDataRow {
         KEY_ONLY,
 
         /** */
-        NO_KEY,
-
-        /** */
-        LINK_ONLY,
-
-        /** */
-        LINK_WITH_HEADER,
-
-        /** Force instant hints actualization for rebalance (to avoid races with vacuum). */
-        FULL_WITH_HINTS,
-
-        /** Force instant hints actualization for update operation with history (to avoid races with vacuum). */
-        NO_KEY_WITH_HINTS
+        NO_KEY
     }
 
     /** {@inheritDoc} */

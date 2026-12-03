@@ -48,8 +48,6 @@ public class TestStorageUtils {
         boolean breakCntr,
         boolean breakData
     ) throws IgniteCheckedException {
-        assert !ctx.isLocal();
-
         int partId = ctx.affinity().partition(key);
         GridDhtLocalPartition locPart = ctx.topology().localPartition(partId);
 
@@ -82,8 +80,7 @@ public class TestStorageUtils {
                 dataEntry.value(),
                 dataEntry.writeVersion(),
                 dataEntry.expireTime(),
-                locPart,
-                null);
+                locPart);
 
             ctx.offheap().dataStore(locPart).updateInitialCounter(dataEntry.partitionCounter() - 1, 1);
         }

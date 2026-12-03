@@ -17,8 +17,8 @@
 
 package org.apache.ignite.internal.util.distributed;
 
-import java.io.Serializable;
 import java.util.UUID;
+import org.apache.ignite.internal.Order;
 import org.apache.ignite.internal.managers.discovery.DiscoCache;
 import org.apache.ignite.internal.managers.discovery.DiscoveryCustomMessage;
 import org.apache.ignite.internal.managers.discovery.GridDiscoveryManager;
@@ -26,6 +26,8 @@ import org.apache.ignite.internal.processors.affinity.AffinityTopologyVersion;
 import org.apache.ignite.internal.util.distributed.DistributedProcess.DistributedProcessType;
 import org.apache.ignite.internal.util.typedef.internal.S;
 import org.apache.ignite.lang.IgniteUuid;
+import org.apache.ignite.plugin.extensions.communication.Message;
+import org.apache.ignite.plugin.extensions.communication.MessageFactory;
 import org.jetbrains.annotations.Nullable;
 
 /**
@@ -36,46 +38,45 @@ import org.jetbrains.annotations.Nullable;
  * @see FullMessage
  * @see SingleNodeMessage
  */
-public class InitMessage<I extends Serializable> implements DiscoveryCustomMessage {
-    /** Serial version uid. */
-    private static final long serialVersionUID = 0L;
-
-    /** Custom message ID. */
-    private final IgniteUuid id = IgniteUuid.randomUuid();
-
+public class InitMessage<I extends Message> extends DiscoveryCustomMessage {
     /** Process id. */
-    private final UUID processId;
+    @Order(0)
+    public UUID procId;
 
     /** Process type. */
-    private final int type;
+    @Order(1)
+    public int type;
 
     /** Request. */
-    private final I req;
+    @Order(2)
+    public Message req;
+
+    /** Whether coordinator waits client nodes results. */
+    @Order(3)
+    public boolean waitClnRes;
+
+    /** Default constructor for {@link MessageFactory}. */
+    public InitMessage() {
+        // No-op.
+    }
 
     /**
-     * @param processId Process id.
+     * @param procId Process id.
      * @param type Process type.
      * @param req Request.
      */
-    public InitMessage(UUID processId, DistributedProcessType type, I req) {
-        this.processId = processId;
+    public InitMessage(UUID procId, DistributedProcessType type, I req, boolean waitClnRes) {
+        super(IgniteUuid.randomUuid());
+
+        this.procId = procId;
         this.type = type.ordinal();
         this.req = req;
-    }
-
-    /** {@inheritDoc} */
-    @Override public IgniteUuid id() {
-        return id;
+        this.waitClnRes = waitClnRes;
     }
 
     /** {@inheritDoc} */
     @Nullable @Override public DiscoveryCustomMessage ackMessage() {
         return null;
-    }
-
-    /** {@inheritDoc} */
-    @Override public boolean isMutable() {
-        return false;
     }
 
     /** {@inheritDoc} */
@@ -86,7 +87,7 @@ public class InitMessage<I extends Serializable> implements DiscoveryCustomMessa
 
     /** @return Process id. */
     public UUID processId() {
-        return processId;
+        return procId;
     }
 
     /** @return Process type. */
@@ -96,7 +97,12 @@ public class InitMessage<I extends Serializable> implements DiscoveryCustomMessa
 
     /** @return Request. */
     public I request() {
-        return req;
+        return (I)req;
+    }
+
+    /** @return Whether coordinator waits client nodes results. */
+    public boolean waitClientResults() {
+        return waitClnRes;
     }
 
     /** {@inheritDoc} */

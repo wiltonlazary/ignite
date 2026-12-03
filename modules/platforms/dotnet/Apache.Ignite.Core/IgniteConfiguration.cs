@@ -49,7 +49,6 @@ namespace Apache.Ignite.Core
     using Apache.Ignite.Core.Impl.Ssl;
     using Apache.Ignite.Core.Lifecycle;
     using Apache.Ignite.Core.Log;
-    using Apache.Ignite.Core.PersistentStore;
     using Apache.Ignite.Core.Plugin;
     using Apache.Ignite.Core.Ssl;
     using Apache.Ignite.Core.Transactions;
@@ -153,9 +152,6 @@ namespace Apache.Ignite.Core
         private TimeSpan? _networkTimeout;
 
         /** */
-        private bool? _isDaemon;
-
-        /** */
         private bool? _javaPeerClassLoadingEnabled;
 
         /** */
@@ -209,12 +205,6 @@ namespace Apache.Ignite.Core
         /** Map from user-defined listener to it's id. */
         private Dictionary<object, int> _localEventListenerIds;
 
-        /** MVCC vacuum frequency. */
-        private long? _mvccVacuumFreq;
-
-        /** MVCC vacuum thread count. */
-        private int? _mvccVacuumThreadCnt;
-
         /** SQL query history size. */
         private int? _sqlQueryHistorySize;
 
@@ -248,16 +238,6 @@ namespace Apache.Ignite.Core
         /// Default value for <see cref="AuthenticationEnabled"/> property.
         /// </summary>
         public const bool DefaultAuthenticationEnabled = false;
-
-        /// <summary>
-        /// Default value for <see cref="MvccVacuumFrequency"/> property.
-        /// </summary>
-        public const long DefaultMvccVacuumFrequency = 5000;
-
-        /// <summary>
-        /// Default value for <see cref="MvccVacuumThreadCount"/> property.
-        /// </summary>
-        public const int DefaultMvccVacuumThreadCount = 2;
 
         /// <summary>
         /// Default value for <see cref="SqlQueryHistorySize"/> property.
@@ -334,14 +314,11 @@ namespace Apache.Ignite.Core
             writer.WriteTimeSpanAsLongNullable(_networkTimeout);
             writer.WriteString(WorkDirectory);
             writer.WriteString(Localhost);
-            writer.WriteBooleanNullable(_isDaemon);
             writer.WriteTimeSpanAsLongNullable(_failureDetectionTimeout);
             writer.WriteTimeSpanAsLongNullable(_clientFailureDetectionTimeout);
             writer.WriteTimeSpanAsLongNullable(_longQueryWarningTimeout);
             writer.WriteBooleanNullable(_isActiveOnStart);
             writer.WriteBooleanNullable(_authenticationEnabled);
-            writer.WriteLongNullable(_mvccVacuumFreq);
-            writer.WriteIntNullable(_mvccVacuumThreadCnt);
             writer.WriteTimeSpanAsLongNullable(_sysWorkerBlockedTimeout);
             writer.WriteIntNullable(_sqlQueryHistorySize);
             writer.WriteBooleanNullable(_javaPeerClassLoadingEnabled);
@@ -492,7 +469,6 @@ namespace Apache.Ignite.Core
                 writer.WriteLong((long) TransactionConfiguration.DefaultTimeout.TotalMilliseconds);
                 writer.WriteInt((int) TransactionConfiguration.PessimisticTransactionLogLinger.TotalMilliseconds);
                 writer.WriteLong((long) TransactionConfiguration.DefaultTimeoutOnPartitionMapExchange.TotalMilliseconds);
-                writer.WriteLong((long) TransactionConfiguration.DeadlockTimeout.TotalMilliseconds);
             }
             else
                 writer.WriteBoolean(false);
@@ -523,18 +499,6 @@ namespace Apache.Ignite.Core
                 memEventStorage.Write(writer);
             }
 
-#pragma warning disable 618  // Obsolete
-            if (MemoryConfiguration != null)
-            {
-                writer.WriteBoolean(true);
-                MemoryConfiguration.Write(writer);
-            }
-            else
-            {
-                writer.WriteBoolean(false);
-            }
-#pragma warning restore 618
-
             // SQL connector.
 #pragma warning disable 618  // Obsolete
             if (SqlConnectorConfiguration != null)
@@ -560,19 +524,6 @@ namespace Apache.Ignite.Core
             }
 
             writer.WriteBoolean(ClientConnectorConfigurationEnabled);
-
-            // Persistence.
-#pragma warning disable 618  // Obsolete
-            if (PersistentStoreConfiguration != null)
-            {
-                writer.WriteBoolean(true);
-                PersistentStoreConfiguration.Write(writer);
-            }
-            else
-            {
-                writer.WriteBoolean(false);
-            }
-#pragma warning restore 618
 
             // Data storage.
             if (DataStorageConfiguration != null)
@@ -740,14 +691,11 @@ namespace Apache.Ignite.Core
             _networkTimeout = r.ReadTimeSpanNullable();
             WorkDirectory = r.ReadString();
             Localhost = r.ReadString();
-            _isDaemon = r.ReadBooleanNullable();
             _failureDetectionTimeout = r.ReadTimeSpanNullable();
             _clientFailureDetectionTimeout = r.ReadTimeSpanNullable();
             _longQueryWarningTimeout = r.ReadTimeSpanNullable();
             _isActiveOnStart = r.ReadBooleanNullable();
             _authenticationEnabled = r.ReadBooleanNullable();
-            _mvccVacuumFreq = r.ReadLongNullable();
-            _mvccVacuumThreadCnt = r.ReadIntNullable();
             _sysWorkerBlockedTimeout = r.ReadTimeSpanNullable();
             _sqlQueryHistorySize = r.ReadIntNullable();
             _javaPeerClassLoadingEnabled = r.ReadBooleanNullable();
@@ -830,7 +778,6 @@ namespace Apache.Ignite.Core
                     DefaultTimeout = TimeSpan.FromMilliseconds(r.ReadLong()),
                     PessimisticTransactionLogLinger = TimeSpan.FromMilliseconds(r.ReadInt()),
                     DefaultTimeoutOnPartitionMapExchange = TimeSpan.FromMilliseconds(r.ReadLong()),
-                    DeadlockTimeout = TimeSpan.FromMilliseconds(r.ReadLong())
                 };
             }
 
@@ -844,13 +791,6 @@ namespace Apache.Ignite.Core
                 case 2:
                     EventStorageSpi = MemoryEventStorageSpi.Read(r);
                     break;
-            }
-
-            if (r.ReadBoolean())
-            {
-#pragma warning disable 618  // Obsolete
-                MemoryConfiguration = new MemoryConfiguration(r);
-#pragma warning restore 618  // Obsolete
             }
 
             // SQL.
@@ -868,14 +808,6 @@ namespace Apache.Ignite.Core
             }
 
             ClientConnectorConfigurationEnabled = r.ReadBoolean();
-
-            // Persistence.
-            if (r.ReadBoolean())
-            {
-#pragma warning disable 618 // Obsolete
-                PersistentStoreConfiguration = new PersistentStoreConfiguration(r);
-#pragma warning restore 618
-            }
 
             // Data storage.
             if (r.ReadBoolean())
@@ -1298,22 +1230,6 @@ namespace Apache.Ignite.Core
         public string Localhost { get; set; }
 
         /// <summary>
-        /// Gets or sets a value indicating whether this node should be a daemon node.
-        /// <para />
-        /// Daemon nodes are the usual grid nodes that participate in topology but not visible on the main APIs,
-        /// i.e. they are not part of any cluster groups.
-        /// <para />
-        /// Daemon nodes are used primarily for management and monitoring functionality that is built on Ignite
-        /// and needs to participate in the topology, but also needs to be excluded from the "normal" topology,
-        /// so that it won't participate in the task execution or in-memory data grid storage.
-        /// </summary>
-        public bool IsDaemon
-        {
-            get { return _isDaemon ?? default(bool); }
-            set { _isDaemon = value; }
-        }
-
-        /// <summary>
         /// Gets or sets the user attributes for this node.
         /// <para />
         /// These attributes can be retrieved later via <see cref="IBaselineNode.Attributes"/>.
@@ -1460,15 +1376,6 @@ namespace Apache.Ignite.Core
         public IEventStorageSpi EventStorageSpi { get; set; }
 
         /// <summary>
-        /// Gets or sets the page memory configuration.
-        /// <see cref="MemoryConfiguration"/> for more details.
-        /// <para />
-        /// Obsolete, use <see cref="DataStorageConfiguration"/>.
-        /// </summary>
-        [Obsolete("Use DataStorageConfiguration.")]
-        public MemoryConfiguration MemoryConfiguration { get; set; }
-
-        /// <summary>
         /// Gets or sets the data storage configuration.
         /// </summary>
         public DataStorageConfiguration DataStorageConfiguration { get; set; }
@@ -1608,14 +1515,6 @@ namespace Apache.Ignite.Core
         }
 
         /// <summary>
-        /// Gets or sets the persistent store configuration.
-        /// <para />
-        /// Obsolete, use <see cref="DataStorageConfiguration"/>.
-        /// </summary>
-        [Obsolete("Use DataStorageConfiguration.")]
-        public PersistentStoreConfiguration PersistentStoreConfiguration { get; set; }
-
-        /// <summary>
         /// Gets or sets a value indicating whether grid should be active on start.
         /// See also <see cref="ICluster.IsActive"/> and <see cref="ICluster.SetActive"/>.
         /// <para />
@@ -1658,32 +1557,6 @@ namespace Apache.Ignite.Core
         {
             get { return _authenticationEnabled ?? DefaultAuthenticationEnabled; }
             set { _authenticationEnabled = value; }
-        }
-
-        /// <summary>
-        /// This is an experimental feature. Transactional SQL is currently in a beta status.
-        /// <para/>
-        /// Time interval between MVCC vacuum runs in milliseconds.
-        /// </summary>
-        [DefaultValue(DefaultMvccVacuumFrequency)]
-        [IgniteExperimentalAttribute]
-        public long MvccVacuumFrequency
-        {
-            get { return _mvccVacuumFreq ?? DefaultMvccVacuumFrequency; }
-            set { _mvccVacuumFreq = value; }
-        }
-
-        /// <summary>
-        /// This is an experimental feature. Transactional SQL is currently in a beta status.
-        /// <para/>
-        /// Number of MVCC vacuum threads.
-        /// </summary>
-        [DefaultValue(DefaultMvccVacuumThreadCount)]
-        [IgniteExperimentalAttribute]
-        public int MvccVacuumThreadCount
-        {
-            get { return _mvccVacuumThreadCnt ?? DefaultMvccVacuumThreadCount; }
-            set { _mvccVacuumThreadCnt = value; }
         }
 
         /// <summary>

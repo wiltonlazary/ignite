@@ -22,8 +22,6 @@ import org.apache.ignite.internal.util.future.GridEmbeddedFutureSelfTest;
 import org.apache.ignite.internal.util.future.GridFutureAdapterSelfTest;
 import org.apache.ignite.internal.util.future.IgniteCacheFutureImplTest;
 import org.apache.ignite.internal.util.future.IgniteFutureImplTest;
-import org.apache.ignite.internal.util.future.nio.GridNioEmbeddedFutureSelfTest;
-import org.apache.ignite.internal.util.future.nio.GridNioFutureSelfTest;
 import org.apache.ignite.lang.GridByteArrayListSelfTest;
 import org.apache.ignite.lang.GridMetadataAwareAdapterSelfTest;
 import org.apache.ignite.lang.GridSetWrapperSelfTest;
@@ -35,8 +33,6 @@ import org.apache.ignite.lang.utils.GridBoundedConcurrentOrderedMapSelfTest;
 import org.apache.ignite.lang.utils.GridBoundedPriorityQueueSelfTest;
 import org.apache.ignite.lang.utils.GridCircularBufferSelfTest;
 import org.apache.ignite.lang.utils.GridConcurrentLinkedHashMapSelfTest;
-import org.apache.ignite.lang.utils.GridConcurrentWeakHashSetSelfTest;
-import org.apache.ignite.lang.utils.GridConsistentHashSelfTest;
 import org.apache.ignite.lang.utils.GridLeanIdentitySetSelfTest;
 import org.apache.ignite.lang.utils.GridLeanMapSelfTest;
 import org.apache.ignite.lang.utils.GridListSetSelfTest;
@@ -60,7 +56,6 @@ import org.junit.runners.Suite;
     GridLeanIdentitySetSelfTest.class,
     GridListSetSelfTest.class,
     GridSetWrapperSelfTest.class,
-    GridConcurrentWeakHashSetSelfTest.class,
     GridMetadataAwareAdapterSelfTest.class,
     GridSetWrapperSelfTest.class,
     IgniteUuidSelfTest.class,
@@ -76,8 +71,6 @@ import org.junit.runners.Suite;
     GridFutureAdapterSelfTest.class,
     GridCompoundFutureSelfTest.class,
     GridEmbeddedFutureSelfTest.class,
-    GridNioFutureSelfTest.class,
-    GridNioEmbeddedFutureSelfTest.class,
 
     IgniteFutureImplTest.class,
     IgniteCacheFutureImplTest.class,
@@ -85,9 +78,6 @@ import org.junit.runners.Suite;
     IgniteOffheapReadWriteLockSelfTest.class,
 
     GridTestLog4jLoggerSelfTest.class,
-
-    // Consistent hash tests.
-    GridConsistentHashSelfTest.class,
 })
 public class IgniteLangSelfTestSuite {
 }

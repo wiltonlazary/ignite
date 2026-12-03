@@ -17,14 +17,13 @@
 
 package org.apache.ignite.internal.util.distributed;
 
-import java.io.Serializable;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BiFunction;
-import java.util.function.Function;
 import org.apache.ignite.IgniteCheckedException;
 import org.apache.ignite.IgniteLogger;
 import org.apache.ignite.cluster.ClusterNode;
@@ -41,12 +40,15 @@ import org.apache.ignite.internal.util.future.GridFutureAdapter;
 import org.apache.ignite.internal.util.typedef.CI3;
 import org.apache.ignite.internal.util.typedef.F;
 import org.apache.ignite.internal.util.typedef.internal.U;
+import org.apache.ignite.plugin.extensions.communication.Message;
+import org.apache.ignite.spi.discovery.IgniteDiscoveryThread;
 import org.jetbrains.annotations.Nullable;
 
 import static org.apache.ignite.events.EventType.EVT_NODE_FAILED;
 import static org.apache.ignite.events.EventType.EVT_NODE_LEFT;
 import static org.apache.ignite.failure.FailureType.CRITICAL_ERROR;
 import static org.apache.ignite.internal.managers.communication.GridIoPolicy.SYSTEM_POOL;
+import static org.apache.ignite.internal.util.lang.ClusterNodeFunc.node2id;
 
 /**
  * Distributed process is a cluster-wide process that accumulates single nodes results to finish itself.
@@ -61,18 +63,23 @@ import static org.apache.ignite.internal.managers.communication.GridIoPolicy.SYS
  * </ol>
  * <p>
  * Several processes of one type can be started at the same time.
+ * <p>
+ * Processes can be chained: the finish closure starts the next process via {@link #startByCoordinator(UUID, Message)}.
  *
  * @param <I> Request type.
  * @param <R> Result type.
  * @see InitMessage
  * @see FullMessage
  */
-public class DistributedProcess<I extends Serializable, R extends Serializable> {
+public class DistributedProcess<I extends Message, R extends Message> {
     /** Process type. */
     private final DistributedProcessType type;
 
     /** Active processes. */
     private final ConcurrentHashMap<UUID, Process> processes = new ConcurrentHashMap<>(1);
+
+    /** Start requests to run when the local node becomes the coordinator, see {@link #startByCoordinator}. */
+    private final ConcurrentHashMap<UUID, Runnable> pendingStartRequests = new ConcurrentHashMap<>(1);
 
     /** Synchronization mutex for coordinator initializing and the remaining collection operations. */
     private final Object mux = new Object();
@@ -95,10 +102,10 @@ public class DistributedProcess<I extends Serializable, R extends Serializable> 
     public DistributedProcess(
         GridKernalContext ctx,
         DistributedProcessType type,
-        Function<I, IgniteInternalFuture<R>> exec,
-        CI3<UUID, Map<UUID, R>, Map<UUID, Exception>> finish
+        BiFunction<UUID, I, IgniteInternalFuture<R>> exec,
+        CI3<UUID, Map<UUID, R>, Map<UUID, Throwable>> finish
     ) {
-        this(ctx, type, exec, finish, (id, req) -> new InitMessage<>(id, type, req));
+        this(ctx, type, exec, finish, (id, req) -> new InitMessage<>(id, type, req, false));
     }
 
     /**
@@ -111,8 +118,8 @@ public class DistributedProcess<I extends Serializable, R extends Serializable> 
     public DistributedProcess(
         GridKernalContext ctx,
         DistributedProcessType type,
-        Function<I, IgniteInternalFuture<R>> exec,
-        CI3<UUID, Map<UUID, R>, Map<UUID, Exception>> finish,
+        BiFunction<UUID, I, IgniteInternalFuture<R>> exec,
+        CI3<UUID, Map<UUID, R>, Map<UUID, Throwable>> finish,
         BiFunction<UUID, I, ? extends InitMessage<I>> initMsgFactory
     ) {
         this.ctx = ctx;
@@ -124,6 +131,8 @@ public class DistributedProcess<I extends Serializable, R extends Serializable> 
         ctx.discovery().setCustomEventListener(InitMessage.class, (topVer, snd, msg) -> {
             if (msg.type() != type.ordinal())
                 return;
+
+            pendingStartRequests.remove(msg.processId());
 
             Process p = processes.computeIfAbsent(msg.processId(), id -> new Process(msg.processId()));
 
@@ -142,26 +151,37 @@ public class DistributedProcess<I extends Serializable, R extends Serializable> 
             }
 
             p.crdId = crd.id();
+            p.waitClnRes = msg.waitClientResults();
 
             if (crd.isLocal())
                 initCoordinator(p, topVer);
 
-            IgniteInternalFuture<R> fut = exec.apply((I)msg.request());
+            try {
+                IgniteInternalFuture<R> fut = exec.apply(msg.processId(), (I)msg.request());
 
-            fut.listen(f -> {
-                if (f.error() != null)
-                    p.resFut.onDone(f.error());
-                else
-                    p.resFut.onDone(f.result());
+                fut.listen(() -> {
+                    if (fut.error() != null)
+                        p.resFut.onDone(fut.error());
+                    else
+                        p.resFut.onDone(fut.result());
 
-                if (!ctx.clientNode()) {
-                    assert crd != null;
+                    if (!ctx.clientNode() || p.waitClnRes) {
+                        assert crd != null;
 
+                        sendSingleMessage(p);
+                    }
+                });
+
+                p.initFut.onDone();
+            }
+            catch (Throwable err) {
+                U.error(log, "Failed to handle InitMessage [id=" + p.id + ']', err);
+
+                p.resFut.onDone(err);
+
+                if (!ctx.clientNode())
                     sendSingleMessage(p);
-                }
-            });
-
-            p.initFut.onDone();
+            }
         });
 
         ctx.discovery().setCustomEventListener(FullMessage.class, (topVer, snd, msg0) -> {
@@ -180,9 +200,15 @@ public class DistributedProcess<I extends Serializable, R extends Serializable> 
                 return;
             }
 
-            finish.apply(p.id, msg.result(), msg.error());
-
-            processes.remove(msg.processId());
+            try {
+                finish.apply(p.id, msg.result(), msg.error());
+            }
+            catch (Throwable err) {
+                U.error(log, "Failed to handle FullMessage [id=" + p.id + ']', err);
+            }
+            finally {
+                processes.remove(msg.processId());
+            }
         });
 
         ctx.io().addMessageListener(GridTopic.TOPIC_DISTRIBUTED_PROCESS, (nodeId, msg0, plc) -> {
@@ -197,9 +223,11 @@ public class DistributedProcess<I extends Serializable, R extends Serializable> 
         ctx.event().addDiscoveryEventListener((evt, discoCache) -> {
             UUID leftNodeId = evt.eventNode().id();
 
+            startPendingRequests();
+
             for (Process p : processes.values()) {
-                p.initFut.listen(fut -> {
-                    if (F.eq(leftNodeId, p.crdId)) {
+                p.initFut.listen(() -> {
+                    if (Objects.equals(leftNodeId, p.crdId)) {
                         ClusterNode crd = coordinator();
 
                         if (crd == null) {
@@ -213,24 +241,19 @@ public class DistributedProcess<I extends Serializable, R extends Serializable> 
                         if (crd.isLocal())
                             initCoordinator(p, discoCache.version());
 
-                        if (!ctx.clientNode())
-                            p.resFut.listen(f -> sendSingleMessage(p));
+                        if (!ctx.clientNode() || p.waitClnRes)
+                            p.resFut.listen(() -> sendSingleMessage(p));
                     }
-                    else if (F.eq(ctx.localNodeId(), p.crdId)) {
-                        boolean rmvd, isEmpty;
+                    else if (Objects.equals(ctx.localNodeId(), p.crdId)) {
+                        boolean isEmpty = false;
 
                         synchronized (mux) {
-                            rmvd = p.remaining.remove(leftNodeId);
-
-                            isEmpty = p.remaining.isEmpty();
+                            if (p.remaining.remove(leftNodeId))
+                                isEmpty = p.remaining.isEmpty();
                         }
 
-                        if (rmvd) {
-                            assert !p.singleMsgs.containsKey(leftNodeId);
-
-                            if (isEmpty)
-                                finishProcess(p);
-                        }
+                        if (isEmpty)
+                            finishProcess(p);
                     }
                 });
             }
@@ -253,6 +276,50 @@ public class DistributedProcess<I extends Serializable, R extends Serializable> 
     }
 
     /**
+     * Starts the process by the coordinator: it sends the initial request, and if it leaves before the request is
+     * delivered, the next coordinator sends it. Must be called on every server node while handling the same discovery
+     * event, e.g. from the finish closure of the previous process, so that the call precedes the initial request
+     * delivery.
+     *
+     * @param id Process id.
+     * @param req Initial request.
+     */
+    public void startByCoordinator(UUID id, I req) {
+        if (ctx.clientNode())
+            return;
+
+        assert Thread.currentThread() instanceof IgniteDiscoveryThread : "Must be called from the discovery thread";
+
+        ClusterNode crd = coordinator();
+
+        if (crd == null)
+            return;
+
+        if (crd.isLocal())
+            start(id, req);
+        else
+            pendingStartRequests.put(id, () -> start(id, req));
+    }
+
+    /** Runs the pending start requests if the local node has become the coordinator. */
+    private void startPendingRequests() {
+        if (pendingStartRequests.isEmpty())
+            return;
+
+        ClusterNode crd = coordinator();
+
+        if (crd == null || !crd.isLocal())
+            return;
+
+        for (UUID id : pendingStartRequests.keySet()) {
+            Runnable start = pendingStartRequests.remove(id);
+
+            if (start != null)
+                start.run();
+        }
+    }
+
+    /**
      * Initiates process coordinator.
      *
      * @param p Process.
@@ -265,7 +332,8 @@ public class DistributedProcess<I extends Serializable, R extends Serializable> 
 
             assert p.remaining.isEmpty();
 
-            p.remaining.addAll(F.viewReadOnly(ctx.discovery().serverNodes(topVer), F.node2id()));
+            p.remaining.addAll(F.viewReadOnly(
+                p.waitClnRes ? ctx.discovery().nodes(topVer) : ctx.discovery().serverNodes(topVer), node2id()));
 
             p.initCrdFut.onDone();
         }
@@ -279,12 +347,11 @@ public class DistributedProcess<I extends Serializable, R extends Serializable> 
     private void sendSingleMessage(Process p) {
         assert p.resFut.isDone();
 
-        SingleNodeMessage<R> singleMsg = new SingleNodeMessage<>(p.id, type, p.resFut.result(),
-            (Exception)p.resFut.error());
+        SingleNodeMessage<R> singleMsg = new SingleNodeMessage<>(p.id, type, p.resFut.result(), p.resFut.error());
 
         UUID crdId = p.crdId;
 
-        if (F.eq(ctx.localNodeId(), crdId))
+        if (Objects.equals(ctx.localNodeId(), crdId))
             onSingleNodeMessageReceived(singleMsg, crdId);
         else {
             try {
@@ -315,21 +382,18 @@ public class DistributedProcess<I extends Serializable, R extends Serializable> 
     private void onSingleNodeMessageReceived(SingleNodeMessage<R> msg, UUID nodeId) {
         Process p = processes.computeIfAbsent(msg.processId(), id -> new Process(msg.processId()));
 
-        p.initCrdFut.listen(f -> {
-            boolean rmvd, isEmpty;
+        p.initCrdFut.listen(() -> {
+            boolean isEmpty;
 
             synchronized (mux) {
-                rmvd = p.remaining.remove(nodeId);
+                if (p.remaining.remove(nodeId))
+                    p.singleMsgs.put(nodeId, msg);
 
                 isEmpty = p.remaining.isEmpty();
             }
 
-            if (rmvd) {
-                p.singleMsgs.put(nodeId, msg);
-
-                if (isEmpty)
-                    finishProcess(p);
-            }
+            if (isEmpty)
+                finishProcess(p);
         });
     }
 
@@ -341,7 +405,7 @@ public class DistributedProcess<I extends Serializable, R extends Serializable> 
     private void finishProcess(Process p) {
         HashMap<UUID, R> res = new HashMap<>();
 
-        HashMap<UUID, Exception> err = new HashMap<>();
+        HashMap<UUID, Throwable> err = new HashMap<>();
 
         p.singleMsgs.forEach((uuid, msg) -> {
             if (msg.hasError())
@@ -363,6 +427,7 @@ public class DistributedProcess<I extends Serializable, R extends Serializable> 
     /** Handles case when all server nodes have left the grid. */
     private void onAllServersLeft() {
         processes.clear();
+        pendingStartRequests.clear();
     }
 
     /** @return Cluster coordinator, {@code null} if failed to determine. */
@@ -386,6 +451,9 @@ public class DistributedProcess<I extends Serializable, R extends Serializable> 
 
         /** Remaining nodes ids to received single nodes result. */
         private final Set<UUID> remaining = new GridConcurrentHashSet<>();
+
+        /** If {@code true} it waits client nodes results, otherwise only server nodes results are awaited. */
+        private volatile boolean waitClnRes;
 
         /** Future for a local action result. */
         private final GridFutureAdapter<R> resFut = new GridFutureAdapter<>();
@@ -453,13 +521,63 @@ public class DistributedProcess<I extends Serializable, R extends Serializable> 
         RESTORE_CACHE_GROUP_SNAPSHOT_PREPARE,
 
         /**
+         * Cache group restore preload phase.
+         */
+        RESTORE_CACHE_GROUP_SNAPSHOT_PRELOAD,
+
+        /**
          * Cache group restore cache start phase.
          */
         RESTORE_CACHE_GROUP_SNAPSHOT_START,
 
         /**
+         * Cache group restore cache stop phase.
+         */
+        RESTORE_CACHE_GROUP_SNAPSHOT_STOP,
+
+        /**
          * Cache group restore rollback phase.
          */
-        RESTORE_CACHE_GROUP_SNAPSHOT_ROLLBACK
+        RESTORE_CACHE_GROUP_SNAPSHOT_ROLLBACK,
+
+        /**
+         * Incremental snapshot restore start phase.
+         */
+        RESTORE_INCREMENTAL_SNAPSHOT_START,
+
+        /**
+         * Snapshot metadatas check.
+         */
+        CHECK_SNAPSHOT_METAS,
+
+        /**
+         * Snapshot partitions validation.
+         */
+        CHECK_SNAPSHOT_PARTS,
+
+        /**
+         * Cluster version Rolling Upgrade enable process.
+         */
+        RU_ENABLE,
+
+        /**
+         * Cluster version finalization prepare phase.
+         */
+        RU_PREPARE_VERSION_FINALIZATION,
+
+        /**
+         * Cluster version finalization complete phase.
+         */
+        RU_COMPLETE_VERSION_FINALIZATION,
+
+        /**
+         * Cluster version finalization abort process.
+         */
+        RU_ABORT_VERSION_FINALIZATION,
+
+        /**
+         * Delete snapshot procedure.
+         */
+        DELETE_SNAPSHOT
     }
 }

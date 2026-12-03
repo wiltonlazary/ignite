@@ -49,6 +49,7 @@ import static org.apache.ignite.internal.processors.localtask.DurableBackgroundT
 import static org.apache.ignite.testframework.GridTestUtils.assertThrows;
 import static org.apache.ignite.testframework.GridTestUtils.getFieldValue;
 import static org.apache.ignite.testframework.GridTestUtils.runAsync;
+import static org.apache.ignite.testframework.GridTestUtils.waitForCondition;
 
 /**
  * Class for testing the {@link DurableBackgroundTasksProcessor}.
@@ -143,6 +144,40 @@ public class DurableBackgroundTasksProcessorSelfTest extends GridCommonAbstractT
         t.taskFut.onDone(complete(null));
 
         execAsyncFut.get(getTestTimeout());
+    }
+
+    /**
+     * Check that the task can be started on the node if it joined after the cluster activation.
+     *
+     * @throws Exception If failed.
+     */
+    @Test
+    public void testTaskStartOnNodeJoinedAfterActivation() throws Exception {
+        IgniteEx n = startGrid(0);
+        startGrid(1);
+
+        n.cluster().state(ACTIVE);
+
+        stopGrid(1);
+        n = startGrid(1);
+
+        SimpleTask t = new SimpleTask("t");
+        execAsync(n, t, true);
+
+        t.onExecFut.get(getTestTimeout());
+        checkStateAndMetaStorage(n, t, STARTED, true, false);
+
+        stopGrid(1);
+        n = startGrid(1);
+
+        checkStateAndMetaStorage(n, t, STARTED, true, false);
+
+        n.cluster().state(INACTIVE);
+
+        stopGrid(1);
+        n = startGrid(1);
+
+        checkStateAndMetaStorage(n, t, INIT, true, false);
     }
 
     /**
@@ -311,7 +346,10 @@ public class DurableBackgroundTasksProcessorSelfTest extends GridCommonAbstractT
 
         n = startGrid(0);
 
-        assertEquals(3, tasks(n).size());
+        int tasks = tasks(n).size();
+
+        assertTrue("Expected 3 tasks after restore, or 2 if completed converted task was already cleaned by checkpoint",
+            tasks == 2 || tasks == 3);
 
         checkStateAndMetaStorage(n, t0, COMPLETED, true, true, false);
         checkStateAndMetaStorage(n, t1, INIT, true, false, false);
@@ -501,7 +539,7 @@ public class DurableBackgroundTasksProcessorSelfTest extends GridCommonAbstractT
         if (expState == null)
             assertNull(taskState);
         else {
-            assertEquals(expState, taskState.state());
+            assertTrue(waitForCondition(() -> expState == taskState.state(), 1_000));
             assertEquals(expSaved, taskState.saved());
             assertEquals(expDone, taskState.outFuture().isDone());
 

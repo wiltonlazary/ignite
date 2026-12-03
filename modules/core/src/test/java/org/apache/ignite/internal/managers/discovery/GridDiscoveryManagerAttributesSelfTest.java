@@ -22,24 +22,19 @@ import org.apache.ignite.IgniteCheckedException;
 import org.apache.ignite.configuration.DeploymentMode;
 import org.apache.ignite.configuration.IgniteConfiguration;
 import org.apache.ignite.internal.IgniteEx;
-import org.apache.ignite.internal.binary.BinaryMarshaller;
-import org.apache.ignite.internal.marshaller.optimized.OptimizedMarshaller;
-import org.apache.ignite.spi.discovery.TestReconnectSecurityPluginProvider;
-import org.apache.ignite.spi.discovery.tcp.TcpDiscoverySpi;
+import org.apache.ignite.marshaller.Marshallers;
 import org.apache.ignite.testframework.junits.common.GridCommonAbstractTest;
 import org.junit.Test;
 
 import static org.apache.ignite.IgniteSystemProperties.IGNITE_BINARY_MARSHALLER_USE_STRING_SERIALIZATION_VER_2;
-import static org.apache.ignite.IgniteSystemProperties.IGNITE_EVENT_DRIVEN_SERVICE_PROCESSOR_ENABLED;
 import static org.apache.ignite.IgniteSystemProperties.IGNITE_OPTIMIZED_MARSHALLER_USE_DEFAULT_SUID;
-import static org.apache.ignite.IgniteSystemProperties.IGNITE_SECURITY_COMPATIBILITY_MODE;
 import static org.apache.ignite.configuration.DeploymentMode.CONTINUOUS;
 import static org.apache.ignite.configuration.DeploymentMode.SHARED;
 
 /**
  * Tests for node attributes consistency checks.
  */
-public abstract class GridDiscoveryManagerAttributesSelfTest extends GridCommonAbstractTest {
+public class GridDiscoveryManagerAttributesSelfTest extends GridCommonAbstractTest {
     /** */
     private static final String PREFER_IPV4 = "java.net.preferIPv4Stack";
 
@@ -49,25 +44,13 @@ public abstract class GridDiscoveryManagerAttributesSelfTest extends GridCommonA
     /** */
     private static boolean p2pEnabled;
 
-    /** */
-    private static boolean binaryMarshallerEnabled;
-
-    /** Security enabled. */
-    private static boolean secEnabled;
-
     /** {@inheritDoc} */
     @Override protected IgniteConfiguration getConfiguration(String igniteInstanceName) throws Exception {
         IgniteConfiguration cfg = super.getConfiguration(igniteInstanceName);
 
-        if (binaryMarshallerEnabled)
-            cfg.setMarshaller(new BinaryMarshaller());
-
         cfg.setIncludeProperties(PREFER_IPV4);
         cfg.setDeploymentMode(mode);
         cfg.setPeerClassLoadingEnabled(p2pEnabled);
-
-        if (secEnabled)
-            cfg.setPluginProviders(new TestReconnectSecurityPluginProvider());
 
         return cfg;
     }
@@ -119,7 +102,7 @@ public abstract class GridDiscoveryManagerAttributesSelfTest extends GridCommonA
 
             assert "true".equals(g.cluster().localNode().attribute(PREFER_IPV4));
 
-            checkIsClientFlag((IgniteEx) g);
+            checkIsClientFlag((IgniteEx)g);
         }
 
         System.setProperty(PREFER_IPV4, "false");
@@ -143,7 +126,7 @@ public abstract class GridDiscoveryManagerAttributesSelfTest extends GridCommonA
         }
         finally {
             System.setProperty(IGNITE_OPTIMIZED_MARSHALLER_USE_DEFAULT_SUID,
-                String.valueOf(OptimizedMarshaller.USE_DFLT_SUID));
+                String.valueOf(Marshallers.USE_DFLT_SUID));
         }
     }
 
@@ -185,8 +168,6 @@ public abstract class GridDiscoveryManagerAttributesSelfTest extends GridCommonA
     public void testUseStringSerVer2() throws Exception {
         String old = System.getProperty(IGNITE_BINARY_MARSHALLER_USE_STRING_SERIALIZATION_VER_2);
 
-        binaryMarshallerEnabled = true;
-
         try {
             doTestUseStrSerVer2(Boolean.TRUE.toString(), Boolean.FALSE.toString(), true);
             doTestUseStrSerVer2(Boolean.FALSE.toString(), Boolean.TRUE.toString(), true);
@@ -199,8 +180,6 @@ public abstract class GridDiscoveryManagerAttributesSelfTest extends GridCommonA
                 System.setProperty(IGNITE_BINARY_MARSHALLER_USE_STRING_SERIALIZATION_VER_2, old);
             else
                 System.clearProperty(IGNITE_BINARY_MARSHALLER_USE_STRING_SERIALIZATION_VER_2);
-
-            binaryMarshallerEnabled = false;
         }
     }
 
@@ -240,102 +219,6 @@ public abstract class GridDiscoveryManagerAttributesSelfTest extends GridCommonA
         }
         finally {
             stopAllGrids();
-        }
-    }
-
-    /**
-     * @throws Exception If failed.
-     */
-    @Test
-    public void testServiceProcessorModeProperty() throws Exception {
-        doTestCompatibilityEnabled(IGNITE_EVENT_DRIVEN_SERVICE_PROCESSOR_ENABLED, true, false, true);
-        doTestCompatibilityEnabled(IGNITE_EVENT_DRIVEN_SERVICE_PROCESSOR_ENABLED, false, true, true);
-        doTestCompatibilityEnabled(IGNITE_EVENT_DRIVEN_SERVICE_PROCESSOR_ENABLED, true, true, false);
-        doTestCompatibilityEnabled(IGNITE_EVENT_DRIVEN_SERVICE_PROCESSOR_ENABLED, false, false, false);
-    }
-
-    /**
-     * @throws Exception If failed.
-     */
-    @Test
-    public void testSecurityCompatibilityEnabled() throws Exception {
-        secEnabled = true;
-
-        try {
-            doTestSecurityCompatibilityEnabled(true, null, true);
-            doTestSecurityCompatibilityEnabled(true, false, true);
-            doTestSecurityCompatibilityEnabled(false, true, true);
-            doTestSecurityCompatibilityEnabled(null, true, true);
-
-            doTestSecurityCompatibilityEnabled(null, null, false);
-            doTestSecurityCompatibilityEnabled(null, false, false);
-            doTestSecurityCompatibilityEnabled(false, false, false);
-            doTestSecurityCompatibilityEnabled(false, null, false);
-            doTestSecurityCompatibilityEnabled(true, true, false);
-        }
-        finally {
-            secEnabled = false;
-        }
-    }
-
-    /**
-     * @param first Service compatibility enabled flag for first node.
-     * @param second Service compatibility enabled flag for second node.
-     * @param fail Fail flag.
-     * @throws Exception If failed.
-     */
-    private void doTestSecurityCompatibilityEnabled(Object first, Object second, boolean fail) throws Exception {
-        doTestCompatibilityEnabled(IGNITE_SECURITY_COMPATIBILITY_MODE, first, second, fail);
-    }
-
-    /**
-     * @param prop System property.
-     * @param first Service compatibility enabled flag for first node.
-     * @param second Service compatibility enabled flag for second node.
-     * @param fail Fail flag.
-     * @throws Exception If failed.
-     */
-    private void doTestCompatibilityEnabled(String prop, Object first, Object second, boolean fail) throws Exception {
-        String backup = System.getProperty(prop);
-        try {
-            if (first != null)
-                System.setProperty(prop, String.valueOf(first));
-            else
-                System.clearProperty(prop);
-
-            IgniteEx ignite = startGrid(0);
-
-            checkIsClientFlag(ignite);
-
-            // Ignore if disabled security plugin used.
-            if (IGNITE_SECURITY_COMPATIBILITY_MODE.equals(prop) && !ignite.context().security().enabled())
-                return;
-
-            if (second != null)
-                System.setProperty(prop, String.valueOf(second));
-            else
-                System.clearProperty(prop);
-
-            try {
-                IgniteEx g = startClientGrid(1);
-
-                checkIsClientFlag(g);
-
-                if (fail)
-                    fail("Node must not join");
-            }
-            catch (Exception e) {
-                if (!fail)
-                    fail("Node must join: " + e.getMessage());
-            }
-        }
-        finally {
-            stopAllGrids();
-
-            if (backup != null)
-                System.setProperty(prop, backup);
-            else
-                System.clearProperty(prop);
         }
     }
 
@@ -397,7 +280,7 @@ public abstract class GridDiscoveryManagerAttributesSelfTest extends GridCommonA
 
             assert val.equals(g.cluster().localNode().attribute(PREFER_IPV4));
 
-            checkIsClientFlag((IgniteEx) g);
+            checkIsClientFlag((IgniteEx)g);
         }
     }
 
@@ -407,29 +290,8 @@ public abstract class GridDiscoveryManagerAttributesSelfTest extends GridCommonA
      */
     protected void checkIsClientFlag(IgniteEx g) {
         boolean isClientDiscovery = g.context().discovery().localNode().isClient();
-        boolean isClientConfig = g.configuration().isClientMode() == null ? false : g.configuration().isClientMode();
+        boolean isClientCfg = g.configuration().isClientMode() == null ? false : g.configuration().isClientMode();
 
-        assertEquals(isClientConfig, isClientDiscovery);
-    }
-
-    /**
-     *
-     */
-    public static class RegularDiscovery extends GridDiscoveryManagerAttributesSelfTest {
-        /** {@inheritDoc} */
-        @Override protected IgniteConfiguration getConfiguration(String igniteInstanceName) throws Exception {
-            IgniteConfiguration cfg = super.getConfiguration(igniteInstanceName);
-
-            ((TcpDiscoverySpi)cfg.getDiscoverySpi()).setForceServerMode(true);
-
-            return cfg;
-        }
-    }
-
-    /**
-     *
-     */
-    public static class ClientDiscovery extends GridDiscoveryManagerAttributesSelfTest {
-        // No-op.
+        assertEquals(isClientCfg, isClientDiscovery);
     }
 }

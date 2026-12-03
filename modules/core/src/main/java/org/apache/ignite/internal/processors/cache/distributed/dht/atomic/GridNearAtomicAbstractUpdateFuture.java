@@ -37,10 +37,12 @@ import org.apache.ignite.internal.IgniteInternalFuture;
 import org.apache.ignite.internal.cluster.ClusterTopologyCheckedException;
 import org.apache.ignite.internal.processors.affinity.AffinityTopologyVersion;
 import org.apache.ignite.internal.processors.cache.CacheEntryPredicate;
+import org.apache.ignite.internal.processors.cache.CacheOperationContext;
 import org.apache.ignite.internal.processors.cache.CachePartialUpdateCheckedException;
 import org.apache.ignite.internal.processors.cache.GridCacheAtomicFuture;
 import org.apache.ignite.internal.processors.cache.GridCacheContext;
 import org.apache.ignite.internal.processors.cache.GridCacheFutureAdapter;
+import org.apache.ignite.internal.processors.cache.GridCacheMessage;
 import org.apache.ignite.internal.processors.cache.GridCacheMvccManager;
 import org.apache.ignite.internal.processors.cache.GridCacheOperation;
 import org.apache.ignite.internal.processors.cache.GridCacheReturn;
@@ -91,9 +93,6 @@ public abstract class GridNearAtomicAbstractUpdateFuture extends GridCacheFuture
     /** Return value require flag. */
     protected final boolean retval;
 
-    /** Raw return value flag. */
-    protected final boolean rawRetval;
-
     /** Expiry policy. */
     protected final ExpiryPolicy expiryPlc;
 
@@ -106,11 +105,17 @@ public abstract class GridNearAtomicAbstractUpdateFuture extends GridCacheFuture
     /** Skip store flag. */
     protected final boolean skipStore;
 
+    /** Skip read-through cache store flag. */
+    protected final boolean skipReadThrough;
+
     /** Keep binary flag. */
     protected final boolean keepBinary;
 
     /** Recovery flag. */
     protected final boolean recovery;
+
+    /** Application attributes. */
+    protected final @Nullable Map<String, String> appAttrs;
 
     /** Near cache flag. */
     protected final boolean nearEnabled;
@@ -145,6 +150,9 @@ public abstract class GridNearAtomicAbstractUpdateFuture extends GridCacheFuture
     /** Operation result. */
     protected GridCacheReturn opRes;
 
+    /** Handle binary in interceptor operation flag. */
+    protected boolean keepBinaryInInterceptor;
+
     /**
      * Constructor.
      *
@@ -154,7 +162,6 @@ public abstract class GridNearAtomicAbstractUpdateFuture extends GridCacheFuture
      * @param op Operation.
      * @param invokeArgs Invoke arguments.
      * @param retval Return value flag.
-     * @param rawRetval Raw return value flag.
      * @param expiryPlc Expiry policy.
      * @param filter Filter.
      * @param taskNameHash Task name hash.
@@ -162,6 +169,8 @@ public abstract class GridNearAtomicAbstractUpdateFuture extends GridCacheFuture
      * @param keepBinary Keep binary flag.
      * @param recovery {@code True} if cache operation is called in recovery mode.
      * @param remapCnt Remap count.
+     * @param appAttrs Application attributes.
+     * @param keepBinaryInInterceptor Handle binary in interceptor operation flag.
      */
     protected GridNearAtomicAbstractUpdateFuture(
         GridCacheContext cctx,
@@ -170,14 +179,16 @@ public abstract class GridNearAtomicAbstractUpdateFuture extends GridCacheFuture
         GridCacheOperation op,
         @Nullable Object[] invokeArgs,
         boolean retval,
-        boolean rawRetval,
         @Nullable ExpiryPolicy expiryPlc,
         CacheEntryPredicate[] filter,
         int taskNameHash,
         boolean skipStore,
+        boolean skipReadThrough,
         boolean keepBinary,
         boolean recovery,
-        int remapCnt
+        int remapCnt,
+        @Nullable Map<String, String> appAttrs,
+        boolean keepBinaryInInterceptor
     ) {
         if (log == null) {
             msgLog = cctx.shared().atomicMessageLogger();
@@ -190,18 +201,20 @@ public abstract class GridNearAtomicAbstractUpdateFuture extends GridCacheFuture
         this.op = op;
         this.invokeArgs = invokeArgs;
         this.retval = retval;
-        this.rawRetval = rawRetval;
         this.expiryPlc = expiryPlc;
         this.filter = filter;
         this.taskNameHash = taskNameHash;
         this.skipStore = skipStore;
+        this.skipReadThrough = skipReadThrough;
         this.keepBinary = keepBinary;
         this.recovery = recovery;
-        this.deploymentLdrId = U.contextDeploymentClassLoaderId(cctx.kernalContext());
+        deploymentLdrId = U.contextDeploymentClassLoaderId(cctx.kernalContext());
 
         nearEnabled = CU.isNearEnabled(cctx);
 
         this.remapCnt = remapCnt;
+        this.appAttrs = appAttrs;
+        this.keepBinaryInInterceptor = keepBinaryInInterceptor;
     }
 
     /**
@@ -297,19 +310,18 @@ public abstract class GridNearAtomicAbstractUpdateFuture extends GridCacheFuture
      */
     final void sendSingleRequest(UUID nodeId, GridNearAtomicAbstractUpdateRequest req) {
         if (cctx.localNodeId().equals(nodeId)) {
-            cache.updateAllAsyncInternal(cctx.localNode(), req,
-                new GridDhtAtomicCache.UpdateReplyClosure() {
-                    @Override public void apply(GridNearAtomicAbstractUpdateRequest req, GridNearAtomicUpdateResponse res) {
-                        if (syncMode != FULL_ASYNC)
-                            onPrimaryResponse(res.nodeId(), res, false);
-                        else if (res.remapTopologyVersion() != null)
-                            ((GridDhtAtomicCache)cctx.cache()).remapToNewPrimary(req);
-                    }
-                });
+            cache.updateAllAsyncInternal(cctx.localNode(), req, new UpdateReplyClosureContextAware() {
+                @Override void apply0(GridNearAtomicAbstractUpdateRequest req, GridNearAtomicUpdateResponse res) {
+                    if (syncMode != FULL_ASYNC)
+                        onPrimaryResponse(res.nodeId(), res, false);
+                    else if (res.remapTopologyVersion() != null)
+                        ((GridDhtAtomicCache<?, ?>)cctx.cache()).remapToNewPrimary(req);
+                }
+            });
         }
         else {
             try {
-                cctx.io().send(req.nodeId(), req, cctx.ioPolicy());
+                cctx.io().send(req.nodeId(), wrapWithApplicationAttributes(req), cctx.ioPolicy());
 
                 if (msgLog.isDebugEnabled()) {
                     msgLog.debug("Near update fut, sent request [futId=" + req.futureId() +
@@ -349,12 +361,14 @@ public abstract class GridNearAtomicAbstractUpdateFuture extends GridCacheFuture
      * @param futId Not null ID if need remove future.
      */
     final void completeFuture(@Nullable GridCacheReturn ret, Throwable err, @Nullable Long futId) {
-        Object retval = ret == null ? null : rawRetval ? ret : (this.retval || op == TRANSFORM) ?
-            cctx.unwrapBinaryIfNeeded(
-                ret.value(),
-                keepBinary,
-                U.deploymentClassLoader(cctx.kernalContext(), deploymentLdrId)
-            ) : ret.success();
+        Object retval = ret == null
+            ? null
+            : (this.retval || op == TRANSFORM)
+                ? cctx.unwrapBinaryIfNeeded(
+                    ret.value(cctx),
+                    keepBinary,
+                    U.deploymentClassLoader(cctx.kernalContext(), deploymentLdrId))
+                : ret.success();
 
         if (op == TRANSFORM && retval == null)
             retval = Collections.emptyMap();
@@ -443,7 +457,7 @@ public abstract class GridNearAtomicAbstractUpdateFuture extends GridCacheFuture
                 " (the binary objects will be used instead).");
         }
 
-        IgniteCheckedException error = res.error();
+        Throwable error = res.error();
 
         if (suppressedErr != null)
             error.addSuppressed(suppressedErr);
@@ -467,9 +481,8 @@ public abstract class GridNearAtomicAbstractUpdateFuture extends GridCacheFuture
         GridNearAtomicUpdateResponse res = new GridNearAtomicUpdateResponse(cctx.cacheId(),
             req.nodeId(),
             req.futureId(),
-            req.partition(),
-            true,
-            cctx.deploymentEnabled());
+            req.stripeIdx(),
+            true);
 
         ClusterTopologyCheckedException e = new ClusterTopologyCheckedException("Primary node left grid " +
             "before response is received: " + req.nodeId());
@@ -489,9 +502,8 @@ public abstract class GridNearAtomicAbstractUpdateFuture extends GridCacheFuture
         GridNearAtomicUpdateResponse res = new GridNearAtomicUpdateResponse(cctx.cacheId(),
             req.nodeId(),
             req.futureId(),
-            req.partition(),
-            e instanceof ClusterTopologyCheckedException,
-            cctx.deploymentEnabled());
+            req.stripeIdx(),
+            e instanceof ClusterTopologyCheckedException);
 
         res.addFailedKeys(req.keys(), e);
 
@@ -506,9 +518,8 @@ public abstract class GridNearAtomicAbstractUpdateFuture extends GridCacheFuture
         GridNearAtomicUpdateResponse res = new GridNearAtomicUpdateResponse(cctx.cacheId(),
             req.updateRequest().nodeId(),
             req.futureId(),
-            req.partition(),
-            e instanceof ClusterTopologyCheckedException,
-            cctx.deploymentEnabled());
+            req.stripeIdx(),
+            e instanceof ClusterTopologyCheckedException);
 
         res.addFailedKeys(req.updateRequest().keys(), e);
 
@@ -771,7 +782,6 @@ public abstract class GridNearAtomicAbstractUpdateFuture extends GridCacheFuture
 
                 nodeRes.rcvd = true;
 
-                rcvdCnt++;
             }
             else {
                 if (!hasRes) // Do not finish future until primary response received and mapping is known.
@@ -779,8 +789,9 @@ public abstract class GridNearAtomicAbstractUpdateFuture extends GridCacheFuture
 
                 mappedNodes.put(nodeId, new NodeResult(true));
 
-                rcvdCnt++;
             }
+
+            rcvdCnt++;
 
             return finished();
         }
@@ -897,6 +908,38 @@ public abstract class GridNearAtomicAbstractUpdateFuture extends GridCacheFuture
          * on primary to ensure FULL_SYNC guarantee.
          */
         ALL_RCVD_CHECK_PRIMARY
+    }
+
+    /** Wraps closure with CacheOperationContext awared of application attributes. */
+    protected abstract class UpdateReplyClosureContextAware implements GridDhtAtomicCache.UpdateReplyClosure {
+        /** The value equal to computed by JVM for 2.18.0. Keep it to provide compatibility. */
+        private static final long serialVersionUID = 4477554794302874132L;
+
+        /** */
+        @Override public void apply(GridNearAtomicAbstractUpdateRequest req, GridNearAtomicUpdateResponse res) {
+            CacheOperationContext prevOpCtx = cctx.operationContextPerCall();
+
+            if (appAttrs != null)
+                cctx.operationContextPerCall(CacheOperationContext.builder().applicationAttributes(appAttrs).build());
+
+            try {
+                apply0(req, res);
+            }
+            finally {
+                cctx.operationContextPerCall(prevOpCtx);
+            }
+        }
+
+        /** */
+        abstract void apply0(GridNearAtomicAbstractUpdateRequest req, GridNearAtomicUpdateResponse res);
+    }
+
+    /**
+     * @param msg Message to wrap if application attributes are specified.
+     * @return Original or wrapped message.
+     */
+    protected GridCacheMessage wrapWithApplicationAttributes(GridNearAtomicAbstractUpdateRequest msg) {
+        return appAttrs != null ? new AtomicApplicationAttributesAwareRequest(msg, appAttrs) : msg;
     }
 
     /** {@inheritDoc} */

@@ -17,148 +17,224 @@
 
 package org.apache.ignite.internal.processors.cache.query;
 
-import java.io.Externalizable;
-import java.nio.ByteBuffer;
+import java.util.Collection;
 import org.apache.ignite.IgniteCheckedException;
-import org.apache.ignite.internal.GridDirectTransient;
+import org.apache.ignite.internal.Marshalled;
+import org.apache.ignite.internal.Order;
 import org.apache.ignite.internal.processors.affinity.AffinityTopologyVersion;
+import org.apache.ignite.internal.processors.cache.DeployableMessage;
 import org.apache.ignite.internal.processors.cache.GridCacheContext;
 import org.apache.ignite.internal.processors.cache.GridCacheDeployable;
 import org.apache.ignite.internal.processors.cache.GridCacheIdMessage;
 import org.apache.ignite.internal.processors.cache.GridCacheSharedContext;
-import org.apache.ignite.internal.processors.cache.mvcc.MvccSnapshot;
+import org.apache.ignite.internal.processors.cache.KeyCacheObject;
 import org.apache.ignite.internal.util.tostring.GridToStringInclude;
 import org.apache.ignite.internal.util.typedef.F;
-import org.apache.ignite.internal.util.typedef.internal.CU;
 import org.apache.ignite.internal.util.typedef.internal.S;
 import org.apache.ignite.internal.util.typedef.internal.U;
 import org.apache.ignite.lang.IgniteBiPredicate;
 import org.apache.ignite.lang.IgniteClosure;
 import org.apache.ignite.lang.IgniteReducer;
 import org.apache.ignite.marshaller.Marshaller;
-import org.apache.ignite.plugin.extensions.communication.MessageReader;
-import org.apache.ignite.plugin.extensions.communication.MessageWriter;
 import org.jetbrains.annotations.Nullable;
 
 import static org.apache.ignite.internal.processors.cache.query.GridCacheQueryType.INDEX;
 import static org.apache.ignite.internal.processors.cache.query.GridCacheQueryType.SCAN;
 import static org.apache.ignite.internal.processors.cache.query.GridCacheQueryType.SET;
-import static org.apache.ignite.internal.processors.cache.query.GridCacheQueryType.SPI;
 
 /**
  * Query request.
  */
-public class GridCacheQueryRequest extends GridCacheIdMessage implements GridCacheDeployable {
+public class GridCacheQueryRequest extends GridCacheIdMessage implements GridCacheDeployable, DeployableMessage {
     /** */
-    private static final long serialVersionUID = 0L;
+    @Order(0)
+    long id;
 
     /** */
-    private static final int FLAG_DATA_PAGE_SCAN_DFLT = 0b00;
+    @Order(1)
+    String cacheName;
 
     /** */
-    private static final int FLAG_DATA_PAGE_SCAN_ENABLED = 0b01;
+    @Order(2)
+    GridCacheQueryType type;
 
     /** */
-    private static final int FLAG_DATA_PAGE_SCAN_DISABLED = 0b10;
-
-    /** */
-    private static final int FLAG_DATA_PAGE_SCAN_MASK = 0b11;
-
-    /** */
-    private long id;
-
-    /** */
-    private String cacheName;
-
-    /** */
-    private GridCacheQueryType type;
-
-    /** */
-    private boolean fields;
-
-    /** */
+    @Order(3)
     @GridToStringInclude(sensitive = true)
-    private String clause;
+    String clause;
 
     /** */
-    @GridDirectTransient
-    private IndexQueryDesc idxQryDesc;
+    @Marshalled("idxQryDescBytes")
+    IndexQueryDesc idxQryDesc;
 
     /** */
-    private byte[] idxQryDescBytes;
+    @Order(4)
+    byte[] idxQryDescBytes;
 
     /** */
-    private int limit;
+    @Order(5)
+    int limit;
 
     /** */
-    private String clsName;
+    @Order(6)
+    String clsName;
 
     /** */
-    @GridDirectTransient
-    private IgniteBiPredicate<Object, Object> keyValFilter;
+    @Marshalled("keyValFilterBytes")
+    IgniteBiPredicate<Object, Object> keyValFilter;
 
     /** */
-    private byte[] keyValFilterBytes;
+    @Order(7)
+    byte[] keyValFilterBytes;
 
     /** */
-    @GridDirectTransient
-    private IgniteReducer<Object, Object> rdc;
+    @Marshalled("rdcBytes")
+    IgniteReducer<Object, Object> rdc;
 
     /** */
-    private byte[] rdcBytes;
+    @Order(8)
+    byte[] rdcBytes;
 
     /** */
-    @GridDirectTransient
-    private IgniteClosure<?, ?> trans;
+    @Marshalled("transBytes")
+    IgniteClosure<?, ?> trans;
 
     /** */
-    private byte[] transBytes;
+    @Order(9)
+    byte[] transBytes;
 
     /** */
-    @GridDirectTransient
-    private Object[] args;
+    @Marshalled("argsBytes")
+    Object[] args;
 
     /** */
-    private byte[] argsBytes;
+    @Order(10)
+    byte[] argsBytes;
 
     /** */
-    private int pageSize;
+    @Order(11)
+    int pageSize;
 
     /** */
-    private boolean incBackups;
+    @Order(12)
+    boolean incBackups;
 
     /** */
-    private boolean cancel;
+    @Order(13)
+    boolean cancel;
 
     /** */
-    private boolean incMeta;
+    @Order(14)
+    boolean incMeta;
 
     /** */
-    private boolean all;
+    @Order(15)
+    boolean all;
 
     /** */
-    private boolean keepBinary;
+    @Order(16)
+    boolean keepBinary;
 
     /** */
-    private int taskHash;
+    @Order(17)
+    int taskHash;
 
     /** Partition. */
-    private int part = -1;
+    @Order(18)
+    int part = -1;
 
     /** */
-    private AffinityTopologyVersion topVer;
+    @Order(19)
+    AffinityTopologyVersion topVer;
 
-    /** */
-    private MvccSnapshot mvccSnapshot;
+    /** Set of keys that must be skipped during iteration. */
+    @Order(20)
+    Collection<KeyCacheObject> skipKeys;
 
-    /** */
-    private byte flags;
+    /** Unused, reserved for wire compatibility (formerly the data page scan flag). */
+    @Order(21)
+    byte flags;
 
     /**
-     * Required by {@link Externalizable}
+     * Empty constructor.
      */
     public GridCacheQueryRequest() {
         // No-op.
+    }
+
+    /**
+     * Send initial query request to specified nodes.
+     *
+     * @param cctx Cache context.
+     * @param reqId Request (cache query) ID.
+     * @param fut Cache query future, contains query info.
+     */
+    static GridCacheQueryRequest startQueryRequest(GridCacheContext<?, ?> cctx, long reqId,
+        GridCacheDistributedQueryFuture<?, ?, ?> fut) {
+        GridCacheQueryBean bean = fut.query();
+        CacheQuery<?> qry = bean.query();
+
+        boolean deployFilterOrTransformer = (qry.scanFilter() != null || qry.transform() != null)
+            && cctx.gridDeploy().enabled();
+
+        return new GridCacheQueryRequest(
+            cctx.cacheId(),
+            reqId,
+            cctx.name(),
+            qry.type(),
+            fut.fields(),
+            qry.clause(),
+            qry.idxQryDesc(),
+            qry.limit(),
+            qry.queryClassName(),
+            qry.scanFilter(),
+            qry.partition(),
+            bean.reducer(),
+            qry.transform(),
+            qry.pageSize(),
+            qry.includeBackups(),
+            bean.arguments(),
+            qry.includeMetadata(),
+            qry.keepBinary(),
+            qry.taskHash(),
+            cctx.affinity().affinityTopologyVersion(),
+            // Force deployment anyway if scan query is used.
+            deployFilterOrTransformer,
+            qry.skipKeys());
+    }
+
+    /**
+     * Send request for fetching query result pages to specified nodes.
+     *
+     * @param cctx Cache context.
+     * @param reqId Request (cache query) ID.
+     * @param qry Query.
+     */
+    static GridCacheQueryRequest pageRequest(GridCacheContext<?, ?> cctx, long reqId, CacheQuery<?> qry) {
+        return new GridCacheQueryRequest(
+            cctx.cacheId(),
+            reqId,
+            cctx.name(),
+            qry.pageSize(),
+            qry.includeBackups(),
+            false,
+            qry.keepBinary(),
+            qry.taskHash(),
+            cctx.affinity().affinityTopologyVersion(),
+            // Force deployment anyway if scan query is used.
+            qry.scanFilter() != null && cctx.gridDeploy().enabled());
+    }
+
+    /**
+     * Send cancel query request, so no new pages will be sent.
+     *
+     * @param cctx Cache context.
+     * @param reqId Query request ID.
+     */
+    static GridCacheQueryRequest cancelRequest(GridCacheContext<?, ?> cctx, long reqId) {
+        return new GridCacheQueryRequest(cctx.cacheId(),
+            reqId,
+            cctx.affinity().affinityTopologyVersion());
     }
 
     /**
@@ -166,22 +242,16 @@ public class GridCacheQueryRequest extends GridCacheIdMessage implements GridCac
      *
      * @param cacheId Cache ID.
      * @param id Request to cancel.
-     * @param fields Fields query flag.
      * @param topVer Topology version.
-     * @param addDepInfo Deployment info flag.
      */
-    public GridCacheQueryRequest(
+    private GridCacheQueryRequest(
         int cacheId,
         long id,
-        boolean fields,
-        AffinityTopologyVersion topVer,
-        boolean addDepInfo
+        AffinityTopologyVersion topVer
     ) {
         this.cacheId = cacheId;
         this.id = id;
-        this.fields = fields;
         this.topVer = topVer;
-        this.addDepInfo = addDepInfo;
 
         cancel = true;
     }
@@ -194,41 +264,34 @@ public class GridCacheQueryRequest extends GridCacheIdMessage implements GridCac
      * @param cacheName Cache name.
      * @param pageSize Page size.
      * @param incBackups {@code true} if need to include backups.
-     * @param fields Fields query flag.
      * @param all Whether to load all pages.
      * @param keepBinary Whether to keep binary.
      * @param taskHash Task name hash code.
      * @param topVer Topology version.
      * @param addDepInfo Deployment info flag.
-     * @param dataPageScanEnabled Flag to enable data page scan.
      */
-    public GridCacheQueryRequest(
+    private GridCacheQueryRequest(
         int cacheId,
         long id,
         String cacheName,
         int pageSize,
         boolean incBackups,
-        boolean fields,
         boolean all,
         boolean keepBinary,
         int taskHash,
         AffinityTopologyVersion topVer,
-        boolean addDepInfo,
-        Boolean dataPageScanEnabled
+        boolean addDepInfo
     ) {
         this.cacheId = cacheId;
         this.id = id;
         this.cacheName = cacheName;
         this.pageSize = pageSize;
         this.incBackups = incBackups;
-        this.fields = fields;
         this.all = all;
         this.keepBinary = keepBinary;
         this.taskHash = taskHash;
         this.topVer = topVer;
         this.addDepInfo = addDepInfo;
-
-        flags = setDataPageScanEnabled(flags, dataPageScanEnabled);
     }
 
     /**
@@ -253,10 +316,10 @@ public class GridCacheQueryRequest extends GridCacheIdMessage implements GridCac
      * @param keepBinary Keep binary flag.
      * @param taskHash Task name hash code.
      * @param topVer Topology version.
-     * @param mvccSnapshot Mvcc snapshot.
      * @param addDepInfo Deployment info flag.
+     * @param skipKeys Set of keys that must be skipped during iteration.
      */
-    public GridCacheQueryRequest(
+    private GridCacheQueryRequest(
         int cacheId,
         long id,
         String cacheName,
@@ -277,19 +340,17 @@ public class GridCacheQueryRequest extends GridCacheIdMessage implements GridCac
         boolean keepBinary,
         int taskHash,
         AffinityTopologyVersion topVer,
-        MvccSnapshot mvccSnapshot,
         boolean addDepInfo,
-        Boolean dataPageScanEnabled
+        @Nullable Collection<KeyCacheObject> skipKeys
     ) {
         assert type != null || fields;
-        assert clause != null || (type == SCAN || type == SET || type == SPI || type == INDEX);
-        assert clsName != null || fields || type == SCAN || type == SET || type == SPI;
+        assert clause != null || (type == SCAN || type == SET || type == INDEX);
+        assert clsName != null || fields || type == SCAN || type == SET;
 
         this.cacheId = cacheId;
         this.id = id;
         this.cacheName = cacheName;
         this.type = type;
-        this.fields = fields;
         this.clause = clause;
         this.idxQryDesc = idxQryDesc;
         this.limit = limit;
@@ -305,103 +366,13 @@ public class GridCacheQueryRequest extends GridCacheIdMessage implements GridCac
         this.keepBinary = keepBinary;
         this.taskHash = taskHash;
         this.topVer = topVer;
-        this.mvccSnapshot = mvccSnapshot;
         this.addDepInfo = addDepInfo;
-
-        flags = setDataPageScanEnabled(flags, dataPageScanEnabled);
-    }
-
-    /**
-     * @param flags Flags.
-     * @param enabled If data page scan enabled.
-     * @return Updated flags.
-     */
-    private static byte setDataPageScanEnabled(int flags, Boolean enabled) {
-        int x = enabled == null ? FLAG_DATA_PAGE_SCAN_DFLT :
-            enabled ? FLAG_DATA_PAGE_SCAN_ENABLED : FLAG_DATA_PAGE_SCAN_DISABLED;
-
-        flags &= ~FLAG_DATA_PAGE_SCAN_MASK; // Clear old bits.
-        flags |= x; // Set new bits.
-
-        return (byte)flags;
-    }
-
-    /**
-     * @return Mvcc version.
-     */
-    @Nullable MvccSnapshot mvccSnapshot() {
-        return mvccSnapshot;
+        this.skipKeys = skipKeys;
     }
 
     /** {@inheritDoc} */
     @Override public AffinityTopologyVersion topologyVersion() {
         return topVer != null ? topVer : AffinityTopologyVersion.NONE;
-    }
-
-    /** {@inheritDoc} */
-    @Override public void prepareMarshal(GridCacheSharedContext ctx) throws IgniteCheckedException {
-        super.prepareMarshal(ctx);
-
-        GridCacheContext cctx = ctx.cacheContext(cacheId);
-
-        if (keyValFilter != null && keyValFilterBytes == null) {
-            if (addDepInfo)
-                prepareObject(keyValFilter, cctx);
-
-            keyValFilterBytes = CU.marshal(cctx, keyValFilter);
-        }
-
-        if (rdc != null && rdcBytes == null) {
-            if (addDepInfo)
-                prepareObject(rdc, cctx);
-
-            rdcBytes = CU.marshal(cctx, rdc);
-        }
-
-        if (trans != null && transBytes == null) {
-            if (addDepInfo)
-                prepareObject(trans, cctx);
-
-            transBytes = CU.marshal(cctx, trans);
-        }
-
-        if (!F.isEmpty(args) && argsBytes == null) {
-            if (addDepInfo) {
-                for (Object arg : args)
-                    prepareObject(arg, cctx);
-            }
-
-            argsBytes = CU.marshal(cctx, args);
-        }
-
-        if (idxQryDesc != null && idxQryDescBytes == null) {
-            if (addDepInfo)
-                prepareObject(idxQryDesc, cctx);
-
-            idxQryDescBytes = CU.marshal(cctx, idxQryDesc);
-        }
-    }
-
-    /** {@inheritDoc} */
-    @Override public void finishUnmarshal(GridCacheSharedContext ctx, ClassLoader ldr) throws IgniteCheckedException {
-        super.finishUnmarshal(ctx, ldr);
-
-        Marshaller mrsh = ctx.marshaller();
-
-        if (keyValFilterBytes != null && keyValFilter == null)
-            keyValFilter = U.unmarshal(mrsh, keyValFilterBytes, U.resolveClassLoader(ldr, ctx.gridConfig()));
-
-        if (rdcBytes != null && rdc == null)
-            rdc = U.unmarshal(mrsh, rdcBytes, ldr);
-
-        if (transBytes != null && trans == null)
-            trans = U.unmarshal(mrsh, transBytes, U.resolveClassLoader(ldr, ctx.gridConfig()));
-
-        if (argsBytes != null && args == null)
-            args = U.unmarshal(mrsh, argsBytes, U.resolveClassLoader(ldr, ctx.gridConfig()));
-
-        if (idxQryDescBytes != null && idxQryDesc == null)
-            idxQryDesc = U.unmarshal(mrsh, idxQryDescBytes, U.resolveClassLoader(ldr, ctx.gridConfig()));
     }
 
     /** {@inheritDoc} */
@@ -413,19 +384,19 @@ public class GridCacheQueryRequest extends GridCacheIdMessage implements GridCac
      * @param ctx Context.
      * @throws IgniteCheckedException In case of error.
      */
-    void beforeLocalExecution(GridCacheContext ctx) throws IgniteCheckedException {
+    void beforeLocalExecution(GridCacheContext<?, ?> ctx) throws IgniteCheckedException {
         Marshaller marsh = ctx.marshaller();
 
-        rdc = rdc != null ? U.<IgniteReducer<Object, Object>>unmarshal(marsh, U.marshal(marsh, rdc),
+        rdc = rdc != null ? U.unmarshal(marsh, U.marshal(marsh, rdc),
             U.resolveClassLoader(ctx.gridConfig())) : null;
         trans = trans != null ? U.<IgniteClosure<Object, Object>>unmarshal(marsh, U.marshal(marsh, trans),
             U.resolveClassLoader(ctx.gridConfig())) : null;
-        idxQryDesc = idxQryDesc != null ? U.<IndexQueryDesc>unmarshal(marsh, U.marshal(marsh, idxQryDesc),
+        idxQryDesc = idxQryDesc != null ? U.unmarshal(marsh, U.marshal(marsh, idxQryDesc),
             U.resolveClassLoader(ctx.gridConfig())) : null;
     }
 
     /**
-     * @return Request id.
+     * @return Request ID.
      */
     public long id() {
         return id;
@@ -443,13 +414,6 @@ public class GridCacheQueryRequest extends GridCacheIdMessage implements GridCac
      */
     public GridCacheQueryType type() {
         return type;
-    }
-
-    /**
-     * @return {@code true} if query returns fields.
-     */
-    public boolean fields() {
-        return fields;
     }
 
     /**
@@ -557,396 +521,53 @@ public class GridCacheQueryRequest extends GridCacheIdMessage implements GridCac
         return taskHash;
     }
 
-    /**
-     * @return Flag to enable data page scan.
-     */
-    public Boolean isDataPageScanEnabled() {
-        switch (flags & FLAG_DATA_PAGE_SCAN_MASK) {
-            case FLAG_DATA_PAGE_SCAN_ENABLED:
-                return true;
-
-            case FLAG_DATA_PAGE_SCAN_DISABLED:
-                return false;
-        }
-
-        return null;
+    /** @return Set of keys that must be skipped during iteration. */
+    public Collection<KeyCacheObject> skipKeys() {
+        return skipKeys;
     }
 
     /**
-     * @return partition.
+     * @return Partition to scan, {@code -1} to scan all of them.
      */
-    @Override public int partition() {
+    public int partition() {
         return part;
     }
 
     /** {@inheritDoc} */
-    @Override public boolean writeTo(ByteBuffer buf, MessageWriter writer) {
-        writer.setBuffer(buf);
-
-        if (!super.writeTo(buf, writer))
-            return false;
-
-        if (!writer.isHeaderWritten()) {
-            if (!writer.writeHeader(directType(), fieldsCount()))
-                return false;
-
-            writer.onHeaderWritten();
-        }
-
-        switch (writer.state()) {
-            case 4:
-                if (!writer.writeBoolean("all", all))
-                    return false;
-
-                writer.incrementState();
-
-            case 5:
-                if (!writer.writeByteArray("argsBytes", argsBytes))
-                    return false;
-
-                writer.incrementState();
-
-            case 6:
-                if (!writer.writeString("cacheName", cacheName))
-                    return false;
-
-                writer.incrementState();
-
-            case 7:
-                if (!writer.writeBoolean("cancel", cancel))
-                    return false;
-
-                writer.incrementState();
-
-            case 8:
-                if (!writer.writeString("clause", clause))
-                    return false;
-
-                writer.incrementState();
-
-            case 9:
-                if (!writer.writeString("clsName", clsName))
-                    return false;
-
-                writer.incrementState();
-
-            case 10:
-                if (!writer.writeBoolean("fields", fields))
-                    return false;
-
-                writer.incrementState();
-
-            case 11:
-                if (!writer.writeByte("flags", flags))
-                    return false;
-
-                writer.incrementState();
-
-            case 12:
-                if (!writer.writeLong("id", id))
-                    return false;
-
-                writer.incrementState();
-
-            case 13:
-                if (!writer.writeBoolean("incBackups", incBackups))
-                    return false;
-
-                writer.incrementState();
-
-            case 14:
-                if (!writer.writeBoolean("incMeta", incMeta))
-                    return false;
-
-                writer.incrementState();
-
-            case 15:
-                if (!writer.writeBoolean("keepBinary", keepBinary))
-                    return false;
-
-                writer.incrementState();
-
-            case 16:
-                if (!writer.writeByteArray("keyValFilterBytes", keyValFilterBytes))
-                    return false;
-
-                writer.incrementState();
-
-            case 17:
-                if (!writer.writeMessage("mvccSnapshot", mvccSnapshot))
-                    return false;
-
-                writer.incrementState();
-
-            case 18:
-                if (!writer.writeInt("pageSize", pageSize))
-                    return false;
-
-                writer.incrementState();
-
-            case 19:
-                if (!writer.writeInt("part", part))
-                    return false;
-
-                writer.incrementState();
-
-            case 20:
-                if (!writer.writeByteArray("rdcBytes", rdcBytes))
-                    return false;
-
-                writer.incrementState();
-
-            case 21:
-                if (!writer.writeInt("limit", limit))
-                    return false;
-
-                writer.incrementState();
-
-            case 22:
-                if (!writer.writeInt("taskHash", taskHash))
-                    return false;
-
-                writer.incrementState();
-
-            case 23:
-                if (!writer.writeAffinityTopologyVersion("topVer", topVer))
-                    return false;
-
-                writer.incrementState();
-
-            case 24:
-                if (!writer.writeByteArray("transBytes", transBytes))
-                    return false;
-
-                writer.incrementState();
-
-            case 25:
-                if (!writer.writeByte("type", type != null ? (byte)type.ordinal() : -1))
-                    return false;
-
-                writer.incrementState();
-
-            case 27:
-                if (!writer.writeByteArray("idxQryDescBytes", idxQryDescBytes))
-                    return false;
-
-                writer.incrementState();
-        }
-
-        return true;
+    @Override public int stripeIdx() {
+        return part;
     }
 
     /** {@inheritDoc} */
-    @Override public boolean readFrom(ByteBuffer buf, MessageReader reader) {
-        reader.setBuffer(buf);
-
-        if (!reader.beforeMessageRead())
-            return false;
-
-        if (!super.readFrom(buf, reader))
-            return false;
-
-        switch (reader.state()) {
-            case 4:
-                all = reader.readBoolean("all");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 5:
-                argsBytes = reader.readByteArray("argsBytes");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 6:
-                cacheName = reader.readString("cacheName");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 7:
-                cancel = reader.readBoolean("cancel");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 8:
-                clause = reader.readString("clause");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 9:
-                clsName = reader.readString("clsName");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 10:
-                fields = reader.readBoolean("fields");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 11:
-                flags = reader.readByte("flags");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 12:
-                id = reader.readLong("id");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 13:
-                incBackups = reader.readBoolean("incBackups");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 14:
-                incMeta = reader.readBoolean("incMeta");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 15:
-                keepBinary = reader.readBoolean("keepBinary");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 16:
-                keyValFilterBytes = reader.readByteArray("keyValFilterBytes");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 17:
-                mvccSnapshot = reader.readMessage("mvccSnapshot");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 18:
-                pageSize = reader.readInt("pageSize");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 19:
-                part = reader.readInt("part");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 20:
-                rdcBytes = reader.readByteArray("rdcBytes");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 21:
-                limit = reader.readInt("limit");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 22:
-                taskHash = reader.readInt("taskHash");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 23:
-                topVer = reader.readAffinityTopologyVersion("topVer");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 24:
-                transBytes = reader.readByteArray("transBytes");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 25:
-                byte typeOrd;
-
-                typeOrd = reader.readByte("type");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                type = GridCacheQueryType.fromOrdinal(typeOrd);
-
-                reader.incrementState();
-
-            case 27:
-                idxQryDescBytes = reader.readByteArray("idxQryDescBytes");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
+    @Override public void deploy(GridCacheSharedContext<?, ?> ctx) throws IgniteCheckedException {
+        GridCacheContext<?, ?> cctx = ctx.cacheContext(cacheId);
+
+        if (keyValFilter != null && keyValFilterBytes == null) {
+            if (addDepInfo)
+                deployObject(keyValFilter, cctx);
         }
 
-        return reader.afterMessageRead(GridCacheQueryRequest.class);
-    }
+        if (rdc != null && rdcBytes == null) {
+            if (addDepInfo)
+                deployObject(rdc, cctx);
+        }
 
-    /** {@inheritDoc} */
-    @Override public short directType() {
-        return 58;
-    }
+        if (trans != null && transBytes == null) {
+            if (addDepInfo)
+                deployObject(trans, cctx);
+        }
 
-    /** {@inheritDoc} */
-    @Override public byte fieldsCount() {
-        return 26;
+        if (!F.isEmpty(args) && argsBytes == null) {
+            if (addDepInfo) {
+                for (Object arg : args)
+                    deployObject(arg, cctx);
+            }
+        }
+
+        if (idxQryDesc != null && idxQryDescBytes == null) {
+            if (addDepInfo)
+                deployObject(idxQryDesc, cctx);
+        }
     }
 
     /** {@inheritDoc} */

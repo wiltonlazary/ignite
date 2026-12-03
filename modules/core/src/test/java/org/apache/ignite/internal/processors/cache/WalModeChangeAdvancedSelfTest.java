@@ -26,14 +26,14 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.ignite.Ignite;
 import org.apache.ignite.IgniteCache;
-import org.apache.ignite.IgniteCheckedException;
 import org.apache.ignite.IgniteException;
+import org.apache.ignite.configuration.CacheConfiguration;
 import org.apache.ignite.internal.IgniteClientReconnectAbstractTest;
 import org.apache.ignite.internal.IgniteEx;
 import org.apache.ignite.internal.IgniteInternalFuture;
 import org.apache.ignite.internal.processors.cache.persistence.CheckpointState;
 import org.apache.ignite.internal.processors.cache.persistence.GridCacheDatabaseSharedManager;
-import org.apache.ignite.internal.util.typedef.internal.U;
+import org.apache.ignite.internal.processors.cache.persistence.filename.NodeFileTree;
 import org.apache.ignite.testframework.GridTestUtils;
 import org.apache.ignite.testframework.GridTestUtils.SF;
 import org.junit.Ignore;
@@ -42,7 +42,6 @@ import org.junit.Test;
 import static org.apache.ignite.cache.CacheAtomicityMode.TRANSACTIONAL;
 import static org.apache.ignite.cache.CacheMode.PARTITIONED;
 import static org.apache.ignite.cluster.ClusterState.ACTIVE;
-import static org.apache.ignite.internal.processors.cache.persistence.file.FilePageStoreManager.CACHE_DATA_FILENAME;
 import static org.apache.ignite.internal.processors.cache.persistence.file.FilePageStoreManager.CORRUPTED_DATA_FILES_MNTC_TASK_NAME;
 
 /**
@@ -108,7 +107,7 @@ public class WalModeChangeAdvancedSelfTest extends WalModeChangeCommonAbstractSe
         for (int i = 0; i < 10; i++)
             cache1.put(i, i);
 
-        GridCacheDatabaseSharedManager dbMrg0 = (GridCacheDatabaseSharedManager) ((IgniteEx)srv).context().cache().context().database();
+        GridCacheDatabaseSharedManager dbMrg0 = (GridCacheDatabaseSharedManager)((IgniteEx)srv).context().cache().context().database();
 
         dbMrg0.forceCheckpoint("cp").futureFor(CheckpointState.FINISHED).get();
 
@@ -157,17 +156,13 @@ public class WalModeChangeAdvancedSelfTest extends WalModeChangeCommonAbstractSe
     public void testMaintenanceIsSkippedIfWasFixedManuallyOnDowntime() throws Exception {
         IgniteEx srv = startGrid(config(SRV_1, false, false));
 
-        File cacheToClean = cacheDir(srv, CACHE_NAME);
-
-        String ig0Folder = srv.context().pdsFolderResolver().resolveFolders().folderName();
-        File dbDir = U.resolveWorkDirectory(srv.configuration().getWorkDirectory(), "db", false);
-
-        File ig0LfsDir = new File(dbDir, ig0Folder);
-        File ig0CpDir = new File(ig0LfsDir, "cp");
+        NodeFileTree ft = srv.context().pdsFolderResolver().fileTree();
 
         srv.cluster().state(ACTIVE);
 
         IgniteCache cache1 = srv.getOrCreateCache(cacheConfig(CACHE_NAME, PARTITIONED, TRANSACTIONAL));
+
+        File cacheToClean = ft.defaultCacheStorage(srv.cachex(CACHE_NAME).configuration());
 
         srv.cluster().disableWal(CACHE_NAME);
 
@@ -176,7 +171,7 @@ public class WalModeChangeAdvancedSelfTest extends WalModeChangeCommonAbstractSe
 
         stopAllGrids(true);
 
-        File[] cpMarkers = ig0CpDir.listFiles();
+        File[] cpMarkers = ft.checkpoint().listFiles();
 
         for (File cpMark : cpMarkers) {
             if (cpMark.getName().contains("-END"))
@@ -223,14 +218,14 @@ public class WalModeChangeAdvancedSelfTest extends WalModeChangeCommonAbstractSe
      */
     @Test
     public void testCacheCleanup() throws Exception {
-        Ignite srv = startGrid(config(SRV_1, false, false));
-
-        File cacheToClean = cacheDir(srv, CACHE_NAME_2);
+        IgniteEx srv = startGrid(config(SRV_1, false, false));
 
         srv.cluster().state(ACTIVE);
 
         IgniteCache cache1 = srv.getOrCreateCache(cacheConfig(CACHE_NAME, PARTITIONED, TRANSACTIONAL));
         IgniteCache cache2 = srv.getOrCreateCache(cacheConfig(CACHE_NAME_2, PARTITIONED, TRANSACTIONAL));
+
+        File cacheToClean = srv.context().pdsFolderResolver().fileTree().defaultCacheStorage(srv.cachex(CACHE_NAME_2).configuration());
 
         assertForAllNodes(CACHE_NAME, true);
         assertForAllNodes(CACHE_NAME_2, true);
@@ -290,19 +285,9 @@ public class WalModeChangeAdvancedSelfTest extends WalModeChangeCommonAbstractSe
     }
 
     /** */
-    private File cacheDir(Ignite ig, String cacheName) throws IgniteCheckedException {
-        String igFolder = ((IgniteEx)ig).context().pdsFolderResolver().resolveFolders().folderName();
-        File dbDir = U.resolveWorkDirectory(ig.configuration().getWorkDirectory(), "db", false);
-
-        File igPdsFolder = new File(dbDir, igFolder);
-
-        return new File(igPdsFolder, "cache-" + cacheName);
-    }
-
-    /** */
     private void cleanCacheDir(File cacheDir) {
         for (File f : cacheDir.listFiles()) {
-            if (!f.getName().equals(CACHE_DATA_FILENAME))
+            if (!NodeFileTree.cacheConfigFile(f))
                 f.delete();
         }
     }
@@ -350,7 +335,7 @@ public class WalModeChangeAdvancedSelfTest extends WalModeChangeCommonAbstractSe
         // Start other nodes.
         IgniteEx ig2 = startGrid(config(SRV_2, false, false));
 
-        File ig2CacheDir = cacheDir(ig2, CACHE_NAME);
+        File ig2CacheDir = ig2.context().pdsFolderResolver().fileTree().defaultCacheStorage(ig2.cachex(CACHE_NAME).configuration());
 
         if (crdFiltered)
             srv.cluster().disableWal(CACHE_NAME);
@@ -447,7 +432,10 @@ public class WalModeChangeAdvancedSelfTest extends WalModeChangeCommonAbstractSe
                         victimName = SRV_2;
 
                     try {
-                        File cacheDir = cacheDir(grid(victimName), CACHE_NAME);
+                        IgniteEx srv = grid(victimName);
+
+                        File cacheDir =
+                            srv.context().pdsFolderResolver().fileTree().defaultCacheStorage(srv.cachex(CACHE_NAME).configuration());
 
                         stopGrid(victimName);
 
@@ -540,7 +528,8 @@ public class WalModeChangeAdvancedSelfTest extends WalModeChangeCommonAbstractSe
 
                 log.info(">>> Finished iteration: " + i);
             }
-        } finally {
+        }
+        finally {
             done.set(true);
         }
 
@@ -578,7 +567,8 @@ public class WalModeChangeAdvancedSelfTest extends WalModeChangeCommonAbstractSe
                     String msg = e.getMessage();
 
                     assert msg.startsWith("Cache doesn't exist") ||
-                        msg.startsWith("Failed to change WAL mode because some caches no longer exist") :
+                        msg.startsWith("Failed to change WAL mode because some caches no longer exist") ||
+                        msg.startsWith("Cache group") && msg.contains("does not contain any caches") :
                         e.getMessage();
                 }
                 finally {
@@ -710,5 +700,92 @@ public class WalModeChangeAdvancedSelfTest extends WalModeChangeCommonAbstractSe
         catch (InterruptedException e) {
             throw new RuntimeException(e);
         }
+    }
+
+    /**
+     * Test that WAL mode change for caches from the same group requires all caches to be specified.
+     *
+     * @throws Exception If failed.
+     */
+    @Test
+    public void testWalModeChangeRequiresAllGroupCaches() throws Exception {
+        IgniteEx srv = startGrid(config(SRV_1, false, false));
+
+        srv.cluster().state(ACTIVE);
+
+        CacheConfiguration<Integer, Integer> cacheCfg1 = cacheConfig(CACHE_NAME, PARTITIONED, TRANSACTIONAL);
+        CacheConfiguration<Integer, Integer> cacheCfg2 = cacheConfig(CACHE_NAME_2, PARTITIONED, TRANSACTIONAL);
+
+        cacheCfg1.setGroupName("testGroup");
+        cacheCfg2.setGroupName("testGroup");
+
+        srv.getOrCreateCache(cacheCfg1);
+        srv.getOrCreateCache(cacheCfg2);
+
+        assertForAllNodes(CACHE_NAME, true);
+        assertForAllNodes(CACHE_NAME_2, true);
+
+        assertThrows(
+            () -> {
+                srv.cluster().disableWal(CACHE_NAME);
+                return null;
+            },
+            IgniteException.class,
+            "Cannot change WAL mode because not all cache names belonging to the group are provided"
+        );
+
+        assertThrows(
+            () -> {
+                srv.cluster().disableWal(CACHE_NAME_2);
+                return null;
+            },
+            IgniteException.class,
+            "Cannot change WAL mode because not all cache names belonging to the group are provided"
+        );
+
+        assertForAllNodes(CACHE_NAME, true);
+        assertForAllNodes(CACHE_NAME_2, true);
+
+        assertThrows(
+            () -> {
+                srv.cluster().enableWal(CACHE_NAME);
+                return null;
+            },
+            IgniteException.class,
+            "Cannot change WAL mode because not all cache names belonging to the group are provided"
+        );
+
+        srv.cluster().disableWal("testGroup");
+
+        assertForAllNodes(CACHE_NAME, false);
+        assertForAllNodes(CACHE_NAME_2, false);
+
+        assertThrows(
+            () -> {
+                srv.cluster().enableWal(CACHE_NAME_2);
+                return null;
+            },
+            IgniteException.class,
+            "Cannot change WAL mode because not all cache names belonging to the group are provided"
+        );
+
+        srv.cluster().enableWal("testGroup");
+
+        assertForAllNodes(CACHE_NAME, true);
+        assertForAllNodes(CACHE_NAME_2, true);
+
+        srv.destroyCache(CACHE_NAME_2);
+
+        srv.cluster().disableWal(CACHE_NAME);
+        assertForAllNodes(CACHE_NAME, false);
+
+        srv.cluster().enableWal("testGroup");
+        assertForAllNodes(CACHE_NAME, true);
+
+        srv.cluster().disableWal("testGroup");
+        assertForAllNodes(CACHE_NAME, false);
+
+        srv.cluster().enableWal(CACHE_NAME);
+        assertForAllNodes(CACHE_NAME, true);
     }
 }

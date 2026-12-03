@@ -32,17 +32,16 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.logging.Handler;
-import java.util.stream.Collectors;
 import javax.management.JMException;
 import javax.management.MBeanServer;
 import javax.management.ObjectName;
@@ -61,18 +60,14 @@ import org.apache.ignite.cluster.ClusterNode;
 import org.apache.ignite.compute.ComputeJob;
 import org.apache.ignite.configuration.CacheConfiguration;
 import org.apache.ignite.configuration.ConnectorConfiguration;
-import org.apache.ignite.configuration.DataRegionConfiguration;
 import org.apache.ignite.configuration.DataStorageConfiguration;
 import org.apache.ignite.configuration.DeploymentMode;
 import org.apache.ignite.configuration.ExecutorConfiguration;
 import org.apache.ignite.configuration.IgniteConfiguration;
-import org.apache.ignite.configuration.MemoryConfiguration;
-import org.apache.ignite.configuration.MemoryPolicyConfiguration;
-import org.apache.ignite.configuration.PersistentStoreConfiguration;
 import org.apache.ignite.configuration.TransactionConfiguration;
 import org.apache.ignite.failure.FailureContext;
 import org.apache.ignite.failure.FailureType;
-import org.apache.ignite.internal.binary.BinaryMarshaller;
+import org.apache.ignite.internal.binary.BinaryUtils;
 import org.apache.ignite.internal.managers.discovery.GridDiscoveryManager;
 import org.apache.ignite.internal.processors.cache.CacheGroupContext;
 import org.apache.ignite.internal.processors.cache.distributed.dht.preloader.GridDhtPartitionFullMap;
@@ -102,9 +97,6 @@ import org.apache.ignite.internal.util.worker.GridWorker;
 import org.apache.ignite.internal.worker.WorkersRegistry;
 import org.apache.ignite.lang.IgniteBiInClosure;
 import org.apache.ignite.lang.IgniteBiTuple;
-import org.apache.ignite.marshaller.Marshaller;
-import org.apache.ignite.marshaller.MarshallerUtils;
-import org.apache.ignite.marshaller.jdk.JdkMarshaller;
 import org.apache.ignite.mxbean.IgnitionMXBean;
 import org.apache.ignite.plugin.segmentation.SegmentationPolicy;
 import org.apache.ignite.resources.SpringApplicationContextResource;
@@ -122,8 +114,8 @@ import org.apache.ignite.spi.failover.always.AlwaysFailoverSpi;
 import org.apache.ignite.spi.indexing.noop.NoopIndexingSpi;
 import org.apache.ignite.spi.loadbalancing.LoadBalancingSpi;
 import org.apache.ignite.spi.loadbalancing.roundrobin.RoundRobinLoadBalancingSpi;
+import org.apache.ignite.spi.metric.jmx.JmxMetricExporterSpi;
 import org.apache.ignite.spi.metric.noop.NoopMetricExporterSpi;
-import org.apache.ignite.spi.tracing.NoopTracingSpi;
 import org.apache.ignite.thread.IgniteThread;
 import org.jetbrains.annotations.Nullable;
 
@@ -139,16 +131,17 @@ import static org.apache.ignite.IgniteSystemProperties.IGNITE_LOCAL_HOST;
 import static org.apache.ignite.IgniteSystemProperties.IGNITE_NO_SHUTDOWN_HOOK;
 import static org.apache.ignite.IgniteSystemProperties.IGNITE_OVERRIDE_CONSISTENT_ID;
 import static org.apache.ignite.IgniteSystemProperties.IGNITE_RESTART_CODE;
-import static org.apache.ignite.IgniteSystemProperties.IGNITE_SUCCESS_FILE;
 import static org.apache.ignite.IgniteSystemProperties.IGNITE_SYSTEM_WORKER_BLOCKED_TIMEOUT;
 import static org.apache.ignite.cache.CacheAtomicityMode.TRANSACTIONAL;
 import static org.apache.ignite.cache.CacheMode.PARTITIONED;
 import static org.apache.ignite.cache.CacheMode.REPLICATED;
 import static org.apache.ignite.cache.CacheRebalanceMode.SYNC;
 import static org.apache.ignite.cache.CacheWriteSynchronizationMode.FULL_SYNC;
-import static org.apache.ignite.configuration.MemoryConfiguration.DFLT_MEMORY_POLICY_MAX_SIZE;
-import static org.apache.ignite.configuration.MemoryConfiguration.DFLT_MEM_PLC_DEFAULT_NAME;
 import static org.apache.ignite.internal.IgniteComponentType.SPRING;
+import static org.apache.ignite.internal.processors.task.TaskExecutionOptions.options;
+import static org.apache.ignite.internal.thread.pool.IgniteScheduledThreadPoolExecutor.newSingleThreadScheduledExecutor;
+import static org.apache.ignite.internal.util.IgniteUtils.EMPTY_STRS;
+import static org.apache.ignite.internal.util.IgniteUtils.IGNITE_MBEANS_DISABLED;
 import static org.apache.ignite.plugin.segmentation.SegmentationPolicy.RESTART_JVM;
 
 /**
@@ -201,13 +194,6 @@ public class IgnitionEx {
     private static final Collection<IgnitionListener> lsnrs = new GridConcurrentHashSet<>(4);
 
     /** */
-    private static ThreadLocal<Boolean> daemon = new ThreadLocal<Boolean>() {
-        @Override protected Boolean initialValue() {
-            return false;
-        }
-    };
-
-    /** */
     private static ThreadLocal<Boolean> clientMode = new ThreadLocal<>();
 
     /** Dependency container. */
@@ -218,34 +204,6 @@ public class IgnitionEx {
      */
     private IgnitionEx() {
         // No-op.
-    }
-
-    /**
-     * Sets daemon flag.
-     * <p>
-     * If daemon flag is set then all grid instances created by the factory will be
-     * daemon, i.e. the local node for these instances will be a daemon node. Note that
-     * if daemon flag is set - it will override the same settings in {@link IgniteConfiguration#isDaemon()}.
-     * Note that you can set on and off daemon flag at will.
-     *
-     * @param daemon Daemon flag to set.
-     */
-    public static void setDaemon(boolean daemon) {
-        IgnitionEx.daemon.set(daemon);
-    }
-
-    /**
-     * Gets daemon flag.
-     * <p>
-     * If daemon flag it set then all grid instances created by the factory will be
-     * daemon, i.e. the local node for these instances will be a daemon node. Note that
-     * if daemon flag is set - it will override the same settings in {@link IgniteConfiguration#isDaemon()}.
-     * Note that you can set on and off daemon flag at will.
-     *
-     * @return Daemon flag.
-     */
-    public static boolean isDaemon() {
-        return daemon.get();
     }
 
     /**
@@ -383,7 +341,7 @@ public class IgnitionEx {
      */
     @Deprecated
     public static boolean stop(@Nullable String name, boolean cancel, boolean stopNotStarted, long timeoutMs) {
-        final ScheduledExecutorService executor = Executors.newSingleThreadScheduledExecutor();
+        final ScheduledExecutorService executor = newSingleThreadScheduledExecutor("ignite-stop-await-worker", name);
 
         // Schedule delayed node killing if graceful stopping will be not finished within timeout.
         executor.schedule(new Runnable() {
@@ -473,7 +431,7 @@ public class IgnitionEx {
      * @see Ignition#RESTART_EXIT_CODE
      */
     public static void restart(boolean cancel) {
-        String file = System.getProperty(IGNITE_SUCCESS_FILE);
+        String file = U.IGNITE_SUCCESS_FILE_PROPERTY;
 
         if (file == null)
             U.warn(null, "Cannot restart node when restart not enabled.");
@@ -722,7 +680,7 @@ public class IgnitionEx {
      *      been started or Spring XML configuration file is invalid.
      */
     public static IgniteBiTuple<Collection<IgniteConfiguration>, ? extends GridSpringResourceContext>
-    loadConfigurations(URL springCfgUrl) throws IgniteCheckedException {
+        loadConfigurations(URL springCfgUrl) throws IgniteCheckedException {
         IgniteSpringHelper spring = SPRING.create(false);
 
         return spring.loadConfigurations(springCfgUrl);
@@ -742,7 +700,7 @@ public class IgnitionEx {
      *      been started or Spring XML configuration file is invalid.
      */
     public static IgniteBiTuple<Collection<IgniteConfiguration>, ? extends GridSpringResourceContext>
-    loadConfigurations(InputStream springCfgStream) throws IgniteCheckedException {
+        loadConfigurations(InputStream springCfgStream) throws IgniteCheckedException {
         IgniteSpringHelper spring = SPRING.create(false);
 
         return spring.loadConfigurations(springCfgStream);
@@ -762,7 +720,7 @@ public class IgnitionEx {
      *      been started or Spring XML configuration file is invalid.
      */
     public static IgniteBiTuple<Collection<IgniteConfiguration>, ? extends GridSpringResourceContext>
-    loadConfigurations(String springCfgPath) throws IgniteCheckedException {
+        loadConfigurations(String springCfgPath) throws IgniteCheckedException {
         A.notNull(springCfgPath, "springCfgPath");
         return loadConfigurations(IgniteUtils.resolveSpringUrl(springCfgPath));
     }
@@ -821,10 +779,10 @@ public class IgnitionEx {
      * @param springCfgPath Spring XML configuration file path or URL. This cannot be {@code null}.
      * @param igniteInstanceName Ignite instance name that will override default.
      * @param springCtx Optional Spring application context, possibly {@code null}.
-     * @param ldr Optional class loader that will be used by default.
      *      Spring bean definitions for bean injection are taken from this context.
      *      If provided, this context can be injected into grid tasks and grid jobs using
      *      {@link SpringApplicationContextResource @SpringApplicationContextResource} annotation.
+     * @param ldr Optional class loader that will be used by default.
      * @return Started grid. If Spring configuration contains multiple grid instances,
      *      then the 1st found instance is returned.
      * @throws IgniteCheckedException If grid could not be started or configuration
@@ -905,23 +863,7 @@ public class IgnitionEx {
         @Nullable GridSpringResourceContext springCtx, @Nullable ClassLoader ldr) throws IgniteCheckedException {
         A.notNull(springCfgUrl, "springCfgUrl");
 
-        boolean isLog4jUsed = U.gridClassLoader().getResource("org/apache/log4j/Appender.class") != null;
-
-        IgniteBiTuple<Object, Object> t = null;
-
-        if (isLog4jUsed) {
-            try {
-                t = U.addLog4jNoOpLogger();
-            }
-            catch (IgniteCheckedException ignore) {
-                isLog4jUsed = false;
-            }
-        }
-
-        Collection<Handler> savedHnds = null;
-
-        if (!isLog4jUsed)
-            savedHnds = U.addJavaNoOpLogger();
+        Collection<Handler> savedHnds = U.addJavaNoOpLogger();
 
         IgniteBiTuple<Collection<IgniteConfiguration>, ? extends GridSpringResourceContext> cfgMap;
 
@@ -929,11 +871,7 @@ public class IgnitionEx {
             cfgMap = loadConfigurations(springCfgUrl);
         }
         finally {
-            if (isLog4jUsed && t != null)
-                U.removeLog4jNoOpLogger(t);
-
-            if (!isLog4jUsed)
-                U.removeJavaNoOpLogger(savedHnds);
+            U.removeJavaNoOpLogger(savedHnds);
         }
 
         return startConfigurations(cfgMap, springCfgUrl, igniteInstanceName, springCtx, ldr);
@@ -985,23 +923,7 @@ public class IgnitionEx {
         @Nullable GridSpringResourceContext springCtx, @Nullable ClassLoader ldr) throws IgniteCheckedException {
         A.notNull(springCfgStream, "springCfgUrl");
 
-        boolean isLog4jUsed = U.gridClassLoader().getResource("org/apache/log4j/Appender.class") != null;
-
-        IgniteBiTuple<Object, Object> t = null;
-
-        if (isLog4jUsed) {
-            try {
-                t = U.addLog4jNoOpLogger();
-            }
-            catch (IgniteCheckedException ignore) {
-                isLog4jUsed = false;
-            }
-        }
-
-        Collection<Handler> savedHnds = null;
-
-        if (!isLog4jUsed)
-            savedHnds = U.addJavaNoOpLogger();
+        Collection<Handler> savedHnds = U.addJavaNoOpLogger();
 
         IgniteBiTuple<Collection<IgniteConfiguration>, ? extends GridSpringResourceContext> cfgMap;
 
@@ -1009,11 +931,7 @@ public class IgnitionEx {
             cfgMap = loadConfigurations(springCfgStream);
         }
         finally {
-            if (isLog4jUsed && t != null)
-                U.removeLog4jNoOpLogger(t);
-
-            if (!isLog4jUsed)
-                U.removeJavaNoOpLogger(savedHnds);
+            U.removeJavaNoOpLogger(savedHnds);
         }
 
         return startConfigurations(cfgMap, null, igniteInstanceName, springCtx, ldr);
@@ -1590,9 +1508,6 @@ public class IgnitionEx {
         private static final Map<MBeanServer, GridMBeanServerData> mbeans =
             new HashMap<>();
 
-        /** */
-        private static final String[] EMPTY_STR_ARR = new String[0];
-
         /** Grid name. */
         private final String name;
 
@@ -1837,16 +1752,16 @@ public class IgnitionEx {
             // Do NOT set it up only if IGNITE_NO_SHUTDOWN_HOOK=TRUE is provided.
             if (!IgniteSystemProperties.getBoolean(IGNITE_NO_SHUTDOWN_HOOK, false)) {
                 try {
-                    Runtime.getRuntime().addShutdownHook(shutdownHook = new Thread("shutdown-hook") {
-                        @Override public void run() {
-                            if (log.isInfoEnabled())
-                                log.info("Invoking shutdown hook...");
+                    shutdownHook = new IgniteThread(cfg.getIgniteInstanceName(), "shutdown-hook", () -> {
+                        if (log.isInfoEnabled())
+                            log.info("Invoking shutdown hook...");
 
-                            IgniteNamedInstance ignite = IgniteNamedInstance.this;
+                        IgniteNamedInstance ignite = IgniteNamedInstance.this;
 
-                            ignite.stop(true, null);
-                        }
+                        ignite.stop(true, null);
                     });
+
+                    Runtime.getRuntime().addShutdownHook(shutdownHook);
 
                     if (log.isDebugEnabled())
                         log.debug("Shutdown hook is installed.");
@@ -1871,6 +1786,8 @@ public class IgnitionEx {
          */
         private IgniteConfiguration initializeConfiguration(IgniteConfiguration cfg)
             throws IgniteCheckedException {
+            BinaryUtils.initUseBinaryArrays();
+
             IgniteConfiguration myCfg = new IgniteConfiguration(cfg);
 
             String ggHome = cfg.getIgniteHome();
@@ -1892,7 +1809,7 @@ public class IgnitionEx {
             // Ensure invariant.
             // It's a bit dirty - but this is a result of late refactoring
             // and I don't want to reshuffle a lot of code.
-            assert F.eq(name, cfg.getIgniteInstanceName());
+            assert Objects.equals(name, cfg.getIgniteInstanceName());
 
             UUID nodeId = cfg.getNodeId() != null ? cfg.getNodeId() : UUID.randomUUID();
 
@@ -1952,10 +1869,6 @@ public class IgnitionEx {
 
             myCfg.setLocalHost(F.isEmpty(locHost) ? myCfg.getLocalHost() : locHost);
 
-            // Override daemon flag if it was set on the factory.
-            if (daemon.get())
-                myCfg.setDaemon(true);
-
             if (myCfg.isClientMode() == null) {
                 Boolean threadClient = clientMode.get();
 
@@ -1989,29 +1902,12 @@ public class IgnitionEx {
             }
 
             if (myCfg.getUserAttributes() == null)
-                myCfg.setUserAttributes(Collections.<String, Object>emptyMap());
+                myCfg.setUserAttributes(Collections.emptyMap());
 
             initializeDefaultMBeanServer(myCfg);
 
-            Marshaller marsh = myCfg.getMarshaller();
-
-            if (marsh == null) {
-                if (!BinaryMarshaller.available()) {
-                    U.warn(log, "Standard BinaryMarshaller can't be used on this JVM. " +
-                        "Switch to HotSpot JVM or reach out Apache Ignite community for recommendations.");
-
-                    marsh = new JdkMarshaller();
-                }
-                else
-                    marsh = new BinaryMarshaller();
-            }
-
-            MarshallerUtils.setNodeName(marsh, cfg.getIgniteInstanceName());
-
-            myCfg.setMarshaller(marsh);
-
             if (myCfg.getPeerClassLoadingLocalClassPathExclude() == null)
-                myCfg.setPeerClassLoadingLocalClassPathExclude(EMPTY_STR_ARR);
+                myCfg.setPeerClassLoadingLocalClassPathExclude(EMPTY_STRS);
 
             initializeDefaultSpi(myCfg);
 
@@ -2039,15 +1935,30 @@ public class IgnitionEx {
          * @param cfg Ignite configuration.
          */
         private void initializeDataStorageConfiguration(IgniteConfiguration cfg) throws IgniteCheckedException {
-            if (cfg.getDataStorageConfiguration() != null &&
-                (cfg.getMemoryConfiguration() != null || cfg.getPersistentStoreConfiguration() != null)) {
-                throw new IgniteCheckedException("Data storage can be configured with either legacy " +
-                    "(MemoryConfiguration, PersistentStoreConfiguration) or new (DataStorageConfiguration) classes, " +
-                    "but not both.");
-            }
+            DataStorageConfiguration dsCfg = cfg.getDataStorageConfiguration();
 
-            if (cfg.getMemoryConfiguration() != null || cfg.getPersistentStoreConfiguration() != null)
-                convertLegacyDataStorageConfigurationToNew(cfg);
+            if (dsCfg != null) {
+                List<String> extraStorages = F.asList(dsCfg.getExtraStoragePaths());
+
+                if (extraStorages.size() != new HashSet<>(extraStorages).size()
+                    || extraStorages.contains(dsCfg.getStoragePath())) {
+                    throw new IgniteCheckedException("DataStorageConfiguration contains duplicates " +
+                        "[storagePath=" + dsCfg.getStoragePath() + ", extraStoragePaths=" + extraStorages + ']');
+                }
+
+                List<String> extraSnapshotStorages = F.asList(dsCfg.getExtraSnapshotPaths());
+
+                if (!extraSnapshotStorages.isEmpty() && extraStorages.size() != extraSnapshotStorages.size()) {
+                    throw new IgniteCheckedException("DataStorageConfiguration error. " +
+                        "Size of extraSnapshotPaths must be equal to extraStoragePath " +
+                        "[extraStoragePaths=" + extraStorages + ", extraSnapshotPaths=" + extraSnapshotStorages + ']');
+                }
+
+                if (extraSnapshotStorages.size() != new HashSet<>(extraSnapshotStorages).size()) {
+                    throw new IgniteCheckedException("DataStorageConfiguration contains duplicates " +
+                        "[extraSnapshotPaths=" + extraSnapshotStorages + ']');
+                }
+            }
 
             if (!cfg.isClientMode() && cfg.getDataStorageConfiguration() == null)
                 cfg.setDataStorageConfiguration(new DataStorageConfiguration());
@@ -2151,11 +2062,11 @@ public class IgnitionEx {
             if (cfg.getEncryptionSpi() == null)
                 cfg.setEncryptionSpi(new NoopEncryptionSpi());
 
-            if (F.isEmpty(cfg.getMetricExporterSpi()))
-                cfg.setMetricExporterSpi(new NoopMetricExporterSpi());
-
-            if (cfg.getTracingSpi() == null)
-                cfg.setTracingSpi(new NoopTracingSpi());
+            if (F.isEmpty(cfg.getMetricExporterSpi())) {
+                cfg.setMetricExporterSpi(IGNITE_MBEANS_DISABLED
+                    ? new NoopMetricExporterSpi()
+                    : new JmxMetricExporterSpi());
+            }
         }
 
         /**
@@ -2248,7 +2159,7 @@ public class IgnitionEx {
                 }
             }
 
-            if (shutdown == ShutdownPolicy.GRACEFUL && !grid.context().clientNode() && grid.cluster().active()) {
+            if (shutdown == ShutdownPolicy.GRACEFUL && !grid.context().clientNode() && grid.cluster().state().active()) {
                 delayedShutdown = true;
 
                 if (log.isInfoEnabled())
@@ -2281,7 +2192,7 @@ public class IgnitionEx {
                     Map<UUID, Map<Integer, Set<Integer>>> proposedSuppliers = new HashMap<>();
 
                     for (CacheGroupContext grpCtx : grid.context().cache().cacheGroups()) {
-                        if (grpCtx.isLocal() || grpCtx.systemCache())
+                        if (grpCtx.systemCache())
                             continue;
 
                         if (grpCtx.config().getCacheMode() == PARTITIONED && grpCtx.config().getBackups() == 0) {
@@ -2335,14 +2246,17 @@ public class IgnitionEx {
                         safeToStop = false;
 
                     if (safeToStop && !proposedSuppliers.isEmpty()) {
-                        Set<UUID> supportedPolicyNodes = proposedSuppliers.keySet().stream()
-                            .filter(nodeId ->
-                                IgniteFeatures.nodeSupports(grid0.cluster().node(nodeId), IgniteFeatures.SHUTDOWN_POLICY))
-                            .collect(Collectors.toSet());
+                        try {
+                            safeToStop = grid0.context().task().execute(
+                                CheckCpHistTask.class,
+                                proposedSuppliers,
+                                options(grid0.cluster().forNodeIds(proposedSuppliers.keySet()).nodes())
+                            ).get();
+                        }
+                        catch (IgniteCheckedException e) {
+                            U.error(log, "Failed to check availability of historical rebalance", e);
 
-                        if (!supportedPolicyNodes.isEmpty()) {
-                            safeToStop = grid0.compute(grid0.cluster().forNodeIds(supportedPolicyNodes))
-                                .execute(CheckCpHistTask.class, proposedSuppliers);
+                            safeToStop = false;
                         }
                     }
 
@@ -2420,22 +2334,22 @@ public class IgnitionEx {
             if (fullMap == null)
                 return false;
 
-            UUID localNodeId = grid.localNodeId();
+            UUID locNodeId = grid.localNodeId();
 
-            GridDhtPartitionMap localPartMap = fullMap.get(localNodeId);
+            GridDhtPartitionMap locPartMap = fullMap.get(locNodeId);
 
             int parts = grpCtx.topology().partitions();
 
             List<List<ClusterNode>> idealAssignment = grpCtx.affinity().idealAssignmentRaw();
 
             for (int p = 0; p < parts; p++) {
-                if (localPartMap.get(p) != GridDhtPartitionState.OWNING)
+                if (locPartMap.get(p) != GridDhtPartitionState.OWNING)
                     continue;
 
                 boolean foundCopy = false;
 
                 for (Map.Entry<UUID, GridDhtPartitionMap> entry : fullMap.entrySet()) {
-                    if (localNodeId.equals(entry.getKey()) || nodesToExclude.contains(entry.getKey()))
+                    if (locNodeId.equals(entry.getKey()) || nodesToExclude.contains(entry.getKey()))
                         continue;
 
                     //This remote node does not present in ideal assignment.
@@ -2490,7 +2404,7 @@ public class IgnitionEx {
          * @throws IgniteCheckedException If registration failed.
          */
         private void registerFactoryMbean(MBeanServer srv) throws IgniteCheckedException {
-            if (U.IGNITE_MBEANS_DISABLED)
+            if (IGNITE_MBEANS_DISABLED)
                 return;
 
             assert srv != null;
@@ -2545,7 +2459,7 @@ public class IgnitionEx {
          * Unregister delegate Mbean instance for {@link Ignition}.
          */
         private void unregisterFactoryMBean() {
-            if (U.IGNITE_MBEANS_DISABLED)
+            if (IGNITE_MBEANS_DISABLED)
                 return;
 
             synchronized (mbeans) {
@@ -2675,114 +2589,7 @@ public class IgnitionEx {
 
     /** Initialize default mbean server. */
     public static void initializeDefaultMBeanServer(IgniteConfiguration myCfg) {
-        if (myCfg.getMBeanServer() == null && !U.IGNITE_MBEANS_DISABLED)
+        if (myCfg.getMBeanServer() == null && !IGNITE_MBEANS_DISABLED)
             myCfg.setMBeanServer(ManagementFactory.getPlatformMBeanServer());
-    }
-
-    /**
-     * @param cfg Ignite Configuration with legacy data storage configuration.
-     */
-    private static void convertLegacyDataStorageConfigurationToNew(
-        IgniteConfiguration cfg) throws IgniteCheckedException {
-        PersistentStoreConfiguration psCfg = cfg.getPersistentStoreConfiguration();
-
-        boolean persistenceEnabled = psCfg != null;
-
-        DataStorageConfiguration dsCfg = new DataStorageConfiguration();
-
-        MemoryConfiguration memCfg = cfg.getMemoryConfiguration() != null ?
-            cfg.getMemoryConfiguration() : new MemoryConfiguration();
-
-        dsCfg.setConcurrencyLevel(memCfg.getConcurrencyLevel());
-        dsCfg.setPageSize(memCfg.getPageSize());
-        dsCfg.setSystemRegionInitialSize(memCfg.getSystemCacheInitialSize());
-        dsCfg.setSystemRegionMaxSize(memCfg.getSystemCacheMaxSize());
-
-        List<DataRegionConfiguration> optionalDataRegions = new ArrayList<>();
-
-        boolean customDfltPlc = false;
-
-        if (memCfg.getMemoryPolicies() != null) {
-            for (MemoryPolicyConfiguration mpc : memCfg.getMemoryPolicies()) {
-                DataRegionConfiguration region = new DataRegionConfiguration();
-
-                region.setPersistenceEnabled(persistenceEnabled);
-
-                if (mpc.getInitialSize() != 0L)
-                    region.setInitialSize(mpc.getInitialSize());
-
-                region.setEmptyPagesPoolSize(mpc.getEmptyPagesPoolSize());
-                region.setEvictionThreshold(mpc.getEvictionThreshold());
-                region.setMaxSize(mpc.getMaxSize());
-                region.setName(mpc.getName());
-                region.setPageEvictionMode(mpc.getPageEvictionMode());
-                region.setMetricsRateTimeInterval(mpc.getRateTimeInterval());
-                region.setMetricsSubIntervalCount(mpc.getSubIntervals());
-                region.setSwapPath(mpc.getSwapFilePath());
-                region.setMetricsEnabled(mpc.isMetricsEnabled());
-
-                if (persistenceEnabled)
-                    region.setCheckpointPageBufferSize(psCfg.getCheckpointingPageBufferSize());
-
-                if (mpc.getName() == null) {
-                    throw new IgniteCheckedException(new IllegalArgumentException(
-                        "User-defined MemoryPolicyConfiguration must have non-null and non-empty name."));
-                }
-
-                if (mpc.getName().equals(memCfg.getDefaultMemoryPolicyName())) {
-                    customDfltPlc = true;
-
-                    dsCfg.setDefaultDataRegionConfiguration(region);
-                } else
-                    optionalDataRegions.add(region);
-            }
-        }
-
-        if (!optionalDataRegions.isEmpty())
-            dsCfg.setDataRegionConfigurations(optionalDataRegions.toArray(
-                new DataRegionConfiguration[optionalDataRegions.size()]));
-
-        if (!customDfltPlc) {
-            if (!DFLT_MEM_PLC_DEFAULT_NAME.equals(memCfg.getDefaultMemoryPolicyName())) {
-                throw new IgniteCheckedException(new IllegalArgumentException("User-defined default MemoryPolicy " +
-                    "name must be presented among configured MemoryPolices: " + memCfg.getDefaultMemoryPolicyName()));
-            }
-
-            dsCfg.setDefaultDataRegionConfiguration(new DataRegionConfiguration()
-                .setMaxSize(memCfg.getDefaultMemoryPolicySize())
-                .setName(memCfg.getDefaultMemoryPolicyName())
-                .setPersistenceEnabled(persistenceEnabled));
-        } else {
-            if (memCfg.getDefaultMemoryPolicySize() != DFLT_MEMORY_POLICY_MAX_SIZE)
-                throw new IgniteCheckedException(new IllegalArgumentException("User-defined MemoryPolicy " +
-                    "configuration and defaultMemoryPolicySize properties are set at the same time."));
-        }
-
-        if (persistenceEnabled) {
-            dsCfg.setCheckpointFrequency(psCfg.getCheckpointingFrequency());
-            dsCfg.setCheckpointThreads(psCfg.getCheckpointingThreads());
-            dsCfg.setCheckpointWriteOrder(psCfg.getCheckpointWriteOrder());
-            dsCfg.setFileIOFactory(psCfg.getFileIOFactory());
-            dsCfg.setLockWaitTime(psCfg.getLockWaitTime());
-            dsCfg.setStoragePath(psCfg.getPersistentStorePath());
-            dsCfg.setMetricsRateTimeInterval(psCfg.getRateTimeInterval());
-            dsCfg.setMetricsSubIntervalCount(psCfg.getSubIntervals());
-            dsCfg.setWalThreadLocalBufferSize(psCfg.getTlbSize());
-            dsCfg.setWalArchivePath(psCfg.getWalArchivePath());
-            dsCfg.setWalAutoArchiveAfterInactivity(psCfg.getWalAutoArchiveAfterInactivity());
-            dsCfg.setWalFlushFrequency(psCfg.getWalFlushFrequency());
-            dsCfg.setWalFsyncDelayNanos(psCfg.getWalFsyncDelayNanos());
-            dsCfg.setWalHistorySize(psCfg.getWalHistorySize());
-            dsCfg.setWalMode(psCfg.getWalMode());
-            dsCfg.setWalRecordIteratorBufferSize(psCfg.getWalRecordIteratorBufferSize());
-            dsCfg.setWalSegments(psCfg.getWalSegments());
-            dsCfg.setWalSegmentSize(psCfg.getWalSegmentSize());
-            dsCfg.setWalPath(psCfg.getWalStorePath());
-            dsCfg.setAlwaysWriteFullPages(psCfg.isAlwaysWriteFullPages());
-            dsCfg.setMetricsEnabled(psCfg.isMetricsEnabled());
-            dsCfg.setWriteThrottlingEnabled(psCfg.isWriteThrottlingEnabled());
-        }
-
-        cfg.setDataStorageConfiguration(dsCfg);
     }
 }

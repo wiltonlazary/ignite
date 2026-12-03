@@ -17,15 +17,14 @@
 
 package org.apache.ignite.internal.processors.job;
 
-import java.io.Serializable;
 import java.util.AbstractCollection;
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Iterator;
-import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
@@ -36,12 +35,16 @@ import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Predicate;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import org.apache.ignite.IgniteCheckedException;
 import org.apache.ignite.IgniteDeploymentException;
 import org.apache.ignite.IgniteException;
 import org.apache.ignite.IgniteSystemProperties;
 import org.apache.ignite.cluster.ClusterNode;
 import org.apache.ignite.compute.ComputeExecutionRejectedException;
+import org.apache.ignite.compute.ComputeJob;
 import org.apache.ignite.compute.ComputeJobSibling;
 import org.apache.ignite.compute.ComputeTaskSession;
 import org.apache.ignite.events.DiscoveryEvent;
@@ -53,42 +56,47 @@ import org.apache.ignite.internal.GridJobContextImpl;
 import org.apache.ignite.internal.GridJobExecuteRequest;
 import org.apache.ignite.internal.GridJobExecuteResponse;
 import org.apache.ignite.internal.GridJobSessionImpl;
+import org.apache.ignite.internal.GridJobSiblingImpl;
 import org.apache.ignite.internal.GridJobSiblingsRequest;
 import org.apache.ignite.internal.GridJobSiblingsResponse;
 import org.apache.ignite.internal.GridKernalContext;
 import org.apache.ignite.internal.GridTaskSessionImpl;
 import org.apache.ignite.internal.GridTaskSessionRequest;
-import org.apache.ignite.internal.SkipDaemon;
+import org.apache.ignite.internal.PlatformSecurityAwareJob;
 import org.apache.ignite.internal.cluster.ClusterTopologyCheckedException;
 import org.apache.ignite.internal.managers.collision.GridCollisionJobContextAdapter;
+import org.apache.ignite.internal.managers.collision.GridCollisionManager;
+import org.apache.ignite.internal.managers.communication.CommunicationMarshalling;
 import org.apache.ignite.internal.managers.communication.GridIoManager;
 import org.apache.ignite.internal.managers.communication.GridMessageListener;
 import org.apache.ignite.internal.managers.deployment.GridDeployment;
 import org.apache.ignite.internal.managers.eventstorage.GridLocalEventListener;
-import org.apache.ignite.internal.managers.systemview.walker.ComputeJobViewWalker;
 import org.apache.ignite.internal.processors.GridProcessorAdapter;
 import org.apache.ignite.internal.processors.affinity.AffinityTopologyVersion;
 import org.apache.ignite.internal.processors.cache.GridCacheContext;
 import org.apache.ignite.internal.processors.cache.distributed.dht.GridReservable;
 import org.apache.ignite.internal.processors.cache.distributed.dht.topology.GridDhtLocalPartition;
+import org.apache.ignite.internal.processors.configuration.distributed.DistributedLongProperty;
 import org.apache.ignite.internal.processors.jobmetrics.GridJobMetricsSnapshot;
-import org.apache.ignite.internal.processors.metric.MetricRegistry;
+import org.apache.ignite.internal.processors.metric.MetricRegistryImpl;
 import org.apache.ignite.internal.processors.metric.impl.AtomicLongMetric;
+import org.apache.ignite.internal.systemview.ComputeJobViewWalker;
 import org.apache.ignite.internal.util.GridAtomicLong;
 import org.apache.ignite.internal.util.GridBoundedConcurrentLinkedHashMap;
 import org.apache.ignite.internal.util.GridBoundedConcurrentLinkedHashSet;
 import org.apache.ignite.internal.util.GridConcurrentHashSet;
 import org.apache.ignite.internal.util.GridSpinReadWriteLock;
 import org.apache.ignite.internal.util.typedef.F;
-import org.apache.ignite.internal.util.typedef.P1;
 import org.apache.ignite.internal.util.typedef.X;
 import org.apache.ignite.internal.util.typedef.internal.LT;
 import org.apache.ignite.internal.util.typedef.internal.S;
 import org.apache.ignite.internal.util.typedef.internal.U;
+import org.apache.ignite.internal.util.worker.GridWorker;
 import org.apache.ignite.lang.IgniteBiTuple;
-import org.apache.ignite.lang.IgnitePredicate;
 import org.apache.ignite.lang.IgniteUuid;
 import org.apache.ignite.marshaller.Marshaller;
+import org.apache.ignite.spi.collision.CollisionSpi;
+import org.apache.ignite.spi.collision.priorityqueue.PriorityQueueCollisionSpi;
 import org.apache.ignite.spi.metric.DoubleMetric;
 import org.apache.ignite.spi.systemview.view.ComputeJobView;
 import org.apache.ignite.spi.systemview.view.ComputeJobView.ComputeJobState;
@@ -97,6 +105,8 @@ import org.jetbrains.annotations.Nullable;
 import org.jsr166.ConcurrentLinkedHashMap;
 
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
+import static java.util.stream.Collectors.counting;
+import static java.util.stream.Collectors.groupingBy;
 import static org.apache.ignite.IgniteSystemProperties.IGNITE_JOBS_HISTORY_SIZE;
 import static org.apache.ignite.events.EventType.EVT_JOB_FAILED;
 import static org.apache.ignite.events.EventType.EVT_NODE_FAILED;
@@ -107,19 +117,24 @@ import static org.apache.ignite.internal.GridTopic.TOPIC_JOB;
 import static org.apache.ignite.internal.GridTopic.TOPIC_JOB_CANCEL;
 import static org.apache.ignite.internal.GridTopic.TOPIC_JOB_SIBLINGS;
 import static org.apache.ignite.internal.GridTopic.TOPIC_TASK;
+import static org.apache.ignite.internal.IgniteInternalWrapper.unwrap;
+import static org.apache.ignite.internal.cluster.DistributedConfigurationUtils.makeUpdateListener;
 import static org.apache.ignite.internal.managers.communication.GridIoPolicy.MANAGEMENT_POOL;
 import static org.apache.ignite.internal.managers.communication.GridIoPolicy.SYSTEM_POOL;
 import static org.apache.ignite.internal.processors.cache.distributed.dht.topology.GridDhtPartitionState.OWNING;
+import static org.apache.ignite.internal.processors.configuration.distributed.DistributedLongProperty.detachedLongProperty;
 import static org.apache.ignite.internal.processors.metric.GridMetricManager.CPU_LOAD;
 import static org.apache.ignite.internal.processors.metric.GridMetricManager.SYS_METRICS;
 import static org.apache.ignite.internal.processors.metric.impl.MetricUtils.metricName;
 import static org.apache.ignite.internal.processors.security.SecurityUtils.securitySubjectId;
+import static org.apache.ignite.internal.processors.task.GridTaskProcessor.resolveTaskClass;
+import static org.apache.ignite.plugin.security.SecurityPermission.ADMIN_KILL;
+import static org.apache.ignite.plugin.security.SecurityPermission.TASK_CANCEL;
 import static org.jsr166.ConcurrentLinkedHashMap.QueuePolicy.PER_SEGMENT_Q;
 
 /**
  * Responsible for all grid job execution and communication.
  */
-@SkipDaemon
 public class GridJobProcessor extends GridProcessorAdapter {
     /** */
     public static final String JOBS_VIEW = "jobs";
@@ -160,11 +175,20 @@ public class GridJobProcessor extends GridProcessorAdapter {
     /** Total jobs waiting time metric name. */
     public static final String WAITING_TIME = "WaitingTime";
 
+    /**
+     * Distributed property that defines the timeout for interrupting the
+     * {@link GridJobWorker worker} after {@link GridJobWorker#cancel() cancellation} in mills.
+     */
+    public static final String COMPUTE_JOB_WORKER_INTERRUPT_TIMEOUT = "computeJobWorkerInterruptTimeout";
+
     /** */
     private final Marshaller marsh;
 
-    /** */
+    /** Collision SPI is not available: {@link GridCollisionManager#enabled()} {@code == false}. */
     private final boolean jobAlwaysActivate;
+
+    /** */
+    private volatile ConcurrentMap<IgniteUuid, GridJobWorker> syncRunningJobs;
 
     /** */
     private volatile ConcurrentMap<IgniteUuid, GridJobWorker> activeJobs;
@@ -295,17 +319,36 @@ public class GridJobProcessor extends GridProcessorAdapter {
     private final ThreadLocal<GridJobSessionImpl> currSess = new ThreadLocal<>();
 
     /**
+     * {@link PriorityQueueCollisionSpi#getPriorityAttributeKey} or
+     * {@link null} if the {@link PriorityQueueCollisionSpi} is not configured.
+     */
+    @Nullable private final String taskPriAttrKey;
+
+    /**
+     * {@link PriorityQueueCollisionSpi#getJobPriorityAttributeKey} or
+     * {@link null} if the {@link PriorityQueueCollisionSpi} is not configured.
+     */
+    @Nullable private final String jobPriAttrKey;
+
+    /** Timeout interrupt {@link GridJobWorker workers} after {@link GridJobWorker#cancel cancel} im mills. */
+    private final DistributedLongProperty computeJobWorkerInterruptTimeout =
+        detachedLongProperty(COMPUTE_JOB_WORKER_INTERRUPT_TIMEOUT,
+            "The timeout in milliseconds for interrupting the a job worker after a cancel operation is called.");
+
+    /**
      * @param ctx Kernal context.
      */
     public GridJobProcessor(GridKernalContext ctx) {
         super(ctx);
 
-        marsh = ctx.config().getMarshaller();
+        marsh = ctx.marshaller();
 
         // Collision manager is already started and is fully functional.
         jobAlwaysActivate = !ctx.collision().enabled();
 
         metricsUpdateFreq = ctx.config().getMetricsUpdateFrequency();
+
+        syncRunningJobs = new ConcurrentHashMap<>();
 
         activeJobs = initJobsMap(jobAlwaysActivate);
 
@@ -318,7 +361,7 @@ public class GridJobProcessor extends GridProcessorAdapter {
 
         cpuLoadMetric = ctx.metric().registry(SYS_METRICS).findMetric(CPU_LOAD);
 
-        MetricRegistry mreg = ctx.metric().registry(JOBS_METRICS);
+        MetricRegistryImpl mreg = ctx.metric().registry(JOBS_METRICS);
 
         startedJobsMetric = mreg.longMetric(STARTED, "Number of started jobs.");
 
@@ -333,22 +376,42 @@ public class GridJobProcessor extends GridProcessorAdapter {
 
         finishedJobsMetric = mreg.longMetric(FINISHED, "Number of finished jobs.");
 
-        totalExecutionTimeMetric = mreg.longMetric(EXECUTION_TIME, "Total execution time of jobs.");
+        totalExecutionTimeMetric = mreg.longMetric(EXECUTION_TIME, "Total execution time of jobs, in milliseconds.");
 
-        totalWaitTimeMetric = mreg.longMetric(WAITING_TIME, "Total time jobs spent on waiting queue.");
+        totalWaitTimeMetric = mreg.longMetric(WAITING_TIME, "Total time jobs spent on waiting queue, in milliseconds.");
 
         ctx.systemView().registerInnerCollectionView(JOBS_VIEW, JOBS_VIEW_DESC,
             new ComputeJobViewWalker(),
             passiveJobs == null ?
-                Arrays.asList(activeJobs, cancelledJobs) :
-                Arrays.asList(activeJobs, passiveJobs, cancelledJobs),
+                Arrays.asList(activeJobs, syncRunningJobs, cancelledJobs) :
+                Arrays.asList(activeJobs, syncRunningJobs, passiveJobs, cancelledJobs),
             ConcurrentMap::entrySet,
             (map, e) -> {
-                ComputeJobState state = map == activeJobs ? ComputeJobState.ACTIVE :
+                ComputeJobState state = (map == activeJobs || map == syncRunningJobs) ? ComputeJobState.ACTIVE :
                     (map == passiveJobs ? ComputeJobState.PASSIVE : ComputeJobState.CANCELED);
 
                 return new ComputeJobView(e.getKey(), e.getValue(), state);
             });
+
+        CollisionSpi collisionSpi = ctx.config().getCollisionSpi();
+
+        if (!jobAlwaysActivate && collisionSpi instanceof PriorityQueueCollisionSpi) {
+            taskPriAttrKey = ((PriorityQueueCollisionSpi)collisionSpi).getPriorityAttributeKey();
+            jobPriAttrKey = ((PriorityQueueCollisionSpi)collisionSpi).getJobPriorityAttributeKey();
+        }
+        else {
+            taskPriAttrKey = null;
+            jobPriAttrKey = null;
+        }
+
+        ctx.internalSubscriptionProcessor().registerDistributedConfigurationListener(dispatcher -> {
+            computeJobWorkerInterruptTimeout.addListener(makeUpdateListener(
+                "Compute job parameter '%s' was changed from '%s' to '%s'",
+                log
+            ));
+
+            dispatcher.registerProperty(computeJobWorkerInterruptTimeout);
+        });
     }
 
     /** {@inheritDoc} */
@@ -377,6 +440,8 @@ public class GridJobProcessor extends GridProcessorAdapter {
     /** {@inheritDoc} */
     @Override public void stop(boolean cancel) {
         // Clear collections.
+        syncRunningJobs = new ConcurrentHashMap<>();
+
         activeJobs = initJobsMap(jobAlwaysActivate);
 
         activeJobsMetric.reset();
@@ -424,7 +489,7 @@ public class GridJobProcessor extends GridProcessorAdapter {
         // Cancel only if we force grid to stop
         if (cancel) {
             for (GridJobWorker job : activeJobs.values()) {
-                job.onStopping();
+                job.onNodeStopping();
 
                 cancelJob(job, false);
             }
@@ -542,8 +607,10 @@ public class GridJobProcessor extends GridProcessorAdapter {
 
         boolean loc = ctx.localNodeId().equals(taskNode.id()) && !ctx.config().isMarshalLocalJobs();
 
-        GridTaskSessionRequest req = new GridTaskSessionRequest(ses.getId(), ses.getJobId(),
-            loc ? null : U.marshal(marsh, attrs), attrs);
+        GridTaskSessionRequest req = new GridTaskSessionRequest(ses.getId(), ses.getJobId(), attrs);
+
+        if (!loc)
+            req.marshalAttributes(marsh);
 
         Object topic = TOPIC_TASK.topic(ses.getJobId(), ctx.discovery().localNode().id());
 
@@ -592,17 +659,6 @@ public class GridJobProcessor extends GridProcessorAdapter {
                 else {
                     // Sender and message type are fine.
                     res = (GridJobSiblingsResponse)msg;
-
-                    if (res.jobSiblings() == null) {
-                        try {
-                            res.unmarshalSiblings(marsh);
-                        }
-                        catch (IgniteCheckedException e) {
-                            U.error(log, "Failed to unmarshal job siblings.", e);
-
-                            err = e.getMessage();
-                        }
-                    }
                 }
 
                 lock.lock();
@@ -644,10 +700,9 @@ public class GridJobProcessor extends GridProcessorAdapter {
             }
         };
 
-        boolean loc = ctx.localNodeId().equals(taskNodeId);
-
         // 1. Create unique topic name.
-        Object topic = TOPIC_JOB_SIBLINGS.topic(ses.getId(), topicIdGen.getAndIncrement());
+        long topicId = topicIdGen.getAndIncrement();
+        Object topic = TOPIC_JOB_SIBLINGS.topic(ses.getId(), topicId);
 
         try {
             // 2. Register listener.
@@ -655,9 +710,7 @@ public class GridJobProcessor extends GridProcessorAdapter {
 
             // 3. Send message.
             ctx.io().sendToGridTopic(taskNode, TOPIC_JOB_SIBLINGS,
-                new GridJobSiblingsRequest(ses.getId(),
-                    loc ? topic : null,
-                    loc ? null : U.marshal(marsh, topic)),
+                new GridJobSiblingsRequest(ses.getId(), topicId),
                 SYSTEM_POOL);
 
             // 4. Listen to discovery events.
@@ -685,9 +738,14 @@ public class GridJobProcessor extends GridProcessorAdapter {
                 // Error is set?
                 if (t.get1() != null)
                     throw new IgniteCheckedException(t.get1());
-                else
-                    // Return result
-                    return t.get2().jobSiblings();
+                else {
+                    IgniteUuid[] siblingJobsIds = t.get2().siblingJobsIds;
+
+                    return F.isEmpty(siblingJobsIds)
+                        ? Collections.emptyList()
+                        : Stream.of(siblingJobsIds).map(sibJobId -> new GridJobSiblingImpl(ses.getId(), sibJobId, taskNodeId, ctx))
+                            .collect(Collectors.toList());
+                }
             }
             catch (InterruptedException e) {
                 throw new IgniteCheckedException("Interrupted while waiting for job siblings response: " + ses, e);
@@ -734,45 +792,24 @@ public class GridJobProcessor extends GridProcessorAdapter {
                 return;
             }
 
+            GridJobWorker jobWorker = findJobWorker(sesId, jobId);
+
+            if (jobWorker != null && !sys)
+                authorizeJobCancel(jobWorker);
+
             // Put either job ID or session ID (they are unique).
             cancelReqs.putIfAbsent(jobId != null ? jobId : sesId, sys);
 
-            IgnitePredicate<GridJobWorker> idsMatch = new P1<GridJobWorker>() {
-                @Override public boolean apply(GridJobWorker e) {
-                    return sesId != null ?
-                        jobId != null ?
-                            e.getSession().getId().equals(sesId) && e.getJobId().equals(jobId) :
-                            e.getSession().getId().equals(sesId) :
-                        e.getJobId().equals(jobId);
-                }
-            };
+            if (jobWorker == null)
+                return;
 
-            // If we don't have jobId then we have to iterate
-            if (jobId == null) {
-                if (!jobAlwaysActivate) {
-                    for (GridJobWorker job : passiveJobs.values()) {
-                        if (idsMatch.apply(job))
-                            cancelPassiveJob(job);
-                    }
-                }
-                for (GridJobWorker job : activeJobs.values()) {
-                    if (idsMatch.apply(job))
-                        cancelActiveJob(job, sys);
-                }
-            }
-            else {
-                if (!jobAlwaysActivate) {
-                    GridJobWorker passiveJob = passiveJobs.get(jobId);
+            if (!cancelPassiveJob(jobWorker) && !cancelActiveJob(jobWorker, sys))
+                cancelJob(jobWorker, sys);
+        }
+        catch (Exception e) {
+            U.error(log, "Failed to cancel Ignite Compute Task Job [sesId=" + sesId + ", jobId=" + jobId + ']', e);
 
-                    if (passiveJob != null && idsMatch.apply(passiveJob) && cancelPassiveJob(passiveJob))
-                        return;
-                }
-
-                GridJobWorker activeJob = activeJobs.get(jobId);
-
-                if (activeJob != null && idsMatch.apply(activeJob))
-                    cancelActiveJob(activeJob, sys);
-            }
+            throw e;
         }
         finally {
             rwLock.readUnlock();
@@ -786,9 +823,7 @@ public class GridJobProcessor extends GridProcessorAdapter {
      * @return {@code True} if succeeded.
      */
     private boolean cancelPassiveJob(GridJobWorker job) {
-        assert !jobAlwaysActivate;
-
-        if (removeFromPassive(job)) {
+        if (!jobAlwaysActivate && removeFromPassive(job)) {
             if (log.isDebugEnabled())
                 log.debug("Job has been cancelled before activation: " + job);
 
@@ -808,7 +843,7 @@ public class GridJobProcessor extends GridProcessorAdapter {
      * @param job Job to cancel.
      * @param sys Flag indicating whether this is a system cancel.
      */
-    private void cancelActiveJob(GridJobWorker job, boolean sys) {
+    private boolean cancelActiveJob(GridJobWorker job, boolean sys) {
         if (removeFromActive(job)) {
             cancelledJobs.put(job.getJobId(), job);
 
@@ -818,7 +853,11 @@ public class GridJobProcessor extends GridProcessorAdapter {
             else
                 // No reply, since it is not cancel from collision.
                 cancelJob(job, sys);
+
+            return true;
         }
+
+        return false;
     }
 
     /**
@@ -857,7 +896,7 @@ public class GridJobProcessor extends GridProcessorAdapter {
      * In most cases this method should be called from main read lock
      * to avoid jobs activation after node stop has started.
      */
-    private void handleCollisions() {
+    public void handleCollisions() {
         assert !jobAlwaysActivate;
 
         if (handlingCollision.get()) {
@@ -877,24 +916,29 @@ public class GridJobProcessor extends GridProcessorAdapter {
             ctx.collision().onCollision(
                 // Passive jobs view.
                 new AbstractCollection<org.apache.ignite.spi.collision.CollisionJobContext>() {
+                    /** {@inheritDoc} */
                     @NotNull @Override public Iterator<org.apache.ignite.spi.collision.CollisionJobContext> iterator() {
                         final Iterator<GridJobWorker> iter = passiveJobs.values().iterator();
 
                         return new Iterator<org.apache.ignite.spi.collision.CollisionJobContext>() {
+                            /** {@inheritDoc} */
                             @Override public boolean hasNext() {
                                 return iter.hasNext();
                             }
 
+                            /** {@inheritDoc} */
                             @Override public org.apache.ignite.spi.collision.CollisionJobContext next() {
                                 return new CollisionJobContext(iter.next(), true);
                             }
 
+                            /** {@inheritDoc} */
                             @Override public void remove() {
                                 throw new UnsupportedOperationException();
                             }
                         };
                     }
 
+                    /** {@inheritDoc} */
                     @Override public int size() {
                         return passiveJobs.size();
                     }
@@ -902,6 +946,7 @@ public class GridJobProcessor extends GridProcessorAdapter {
 
                 // Active jobs view.
                 new AbstractCollection<org.apache.ignite.spi.collision.CollisionJobContext>() {
+                    /** {@inheritDoc} */
                     @NotNull @Override public Iterator<org.apache.ignite.spi.collision.CollisionJobContext> iterator() {
                         final Iterator<GridJobWorker> iter = activeJobs.values().iterator();
 
@@ -931,10 +976,12 @@ public class GridJobProcessor extends GridProcessorAdapter {
                                 }
                             }
 
+                            /** {@inheritDoc} */
                             @Override public boolean hasNext() {
                                 return w != null;
                             }
 
+                            /** {@inheritDoc} */
                             @Override public org.apache.ignite.spi.collision.CollisionJobContext next() {
                                 if (w == null)
                                     throw new NoSuchElementException();
@@ -948,21 +995,24 @@ public class GridJobProcessor extends GridProcessorAdapter {
                                 return ret;
                             }
 
+                            /** {@inheritDoc} */
                             @Override public void remove() {
                                 throw new UnsupportedOperationException();
                             }
                         };
                     }
 
+                    /** {@inheritDoc} */
                     @Override public int size() {
                         int ret = activeJobs.size() - heldJobs.size();
 
-                        return ret > 0 ? ret : 0;
+                        return Math.max(ret, 0);
                     }
                 },
 
                 // Held jobs view.
                 new AbstractCollection<org.apache.ignite.spi.collision.CollisionJobContext>() {
+                    /** {@inheritDoc} */
                     @NotNull @Override public Iterator<org.apache.ignite.spi.collision.CollisionJobContext> iterator() {
                         final Iterator<GridJobWorker> iter = activeJobs.values().iterator();
 
@@ -992,10 +1042,12 @@ public class GridJobProcessor extends GridProcessorAdapter {
                                 }
                             }
 
+                            /** {@inheritDoc} */
                             @Override public boolean hasNext() {
                                 return w != null;
                             }
 
+                            /** {@inheritDoc} */
                             @Override public org.apache.ignite.spi.collision.CollisionJobContext next() {
                                 if (w == null)
                                     throw new NoSuchElementException();
@@ -1010,12 +1062,14 @@ public class GridJobProcessor extends GridProcessorAdapter {
                                 return ret;
                             }
 
+                            /** {@inheritDoc} */
                             @Override public void remove() {
                                 throw new UnsupportedOperationException();
                             }
                         };
                     }
 
+                    /** {@inheritDoc} */
                     @Override public int size() {
                         return heldJobs.size();
                     }
@@ -1029,8 +1083,6 @@ public class GridJobProcessor extends GridProcessorAdapter {
     }
 
     /**
-     * This method should be removed in Ignite 3.0.
-     *
      * @deprecated Metrics calculated via new subsystem.
      * @see #startedJobsMetric
      * @see #activeJobsMetric
@@ -1052,8 +1104,6 @@ public class GridJobProcessor extends GridProcessorAdapter {
     }
 
     /**
-     * This method should be removed in Ignite 3.0.
-     *
      * @deprecated Metrics calculated via new subsystem.
      * @see #startedJobsMetric
      * @see #activeJobsMetric
@@ -1130,48 +1180,44 @@ public class GridJobProcessor extends GridProcessorAdapter {
     /**
      * @param node Node.
      * @param req Request.
+     * @param siblingJobs Siblings jobs. TODO : Revise in https://issues.apache.org/jira/browse/IGNITE-28964
      */
     @SuppressWarnings("TooBroadScope")
-    public void processJobExecuteRequest(ClusterNode node, final GridJobExecuteRequest req) {
+    public void processJobExecuteRequest(
+        ClusterNode node, GridJobExecuteRequest req,
+        @Nullable Collection<ComputeJobSibling> siblingJobs
+    ) {
         if (log.isDebugEnabled())
-            log.debug("Received job request message [req=" + req + ", nodeId=" + node.id() + ']');
+            log.debug("Processing job request message [req=" + req + ", nodeId=" + node.id() + ']');
 
         PartitionsReservation partsReservation = null;
 
-        if (req.getCacheIds() != null) {
-            assert req.getPartition() >= 0 : req;
-            assert !F.isEmpty(req.getCacheIds()) : req;
+        if (req.cacheIds() != null) {
+            assert req.partition() >= 0 : req;
+            assert !F.isEmpty(req.cacheIds()) : req;
 
-            partsReservation = new PartitionsReservation(req.getCacheIds(), req.getPartition(), req.getTopVer());
+            partsReservation = new PartitionsReservation(req.cacheIds(), req.partition(), req.topologyVersion());
         }
 
         GridJobWorker job = null;
 
         if (!rwLock.tryReadLock()) {
             if (log.isDebugEnabled())
-                log.debug("Received job execution request while stopping this node (will ignore): " + req);
+                log.debug("Processing job execution request while stopping this node (will ignore): " + req);
 
             return;
         }
 
         try {
-            long endTime = req.getCreateTime() + req.getTimeout();
+            long endTime = req.getCreateTime() + req.timeout();
 
             // Account for overflow.
             if (endTime < 0)
                 endTime = Long.MAX_VALUE;
 
-            GridDeployment tmpDep = req.isForceLocalDeployment() ?
-                ctx.deploy().getLocalDeployment(req.getTaskClassName()) :
-                ctx.deploy().getGlobalDeployment(
-                    req.getDeploymentMode(),
-                    req.getTaskName(),
-                    req.getTaskClassName(),
-                    req.getUserVersion(),
-                    node.id(),
-                    req.getClassLoaderId(),
-                    req.getLoaderParticipants(),
-                    null);
+            GridDeployment tmpDep = req.forceLocalDeployment() ?
+                ctx.deploy().getLocalDeployment(req.taskClassName()) :
+                ctx.deploy().globalDeployment(req.deploymentInfo(), req.taskName(), req.taskClassName(), node.id());
 
             if (tmpDep == null) {
                 if (log.isDebugEnabled())
@@ -1179,7 +1225,7 @@ public class GridJobProcessor extends GridProcessorAdapter {
 
                 // Check local tasks.
                 for (Map.Entry<String, GridDeployment> d : ctx.task().getUsedDeploymentMap().entrySet()) {
-                    if (d.getValue().classLoaderId().equals(req.getClassLoaderId())) {
+                    if (d.getValue().classLoaderId().equals(req.deploymentInfo().classLoaderId())) {
                         assert d.getValue().local();
 
                         tmpDep = d.getValue();
@@ -1201,72 +1247,44 @@ public class GridJobProcessor extends GridProcessorAdapter {
                     GridJobSessionImpl jobSes;
                     GridJobContextImpl jobCtx;
 
+                    boolean loc = ctx.localNodeId().equals(node.id()) && !ctx.config().isMarshalLocalJobs();
+
                     try {
-                        List<ComputeJobSibling> siblings = null;
-
-                        if (!req.isDynamicSiblings()) {
-                            Collection<ComputeJobSibling> siblings0 = req.getSiblings();
-
-                            if (siblings0 == null) {
-                                assert req.getSiblingsBytes() != null;
-
-                                siblings0 = U.unmarshal(marsh, req.getSiblingsBytes(), U.resolveClassLoader(ctx.config()));
-                            }
-
-                            siblings = new ArrayList<>(siblings0);
-                        }
-
-                        Map<Object, Object> sesAttrs = null;
-
-                        if (req.isSessionFullSupport()) {
-                            sesAttrs = req.getSessionAttributes();
-
-                            if (sesAttrs == null)
-                                sesAttrs = U.unmarshal(marsh, req.getSessionAttributesBytes(),
-                                    U.resolveClassLoader(dep.classLoader(), ctx.config()));
-                        }
-
-                        IgnitePredicate<ClusterNode> topologyPred = req.getTopologyPredicate();
-
-                        if (topologyPred == null && req.getTopologyPredicateBytes() != null) {
-                            topologyPred = U.unmarshal(marsh, req.getTopologyPredicateBytes(),
+                        // The job payload waits for this point: only now is there a deployment to unmarshal it with.
+                        if (!loc) {
+                            CommunicationMarshalling.unmarshal(req, ctx, null,
                                 U.resolveClassLoader(dep.classLoader(), ctx.config()));
                         }
 
-                        // Note that we unmarshal session/job attributes here with proper class loader.
                         GridTaskSessionImpl taskSes = ctx.session().createTaskSession(
-                            req.getSessionId(),
+                            req.sessionId(),
                             node.id(),
-                            req.getTaskName(),
+                            req.taskName(),
                             dep,
-                            req.getTaskClassName(),
+                            req.taskClassName(),
                             req.topology(),
-                            topologyPred,
-                            req.getStartTaskTime(),
+                            req.getTopologyPredicate(),
+                            req.startTaskTime(),
                             endTime,
-                            siblings,
-                            sesAttrs,
-                            req.isSessionFullSupport(),
-                            req.isInternal(),
-                            req.executorName());
+                            siblingJobs,
+                            req.getSessionAttributes(),
+                            req.sessionFullSupport(),
+                            req.internal(),
+                            req.executorName(),
+                            ctx.security().securityContext()
+                        );
 
-                        taskSes.setCheckpointSpi(req.getCheckpointSpi());
+                        taskSes.setCheckpointSpi(req.checkpointSpi());
                         taskSes.setClassLoader(dep.classLoader());
 
-                        jobSes = new GridJobSessionImpl(ctx, taskSes, req.getJobId());
+                        jobSes = new GridJobSessionImpl(ctx, taskSes, req.jobId());
 
-                        Map<? extends Serializable, ? extends Serializable> jobAttrs = req.getJobAttributes();
-
-                        if (jobAttrs == null)
-                            jobAttrs = U.unmarshal(marsh, req.getJobAttributesBytes(),
-                                U.resolveClassLoader(dep.classLoader(), ctx.config()));
-
-                        jobCtx = new GridJobContextImpl(ctx, req.getJobId(), jobAttrs);
+                        jobCtx = new GridJobContextImpl(ctx, req.jobId(), req.getJobAttributes());
                     }
                     catch (IgniteCheckedException e) {
                         IgniteException ex = new IgniteException("Failed to deserialize task attributes " +
-                            "[taskName=" + req.getTaskName() + ", taskClsName=" + req.getTaskClassName() +
-                            ", codeVer=" + req.getUserVersion() + ", taskClsLdr=" + dep.classLoader() + ']', e);
+                            "[taskName=" + req.taskName() + ", taskClsName=" + req.taskClassName() +
+                            ", codeVer=" + req.deploymentInfo().userVersion() + ", taskClsLdr=" + dep.classLoader() + ']', e);
 
                         U.error(log, ex.getMessage(), e);
 
@@ -1281,28 +1299,29 @@ public class GridJobProcessor extends GridProcessorAdapter {
                         req.getCreateTime(),
                         jobSes,
                         jobCtx,
-                        req.getJobBytes(),
                         req.getJob(),
                         node,
-                        req.isInternal(),
+                        req.internal(),
                         evtLsnr,
                         holdLsnr,
                         partsReservation,
-                        req.getTopVer(),
-                        req.executorName());
+                        req.topologyVersion(),
+                        req.executorName(),
+                        this::computeJobWorkerInterruptTimeout
+                    );
 
                     jobCtx.job(job);
 
                     // If exception occurs on job initialization, deployment is released in job listener.
                     releaseDep = false;
 
-                    if (job.initialize(dep, dep.deployedClass(req.getTaskClassName()).get1())) {
+                    if (job.initialize(dep, dep.deployedClass(req.taskClassName()).get1())) {
                         // Internal jobs will always be executed synchronously.
                         if (job.isInternal()) {
                             // This is an internal job and can be executed inside busy lock
                             // since job is expected to be short.
                             // This is essential for proper stop without races.
-                            job.run();
+                            runSync(job);
 
                             // No execution outside lock.
                             job = null;
@@ -1342,7 +1361,7 @@ public class GridJobProcessor extends GridProcessorAdapter {
                                 U.error(log, "Received computation request with duplicate job ID (could be " +
                                     "network malfunction, source node may hang if task timeout was not set) " +
                                     "[srcNode=" + node.id() +
-                                    ", jobId=" + req.getJobId() + ", sesId=" + req.getSessionId() +
+                                    ", jobId=" + req.jobId() + ", sesId=" + req.sessionId() +
                                     ", locNodeId=" + ctx.localNodeId() + ']');
 
                             // No sync execution.
@@ -1356,10 +1375,8 @@ public class GridJobProcessor extends GridProcessorAdapter {
                 else {
                     // Deployment is null.
                     IgniteException ex = new IgniteDeploymentException("Task was not deployed or was redeployed since " +
-                        "task execution [taskName=" + req.getTaskName() + ", taskClsName=" + req.getTaskClassName() +
-                        ", codeVer=" + req.getUserVersion() + ", clsLdrId=" + req.getClassLoaderId() +
-                        ", seqNum=" + req.getClassLoaderId().localId() + ", depMode=" + req.getDeploymentMode() +
-                        ", dep=" + dep + ']');
+                        "task execution [taskName=" + req.taskName() + ", taskClsName=" + req.taskClassName() +
+                        ", dep=" + req.deploymentInfo() + ", resolved=" + dep + ']');
 
                     U.error(log, ex.getMessage(), ex);
 
@@ -1377,6 +1394,23 @@ public class GridJobProcessor extends GridProcessorAdapter {
 
         if (job != null)
             job.run();
+    }
+
+    /**
+     * Adds job to {@link #syncRunningJobs} while run to provide info in system view.
+     * @param job Job to add in system view and run synchronously.
+     */
+    private void runSync(GridJobWorker job) {
+        IgniteUuid jobId = job.getJobId();
+
+        syncRunningJobs.put(jobId, job);
+
+        try {
+            job.run();
+        }
+        finally {
+            syncRunningJobs.remove(jobId);
+        }
     }
 
     /**
@@ -1422,12 +1456,12 @@ public class GridJobProcessor extends GridProcessorAdapter {
      * @return Deployment.
      */
     public GridDeployment currentDeployment() {
-        GridJobSessionImpl session = currSess.get();
+        GridJobSessionImpl ses = currSess.get();
 
-        if (session == null || session.deployment() == null)
+        if (ses == null || ses.deployment() == null)
             return null;
 
-        return session.deployment();
+        return ses.deployment();
     }
 
     /**
@@ -1546,17 +1580,17 @@ public class GridJobProcessor extends GridProcessorAdapter {
 
         if (sndNode == null) {
             U.warn(log, "Failed to reply to sender node because it left grid [nodeId=" + node.id() +
-                ", jobId=" + req.getJobId() + ']');
+                ", jobId=" + req.jobId() + ']');
 
             if (ctx.event().isRecordable(EVT_JOB_FAILED)) {
                 JobEvent evt = new JobEvent();
 
-                evt.jobId(req.getJobId());
-                evt.message("Job reply failed (original task node left grid): " + req.getJobId());
+                evt.jobId(req.jobId());
+                evt.message("Job reply failed (original task node left grid): " + req.jobId());
                 evt.node(ctx.discovery().localNode());
-                evt.taskName(req.getTaskName());
-                evt.taskClassName(req.getTaskClassName());
-                evt.taskSessionId(req.getSessionId());
+                evt.taskName(req.taskName());
+                evt.taskClassName(req.taskClassName());
+                evt.taskSessionId(req.sessionId());
                 evt.type(EVT_JOB_FAILED);
                 evt.taskNode(node);
                 evt.taskSubjectId(securitySubjectId(ctx));
@@ -1573,23 +1607,37 @@ public class GridJobProcessor extends GridProcessorAdapter {
 
             GridJobExecuteResponse jobRes = new GridJobExecuteResponse(
                 locNodeId,
-                req.getSessionId(),
-                req.getJobId(),
-                loc ? null : U.marshal(marsh, ex),
+                req.sessionId(),
+                req.jobId(),
                 ex,
-                loc ? null : U.marshal(marsh, null),
                 null,
-                loc ? null : U.marshal(marsh, null),
                 null,
                 false,
                 null);
 
-            if (req.isSessionFullSupport()) {
+            if (!loc) {
+                try {
+                    CommunicationMarshalling.marshal(jobRes, ctx, null);
+                }
+                catch (IgniteCheckedException e) {
+                    // The exception is the only payload of this response, so it is what could not be written.
+                    String errMsg = "Failed to serialize job exception [nodeId=" + sndNode.id() +
+                        ", ses=" + req.sessionId() + ", jobId=" + req.jobId() + ']';
+
+                    U.error(log, errMsg, e);
+
+                    jobRes = jobRes.withError(new IgniteException(errMsg));
+
+                    CommunicationMarshalling.marshal(jobRes, ctx, null);
+                }
+            }
+
+            if (req.sessionFullSupport()) {
                 // Send response to designated job topic.
                 // Always go through communication to preserve order,
                 // if attributes are enabled.
                 // Job response topic.
-                Object topic = TOPIC_TASK.topic(req.getJobId(), locNodeId);
+                Object topic = TOPIC_TASK.topic(req.jobId(), locNodeId);
 
                 long timeout = endTime - U.currentTimeMillis();
 
@@ -1603,7 +1651,7 @@ public class GridJobProcessor extends GridProcessorAdapter {
                     sndNode,
                     topic,
                     jobRes,
-                    req.isInternal() ? MANAGEMENT_POOL : SYSTEM_POOL,
+                    req.internal() ? MANAGEMENT_POOL : SYSTEM_POOL,
                     timeout,
                     false);
             }
@@ -1611,30 +1659,30 @@ public class GridJobProcessor extends GridProcessorAdapter {
                 ctx.task().processJobExecuteResponse(ctx.localNodeId(), jobRes);
             else
                 // Send response to common topic as unordered message.
-                ctx.io().sendToGridTopic(sndNode, TOPIC_TASK, jobRes, req.isInternal() ? MANAGEMENT_POOL : SYSTEM_POOL);
+                ctx.io().sendToGridTopic(sndNode, TOPIC_TASK, jobRes, req.internal() ? MANAGEMENT_POOL : SYSTEM_POOL);
         }
         catch (IgniteCheckedException e) {
             // The only option here is to log, as we must assume that resending will fail too.
             if ((e instanceof ClusterTopologyCheckedException) || isDeadNode(node.id()))
                 // Avoid stack trace for left nodes.
                 U.error(log, "Failed to reply to sender node because it left grid [nodeId=" + node.id() +
-                    ", jobId=" + req.getJobId() + ']');
+                    ", jobId=" + req.jobId() + ']');
             else {
                 assert sndNode != null;
 
                 U.error(log, "Error sending reply for job [nodeId=" + sndNode.id() + ", jobId=" +
-                    req.getJobId() + ']', e);
+                    req.jobId() + ']', e);
             }
 
             if (ctx.event().isRecordable(EVT_JOB_FAILED)) {
                 JobEvent evt = new JobEvent();
 
-                evt.jobId(req.getJobId());
-                evt.message("Failed to send reply for job: " + req.getJobId());
+                evt.jobId(req.jobId());
+                evt.message("Failed to send reply for job: " + req.jobId());
                 evt.node(ctx.discovery().localNode());
-                evt.taskName(req.getTaskName());
-                evt.taskClassName(req.getTaskClassName());
-                evt.taskSessionId(req.getSessionId());
+                evt.taskName(req.taskName());
+                evt.taskClassName(req.taskClassName());
+                evt.taskSessionId(req.sessionId());
                 evt.type(EVT_JOB_FAILED);
                 evt.taskNode(node);
                 evt.taskSubjectId(securitySubjectId(ctx));
@@ -1649,7 +1697,6 @@ public class GridJobProcessor extends GridProcessorAdapter {
      * @param nodeId Node ID.
      * @param req Request.
      */
-    @SuppressWarnings({"SynchronizationOnLocalVariableOrMethodParameter"})
     private void processTaskSessionRequest(UUID nodeId, GridTaskSessionRequest req) {
         if (!rwLock.tryReadLock()) {
             if (log.isDebugEnabled())
@@ -1659,7 +1706,7 @@ public class GridJobProcessor extends GridProcessorAdapter {
         }
 
         try {
-            GridTaskSessionImpl ses = ctx.session().getSession(req.getSessionId());
+            GridTaskSessionImpl ses = ctx.session().getSession(req.sessionId());
 
             if (ses == null) {
                 if (log.isDebugEnabled())
@@ -1670,9 +1717,10 @@ public class GridJobProcessor extends GridProcessorAdapter {
 
             boolean loc = ctx.localNodeId().equals(nodeId) && !ctx.config().isMarshalLocalJobs();
 
-            Map<?, ?> attrs = loc ? req.getAttributes() :
-                (Map<?, ?>)U.unmarshal(marsh, req.getAttributesBytes(),
-                    U.resolveClassLoader(ses.getClassLoader(), ctx.config()));
+            if (!loc)
+                req.unmarshalAttributes(marsh, U.resolveClassLoader(ses.getClassLoader(), ctx.config()));
+
+            Map<?, ?> attrs = req.attributes();
 
             if (ctx.event().isRecordable(EVT_TASK_SESSION_ATTR_SET)) {
                 Event evt = new TaskEvent(
@@ -1691,6 +1739,8 @@ public class GridJobProcessor extends GridProcessorAdapter {
             synchronized (ses) {
                 ses.setInternal(attrs);
             }
+
+            onChangeTaskAttributes(req.sessionId(), req.jobId(), attrs);
         }
         catch (IgniteCheckedException e) {
             U.error(log, "Failed to deserialize session attributes.", e);
@@ -1774,7 +1824,7 @@ public class GridJobProcessor extends GridProcessorAdapter {
                     if (!cctx.started()) // Cache not started.
                         return reserved;
 
-                    if (cctx.isLocal() || !cctx.rebalanceEnabled())
+                    if (!cctx.rebalanceEnabled())
                         continue;
 
                     boolean checkPartMapping = false;
@@ -1947,6 +1997,14 @@ public class GridJobProcessor extends GridProcessorAdapter {
         private final GridMessageListener sesLsnr = new JobSessionListener();
 
         /** {@inheritDoc} */
+        @Override public void onJobQueued(GridJobWorker worker) {
+            if (worker.getSession().isFullSupport()) {
+                // Register session request listener for this job.
+                ctx.io().addMessageListener(worker.getJobTopic(), sesLsnr);
+            }
+        }
+
+        /** {@inheritDoc} */
         @Override public void onJobStarted(GridJobWorker worker) {
             if (log.isDebugEnabled())
                 log.debug("Received onJobStarted() callback: " + worker);
@@ -1957,10 +2015,6 @@ public class GridJobProcessor extends GridProcessorAdapter {
             // Register for timeout notifications.
             if (worker.endTime() < Long.MAX_VALUE)
                 ctx.timeout().addTimeoutObject(worker);
-
-            if (worker.getSession().isFullSupport())
-                // Register session request listener for this job.
-                ctx.io().addMessageListener(worker.getJobTopic(), sesLsnr);
         }
 
         /** {@inheritDoc} */
@@ -2152,7 +2206,14 @@ public class GridJobProcessor extends GridProcessorAdapter {
 
             assert node != null;
 
-            processJobExecuteRequest(node, (GridJobExecuteRequest)msg);
+            GridJobExecuteRequest req = (GridJobExecuteRequest)msg;
+
+            Collection<ComputeJobSibling> siblingJobs = F.isEmpty(req.siblingJobsIds())
+                ? null
+                : Stream.of(req.siblingJobsIds()).map(sibJobId -> new GridJobSiblingImpl(req.sessionId(), sibJobId, nodeId, ctx))
+                    .collect(Collectors.toList());
+
+            processJobExecuteRequest(node, (GridJobExecuteRequest)msg, siblingJobs);
         }
     }
 
@@ -2294,5 +2355,161 @@ public class GridJobProcessor extends GridProcessorAdapter {
         @Override public int size() {
             return sizex();
         }
+    }
+
+    /**
+     * Callback on changing task attributes.
+     *
+     * @param sesId Session ID.
+     * @param jobId Job ID.
+     * @param attrs Changed attributes.
+     */
+    public void onChangeTaskAttributes(IgniteUuid sesId, IgniteUuid jobId, Map<?, ?> attrs) {
+        if (!rwLock.tryReadLock()) {
+            if (log.isDebugEnabled())
+                log.debug("Callback on changing the task attributes will be ignored " +
+                    "(node is in the process of stopping): " + sesId);
+
+            return;
+        }
+
+        try {
+            if (jobAlwaysActivate || (taskPriAttrKey == null && jobPriAttrKey == null))
+                return;
+
+            GridJobWorker jobWorker = passiveJobs.get(jobId);
+
+            if (jobWorker == null || jobWorker.isInternal())
+                return;
+
+            boolean handleCollisions = false;
+
+            if (taskPriAttrKey != null && attrs.containsKey(taskPriAttrKey)) {
+                // See PriorityQueueCollisionSpi#bumpPriority.
+                jobWorker.getSession().setAttribute(jobPriAttrKey, attrs.get(taskPriAttrKey));
+
+                handleCollisions = true;
+            }
+
+            if (!handleCollisions && jobPriAttrKey != null && attrs.containsKey(jobPriAttrKey))
+                handleCollisions = true;
+
+            if (handleCollisions)
+                handleCollisions();
+        }
+        finally {
+            rwLock.readUnlock();
+        }
+    }
+
+    /**
+     * @param sesId Task session ID.
+     * @return Job statistics for the task. Mapping: Job status -> count of jobs.
+     */
+    public Map<ComputeJobStatusEnum, Long> jobStatuses(IgniteUuid sesId) {
+        return Stream.concat(
+                activeJobs.values().stream(),
+                jobAlwaysActivate ? cancelledJobs.values().stream() :
+                    Stream.concat(passiveJobs.values().stream(), cancelledJobs.values().stream())
+            )
+            .filter(idMatch(sesId, null))
+            .collect(groupingBy(GridJobWorker::status, counting()));
+    }
+
+    /** */
+    private void authorizeJobCancel(GridJobWorker jobWorker) {
+        if (!ctx.security().enabled())
+            return;
+
+        GridTaskSessionImpl taskSes = jobWorker.getSession().session();
+
+        Class<?> taskCls = resolveTaskClass(taskSes.getTaskName(), null, null);
+
+        if (taskCls == null || !ctx.security().isSystemType(taskCls))
+            ctx.security().authorize(taskSes.getTaskName(), TASK_CANCEL);
+        else {
+            authorizeJobCancel(
+                jobWorker.getJob(),
+                Objects.equals(taskSes.initiatorSecurityContext().subject().id(), ctx.security().securityContext().subject().id())
+            );
+        }
+    }
+
+    /** */
+    public void authorizeJobCancel(ComputeJob job, boolean isCanceledByInitiator) {
+        Object executable = unwrap(job);
+
+        if (!ctx.security().isSystemType(executable.getClass()))
+            ctx.security().authorize(executable.getClass().getName(), TASK_CANCEL);
+        else if (executable instanceof PlatformSecurityAwareJob)
+            ctx.security().authorize(((PlatformSecurityAwareJob)executable).name(), TASK_CANCEL);
+        else if (!isCanceledByInitiator)
+            ctx.security().authorize(ADMIN_KILL);
+    }
+
+    /** */
+    private GridJobWorker findJobWorker(@Nullable final IgniteUuid sesId, @Nullable final IgniteUuid jobId) {
+        Predicate<GridJobWorker> pred = idMatch(sesId, jobId);
+
+        GridJobWorker res = findJobWorker(passiveJobs, jobId, pred);
+
+        if (res == null) {
+            res = findJobWorker(activeJobs, jobId, pred);
+
+            if (res == null)
+                res = findJobWorker(syncRunningJobs, jobId, pred);
+        }
+
+        return res;
+    }
+
+    /** */
+    private GridJobWorker findJobWorker(
+        @Nullable Map<IgniteUuid, GridJobWorker> workers,
+        @Nullable IgniteUuid jobId,
+        Predicate<GridJobWorker> pred
+    ) {
+        if (workers == null)
+            return null;
+
+        if (jobId == null) {
+            for (GridJobWorker jobWorker : workers.values()) {
+                if (jobWorker != null && pred.test(jobWorker))
+                    return jobWorker;
+            }
+
+            return null;
+        }
+        else {
+            GridJobWorker jobWorker = workers.get(jobId);
+
+            if (jobWorker != null && pred.test(jobWorker))
+                return jobWorker;
+        }
+
+        return null;
+    }
+
+    /**
+     * @param sesId Task session ID.
+     * @param jobId Job ID.
+     * @return ID workers predicate.
+     */
+    private Predicate<GridJobWorker> idMatch(@Nullable IgniteUuid sesId, @Nullable IgniteUuid jobId) {
+        assert sesId != null || jobId != null;
+
+        if (sesId == null)
+            return w -> jobId.equals(w.getJobId());
+        else if (jobId == null)
+            return w -> sesId.equals(w.getSession().getId());
+        else
+            return w -> sesId.equals(w.getSession().getId()) && jobId.equals(w.getJobId());
+    }
+
+    /**
+     * @return Interruption timeout of {@link GridJobWorker workers} (in millis) after {@link GridWorker#cancel cancel} is called.
+     */
+    public long computeJobWorkerInterruptTimeout() {
+        return computeJobWorkerInterruptTimeout.getOrDefault(ctx.config().getFailureDetectionTimeout());
     }
 }

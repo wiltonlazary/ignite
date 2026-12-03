@@ -57,7 +57,7 @@ tab:MyApp.csproj[]
 Ignite.NET supports link:https://docs.microsoft.com/en-us/dotnet/core/deploying/single-file[single file deployment] that is available in .NET Core 3 / .NET 5+.
 
 * Use the `IncludeAllContentForSelfExtract` MSBuild property to include jar files into the single-file bundle, or ship them separately.
-* See xref:net-troubleshooting.adoc#libcoreclr-not-found[Troubleshooting: DllNotFoundException] for a workaround that is required
+* See link:net-specific/net-troubleshooting#libcoreclr-not-found[Troubleshooting: DllNotFoundException] for a workaround that is required
 on .NET 5 with some Ignite versions.
 
 Publish command example:
@@ -76,7 +76,8 @@ The minimum set of jars for Ignite.NET is:
 
 * `ignite-core-{VER}.jar`
 * `cache-api-1.0.0.jar`
-* `ignite-indexing` folder (if SQL queries are used)
+* `ignite-calcite` folder (if SQL queries are used)
+* `ignite-indexing` folder (if the link:SQL/sql-calcite#legacy-h2-engine[legacy H2 SQL engine] is used)
 * `ignite-spring` folder (if a Spring XML configuration is used)
 
 === Deploying JARs to a default location:

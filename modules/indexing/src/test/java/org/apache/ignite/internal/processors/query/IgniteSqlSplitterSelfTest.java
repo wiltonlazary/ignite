@@ -1797,7 +1797,6 @@ public class IgniteSqlSplitterSelfTest extends AbstractIndexingCommonTest {
     /**
      *
      */
-    @Ignore("https://issues.apache.org/jira/browse/IGNITE-1886")
     @Test
     public void testFunctionNpe() {
         IgniteCache<Integer, User> userCache = ignite(0).createCache(
@@ -2024,10 +2023,10 @@ public class IgniteSqlSplitterSelfTest extends AbstractIndexingCommonTest {
             ignite(0).getOrCreateCache(cacheConfig(cacheName, true, Integer.class, AvgDataTypes.class));
 
         // avg 13.125; int avg 13
-        double value[] = new double[] {1, 5, 7, 8, 10.5, 13.5, 20, 40};
+        double val[] = new double[] {1, 5, 7, 8, 10.5, 13.5, 20, 40};
 
-        for (int i = 0; i < value.length; i++) {
-            Number v = value[i];
+        for (int i = 0; i < val.length; i++) {
+            Number v = val[i];
 
             cache.put(i, new AvgDataTypes(
                 v.byteValue(),
@@ -2045,6 +2044,66 @@ public class IgniteSqlSplitterSelfTest extends AbstractIndexingCommonTest {
         }
         finally {
             cache.destroy();
+        }
+    }
+
+    /**
+     * Verifies LEFT JOIN behavior when the left side is a subquery with DISTINCT and
+     * the result is filtered by a condition on the right table.
+     * The test checks that no rows are returned when there is no matching department name.
+     *
+     * @throws Exception If failed.
+     */
+    @Test
+    public void testLeftJoinWithSubquery() throws Exception {
+        IgniteCache<?, ?> cache = ignite(0).getOrCreateCache(
+                cacheConfig("psLeftJoinSubquery", true, Integer.class, Person.class)
+        );
+
+        String personTbl = "PERSON_LEFT_JOIN_SUBQUERY";
+        String depTbl = "DEPARTMENT_LEFT_JOIN_SUBQUERY";
+
+        try {
+            cache.query(new SqlFieldsQuery(
+                    "CREATE TABLE " + personTbl + " (" +
+                            "id INT PRIMARY KEY, " +
+                            "depId INT, " +
+                            "name VARCHAR" +
+                            ')'
+            )).getAll();
+
+            cache.query(new SqlFieldsQuery(
+                    "CREATE TABLE " + depTbl + " (" +
+                            "id INT PRIMARY KEY, " +
+                            "name VARCHAR" +
+                            ')'
+            )).getAll();
+
+            cache.query(new SqlFieldsQuery(
+                    "INSERT INTO " + personTbl + "(id, depId, name) VALUES (1, 1, 'Emma')"
+            )).getAll();
+
+            cache.query(new SqlFieldsQuery(
+                    "INSERT INTO " + depTbl + "(id, name) VALUES (2, 'TX')"
+            )).getAll();
+
+            List<List<?>> res = cache.query(new SqlFieldsQuery(
+                    "SELECT p.id AS person_id, p.name AS person_name, o.id AS department_id " +
+                            "FROM (SELECT DISTINCT * FROM " + personTbl + ") p " +
+                            "LEFT JOIN " + depTbl + " o ON p.depId = o.id " +
+                            "WHERE o.name = 'SQL'"
+            )).getAll();
+
+            assertTrue(res.isEmpty());
+        }
+        finally {
+            try {
+                cache.query(new SqlFieldsQuery("DROP TABLE IF EXISTS " + personTbl)).getAll();
+                cache.query(new SqlFieldsQuery("DROP TABLE IF EXISTS " + depTbl)).getAll();
+            }
+            finally {
+                cache.destroy();
+            }
         }
     }
 

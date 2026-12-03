@@ -40,6 +40,7 @@ import org.apache.ignite.internal.managers.discovery.DiscoCache;
 import org.apache.ignite.internal.processors.affinity.AffinityAssignment;
 import org.apache.ignite.internal.processors.affinity.AffinityTopologyVersion;
 import org.apache.ignite.internal.processors.affinity.GridAffinityAssignmentCache;
+import org.apache.ignite.internal.processors.cache.CacheGroupRecoveryState;
 import org.apache.ignite.internal.processors.cache.ExchangeDiscoveryEvents;
 import org.apache.ignite.internal.processors.cache.GridCacheSharedContext;
 import org.apache.ignite.internal.processors.cache.distributed.dht.GridDhtCacheEntry;
@@ -66,15 +67,13 @@ import static org.apache.ignite.internal.processors.cache.distributed.dht.topolo
 import static org.apache.ignite.internal.processors.cache.distributed.dht.topology.GridDhtPartitionState.LOST;
 import static org.apache.ignite.internal.processors.cache.distributed.dht.topology.GridDhtPartitionState.MOVING;
 import static org.apache.ignite.internal.processors.cache.distributed.dht.topology.GridDhtPartitionState.OWNING;
+import static org.apache.ignite.internal.util.lang.ClusterNodeFunc.nodeIds;
 
 /**
  * Partition topology for node which does not have any local partitions.
  */
 @GridToStringExclude
 public class GridClientPartitionTopology implements GridDhtPartitionTopology {
-    /** */
-    private static final GridDhtPartitionState[] MOVING_STATES = new GridDhtPartitionState[] {MOVING};
-
     /** If true, then check consistency. */
     private static final boolean CONSISTENCY_CHECK = false;
 
@@ -106,7 +105,7 @@ public class GridClientPartitionTopology implements GridDhtPartitionTopology {
     private volatile boolean stopping;
 
     /** A future that will be completed when topology with version topVer will be ready to use. */
-    private volatile GridDhtTopologyFuture topReadyFut;
+    private volatile GridDhtPartitionsExchangeFuture topReadyFut;
 
     /** */
     private final GridAtomicLong updateSeq = new GridAtomicLong(1);
@@ -220,7 +219,7 @@ public class GridClientPartitionTopology implements GridDhtPartitionTopology {
 
     /** {@inheritDoc} */
     @Override public void updateTopologyVersion(
-        GridDhtTopologyFuture exchFut,
+        GridDhtPartitionsExchangeFuture exchFut,
         DiscoCache discoCache,
         long updSeq,
         boolean stopping
@@ -304,9 +303,8 @@ public class GridClientPartitionTopology implements GridDhtPartitionTopology {
     /** {@inheritDoc} */
     @Override public void beforeExchange(GridDhtPartitionsExchangeFuture exchFut,
         boolean initParts,
-        boolean updateMoving)
-        throws IgniteCheckedException
-    {
+        boolean updateMoving
+    ) throws IgniteCheckedException {
         ClusterNode loc = cctx.localNode();
 
         U.writeLock(lock);
@@ -490,7 +488,17 @@ public class GridClientPartitionTopology implements GridDhtPartitionTopology {
     }
 
     /** {@inheritDoc} */
-    @Override public Collection<GridDhtLocalPartition> currentLocalPartitions() {
+    @Override public int localPartitionsNumber() {
+        return 0;
+    }
+
+    /** {@inheritDoc} */
+    @Override public Iterable<GridDhtLocalPartition> currentLocalPartitions() {
+        return Collections.emptyList();
+    }
+
+    /** {@inheritDoc} */
+    @Override public Iterable<GridDhtLocalPartition> shiftedCurrentLocalPartitions() {
         return Collections.emptyList();
     }
 
@@ -575,11 +583,10 @@ public class GridClientPartitionTopology implements GridDhtPartitionTopology {
      * @param p Partition.
      * @param topVer Topology version ({@code -1} for all nodes).
      * @param state Partition state.
-     * @param states Additional partition states.
      * @return List of nodes for the partition.
      */
-    private List<ClusterNode> nodes(int p, AffinityTopologyVersion topVer, GridDhtPartitionState state, GridDhtPartitionState... states) {
-        Collection<UUID> allIds = F.nodeIds(discoCache.cacheGroupAffinityNodes(grpId));
+    private List<ClusterNode> nodes(int p, AffinityTopologyVersion topVer, GridDhtPartitionState state) {
+        Collection<UUID> allIds = nodeIds(discoCache.cacheGroupAffinityNodes(grpId));
 
         lock.readLock().lock();
 
@@ -601,7 +608,7 @@ public class GridClientPartitionTopology implements GridDhtPartitionTopology {
                 if (topVer.topologyVersion() > 0 && !F.contains(allIds, id))
                     continue;
 
-                if (hasState(p, id, state, states)) {
+                if (hasState(p, id, state)) {
                     ClusterNode n = discoCache.node(id);
 
                     if (n != null && (topVer.topologyVersion() < 0 || n.order() <= topVer.topologyVersion()))
@@ -618,7 +625,7 @@ public class GridClientPartitionTopology implements GridDhtPartitionTopology {
 
     /** {@inheritDoc} */
     @Override public List<ClusterNode> owners(int p, AffinityTopologyVersion topVer) {
-        return nodes(p, topVer, OWNING, null);
+        return nodes(p, topVer, OWNING);
     }
 
     /** {@inheritDoc} */
@@ -667,16 +674,7 @@ public class GridClientPartitionTopology implements GridDhtPartitionTopology {
 
     /** {@inheritDoc} */
     @Override public List<ClusterNode> moving(int p) {
-        return nodes(p, AffinityTopologyVersion.NONE, MOVING, null);
-    }
-
-    /**
-     * @param p Partition.
-     * @param topVer Topology version.
-     * @return List of nodes in state OWNING or MOVING.
-     */
-    private List<ClusterNode> ownersAndMoving(int p, AffinityTopologyVersion topVer) {
-        return nodes(p, topVer, OWNING, MOVING_STATES);
+        return nodes(p, AffinityTopologyVersion.NONE, MOVING);
     }
 
     /** {@inheritDoc} */
@@ -891,6 +889,11 @@ public class GridClientPartitionTopology implements GridDhtPartitionTopology {
         // No-op on client topology.
     }
 
+    /** {@inheritDoc} */
+    @Override public void applyRecoveryData(CacheGroupRecoveryState grpState) {
+        // No-op.
+    }
+
     /**
      * Method checks is new partition map more stale than current partition map
      * New partition map is stale if topology version or update sequence are less or equal than of current map
@@ -1099,7 +1102,8 @@ public class GridClientPartitionTopology implements GridDhtPartitionTopology {
             }
 
             lostParts = null;
-        } finally {
+        }
+        finally {
             lock.writeLock().unlock();
         }
     }
@@ -1308,16 +1312,26 @@ public class GridClientPartitionTopology implements GridDhtPartitionTopology {
                     U.warn(log, "Partitions have been scheduled for rebalancing due to outdated update counter "
                         + "[grpId=" + grpId
                         + ", nodeId=" + nodeId
-                        + ", partsFull=" + S.compact(partsToRebalance)
-                        + ", partsHistorical=" + S.compact(historical) + "]");
+                        + ", partsFull=" + S.toStringSortedDistinct(partsToRebalance)
+                        + ", partsHistorical=" + S.toStringSortedDistinct(historical) + "]");
                 }
             }
 
             for (Map.Entry<Integer, Set<UUID>> entry : ownersByUpdCounters.entrySet())
                 part2node.put(entry.getKey(), entry.getValue());
 
+            if (lostParts != null) {
+                for (Integer lostPart : lostParts) {
+                    for (GridDhtPartitionMap partMap : node2part.values()) {
+                        if (partMap.containsKey(lostPart))
+                            partMap.put(lostPart, LOST);
+                    }
+                }
+            }
+
             updateSeq.incrementAndGet();
-        } finally {
+        }
+        finally {
             lock.writeLock().unlock();
         }
 
@@ -1417,11 +1431,9 @@ public class GridClientPartitionTopology implements GridDhtPartitionTopology {
      * @param p Partition.
      * @param nodeId Node ID.
      * @param match State to match.
-     * @param matches Additional states.
      * @return Filter for owners of this partition.
      */
-    private boolean hasState(final int p, @Nullable UUID nodeId, final GridDhtPartitionState match,
-        final GridDhtPartitionState... matches) {
+    private boolean hasState(final int p, @Nullable UUID nodeId, final GridDhtPartitionState match) {
         if (nodeId == null)
             return false;
 
@@ -1433,11 +1445,6 @@ public class GridClientPartitionTopology implements GridDhtPartitionTopology {
 
             if (state == match)
                 return true;
-
-            if (matches != null && matches.length > 0)
-                for (GridDhtPartitionState s : matches)
-                    if (state == s)
-                        return true;
         }
 
         return false;

@@ -26,17 +26,26 @@ public abstract class AbstractIndex implements Index {
     /** Whether index is rebuilding now. */
     private final AtomicBoolean rebuildInProgress = new AtomicBoolean(false);
 
-    /**
-     * @param val Mark or unmark index to rebuild.
-     */
-    public void markIndexRebuild(boolean val) {
+    /** {@inheritDoc} */
+    @Override public void markIndexRebuild(boolean val) {
         rebuildInProgress.compareAndSet(!val, val);
     }
 
-    /**
-     * @return Whether index is rebuilding now.
-     */
-    public boolean rebuildInProgress() {
+    /** {@inheritDoc} */
+    @Override public boolean rebuildInProgress() {
         return rebuildInProgress.get();
+    }
+
+    /** {@inheritDoc} */
+    @Override public <T extends Index> T unwrap(Class<T> clazz) {
+        if (clazz == null)
+            return null;
+
+        if (clazz.isAssignableFrom(getClass()))
+            return clazz.cast(this);
+
+        throw new IllegalArgumentException(
+            String.format("Cannot unwrap [%s] to [%s]", getClass().getName(), clazz.getName())
+        );
     }
 }

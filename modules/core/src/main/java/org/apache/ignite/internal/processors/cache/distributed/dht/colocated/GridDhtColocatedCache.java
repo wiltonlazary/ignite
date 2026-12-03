@@ -25,11 +25,11 @@ import java.util.LinkedList;
 import java.util.Map;
 import java.util.UUID;
 import org.apache.ignite.IgniteCheckedException;
+import org.apache.ignite.cache.ReadRepairStrategy;
 import org.apache.ignite.cluster.ClusterNode;
 import org.apache.ignite.internal.IgniteInternalFuture;
 import org.apache.ignite.internal.cluster.ClusterTopologyCheckedException;
 import org.apache.ignite.internal.processors.affinity.AffinityTopologyVersion;
-import org.apache.ignite.internal.processors.cache.CacheEntryPredicate;
 import org.apache.ignite.internal.processors.cache.CacheObject;
 import org.apache.ignite.internal.processors.cache.CacheOperationContext;
 import org.apache.ignite.internal.processors.cache.EntryGetResult;
@@ -44,7 +44,7 @@ import org.apache.ignite.internal.processors.cache.IgniteCacheExpiryPolicy;
 import org.apache.ignite.internal.processors.cache.KeyCacheObject;
 import org.apache.ignite.internal.processors.cache.distributed.GridDistributedCacheEntry;
 import org.apache.ignite.internal.processors.cache.distributed.GridDistributedLockCancelledException;
-import org.apache.ignite.internal.processors.cache.distributed.GridDistributedUnlockRequest;
+import org.apache.ignite.internal.processors.cache.distributed.GridNearUnlockRequest;
 import org.apache.ignite.internal.processors.cache.distributed.dht.GridDhtCacheEntry;
 import org.apache.ignite.internal.processors.cache.distributed.dht.GridDhtEmbeddedFuture;
 import org.apache.ignite.internal.processors.cache.distributed.dht.GridDhtFinishedFuture;
@@ -58,11 +58,7 @@ import org.apache.ignite.internal.processors.cache.distributed.near.GridNearLock
 import org.apache.ignite.internal.processors.cache.distributed.near.GridNearSingleGetResponse;
 import org.apache.ignite.internal.processors.cache.distributed.near.GridNearTransactionalCache;
 import org.apache.ignite.internal.processors.cache.distributed.near.GridNearTxLocal;
-import org.apache.ignite.internal.processors.cache.distributed.near.GridNearUnlockRequest;
 import org.apache.ignite.internal.processors.cache.distributed.near.consistency.GridNearReadRepairCheckOnlyFuture;
-import org.apache.ignite.internal.processors.cache.mvcc.MvccQueryTracker;
-import org.apache.ignite.internal.processors.cache.mvcc.MvccSnapshot;
-import org.apache.ignite.internal.processors.cache.mvcc.MvccUtils;
 import org.apache.ignite.internal.processors.cache.persistence.CacheDataRow;
 import org.apache.ignite.internal.processors.cache.transactions.IgniteTxKey;
 import org.apache.ignite.internal.processors.cache.transactions.IgniteTxLocalEx;
@@ -71,7 +67,6 @@ import org.apache.ignite.internal.util.future.GridEmbeddedFuture;
 import org.apache.ignite.internal.util.future.GridFinishedFuture;
 import org.apache.ignite.internal.util.lang.IgnitePair;
 import org.apache.ignite.internal.util.typedef.C2;
-import org.apache.ignite.internal.util.typedef.CI1;
 import org.apache.ignite.internal.util.typedef.CI2;
 import org.apache.ignite.internal.util.typedef.CX1;
 import org.apache.ignite.internal.util.typedef.F;
@@ -79,7 +74,6 @@ import org.apache.ignite.internal.util.typedef.internal.CU;
 import org.apache.ignite.internal.util.typedef.internal.S;
 import org.apache.ignite.internal.util.typedef.internal.U;
 import org.apache.ignite.plugin.security.SecurityPermission;
-import org.apache.ignite.transactions.TransactionIsolation;
 import org.jetbrains.annotations.Nullable;
 
 /**
@@ -119,26 +113,32 @@ public class GridDhtColocatedCache<K, V> extends GridDhtTransactionalCacheAdapte
     }
 
     /** {@inheritDoc} */
+    @Override public void onKernalStart() throws IgniteCheckedException {
+        super.onKernalStart();
+
+        assert !ctx.isRecoveryMode() : "Registering message handlers in recovery mode [cacheName=" + name() + ']';
+
+        ctx.io().addCacheHandler(
+            ctx.cacheId(),
+            ctx.startTopologyVersion(),
+            GridNearGetResponse.class,
+            (CI2<UUID, GridNearGetResponse>)this::processNearGetResponse);
+
+        ctx.io().addCacheHandler(
+            ctx.cacheId(),
+            ctx.startTopologyVersion(),
+            GridNearSingleGetResponse.class,
+            (CI2<UUID, GridNearSingleGetResponse>)this::processNearSingleGetResponse);
+
+        ctx.io().addCacheHandler(
+            ctx.cacheId(),
+            ctx.startTopologyVersion(),
+            GridNearLockResponse.class,
+            (CI2<UUID, GridNearLockResponse>)this::processNearLockResponse);
+    }
+
+    /** {@inheritDoc} */
     @Override public void start() throws IgniteCheckedException {
-        super.start();
-
-        ctx.io().addCacheHandler(ctx.cacheId(), GridNearGetResponse.class, new CI2<UUID, GridNearGetResponse>() {
-            @Override public void apply(UUID nodeId, GridNearGetResponse res) {
-                processNearGetResponse(nodeId, res);
-            }
-        });
-
-        ctx.io().addCacheHandler(ctx.cacheId(), GridNearSingleGetResponse.class, new CI2<UUID, GridNearSingleGetResponse>() {
-            @Override public void apply(UUID nodeId, GridNearSingleGetResponse res) {
-                processNearSingleGetResponse(nodeId, res);
-            }
-        });
-
-        ctx.io().addCacheHandler(ctx.cacheId(), GridNearLockResponse.class, new CI2<UUID, GridNearLockResponse>() {
-            @Override public void apply(UUID nodeId, GridNearLockResponse res) {
-                processNearLockResponse(nodeId, res);
-            }
-        });
     }
 
     /**
@@ -186,15 +186,14 @@ public class GridDhtColocatedCache<K, V> extends GridDhtTransactionalCacheAdapte
         final boolean needVer) {
         ctx.checkSecurity(SecurityPermission.CACHE_READ);
 
-        GridNearTxLocal tx = checkCurrentTx();
+        GridNearTxLocal tx = ctx.tm().threadLocalTx(ctx);
 
         final CacheOperationContext opCtx = ctx.operationContextPerCall();
 
         final boolean recovery = opCtx != null && opCtx.recovery();
-        final boolean readRepair = opCtx != null && opCtx.readRepair();
+        final ReadRepairStrategy readRepairStrategy = opCtx != null ? opCtx.readRepairStrategy() : null;
 
-        // Get operation bypass Tx in Mvcc mode.
-        if (!ctx.mvccEnabled() && tx != null && !tx.implicit() && !skipTx) {
+        if (tx != null && !tx.implicit() && !skipTx) {
             return asyncOp(tx, new AsyncOp<V>() {
                 @Override public IgniteInternalFuture<V> op(GridNearTxLocal tx, AffinityTopologyVersion readyTopVer) {
                     IgniteInternalFuture<Map<Object, Object>> fut = tx.getAllAsync(ctx,
@@ -204,8 +203,10 @@ public class GridDhtColocatedCache<K, V> extends GridDhtTransactionalCacheAdapte
                         skipVals,
                         false,
                         opCtx != null && opCtx.skipStore(),
+                        opCtx != null && opCtx.skipReadThrough(),
+                        opCtx != null && opCtx.keepBinaryInInterceptor(),
                         recovery,
-                        readRepair,
+                        readRepairStrategy,
                         needVer);
 
                     return fut.chain(new CX1<IgniteInternalFuture<Map<Object, Object>>, V>() {
@@ -228,39 +229,19 @@ public class GridDhtColocatedCache<K, V> extends GridDhtTransactionalCacheAdapte
             }, opCtx, /*retry*/false);
         }
 
-        MvccSnapshot mvccSnapshot = null;
-        MvccQueryTracker mvccTracker = null;
-
-        if (ctx.mvccEnabled()) {
-            try {
-                if (tx != null)
-                    mvccSnapshot = MvccUtils.requestSnapshot(tx);
-                else {
-                    mvccTracker = MvccUtils.mvccTracker(ctx, null);
-
-                    mvccSnapshot = mvccTracker.snapshot();
-                }
-
-                assert mvccSnapshot != null;
-            }
-            catch (IgniteCheckedException ex) {
-                return new GridFinishedFuture<>(ex);
-            }
-        }
-
         AffinityTopologyVersion topVer;
 
         if (tx != null)
             topVer = tx.topologyVersion();
-        else if (mvccTracker != null)
-            topVer = mvccTracker.topologyVersion();
         else
             topVer = ctx.affinity().affinityTopologyVersion();
 
-        if (readRepair) {
+        if (readRepairStrategy != null) {
             return new GridNearReadRepairCheckOnlyFuture(
+                topVer,
                 ctx,
                 Collections.singleton(ctx.toCacheKeyObject(key)),
+                readRepairStrategy,
                 opCtx == null || !opCtx.skipStore(),
                 taskName,
                 deserializeBinary,
@@ -284,21 +265,9 @@ public class GridDhtColocatedCache<K, V> extends GridDhtTransactionalCacheAdapte
             needVer,
             /*keepCacheObjects*/false,
             opCtx != null && opCtx.recovery(),
-            null,
-            mvccSnapshot);
+            null);
 
         fut.init();
-
-        if (mvccTracker != null) {
-            final MvccQueryTracker mvccTracker0 = mvccTracker;
-
-            fut.listen(new CI1<IgniteInternalFuture<Object>>() {
-                @Override public void apply(IgniteInternalFuture<Object> future) {
-                    if (future.isDone())
-                        mvccTracker0.onDone();
-                }
-            });
-        }
 
         return (IgniteInternalFuture<V>)fut;
     }
@@ -311,7 +280,7 @@ public class GridDhtColocatedCache<K, V> extends GridDhtTransactionalCacheAdapte
         String taskName,
         final boolean deserializeBinary,
         final boolean recovery,
-        final boolean readRepair,
+        final ReadRepairStrategy readRepairStrategy,
         final boolean skipVals,
         final boolean needVer
     ) {
@@ -322,11 +291,11 @@ public class GridDhtColocatedCache<K, V> extends GridDhtTransactionalCacheAdapte
 
         warnIfUnordered(keys, BulkOperation.GET);
 
-        GridNearTxLocal tx = checkCurrentTx();
+        GridNearTxLocal tx = ctx.tm().threadLocalTx(ctx);
 
         final CacheOperationContext opCtx = ctx.operationContextPerCall();
 
-        if (!ctx.mvccEnabled() && tx != null && !tx.implicit() && !skipTx) {
+        if (tx != null && !tx.implicit() && !skipTx) {
             return asyncOp(tx, new AsyncOp<Map<K, V>>(keys) {
                 /** {@inheritDoc} */
                 @Override public IgniteInternalFuture<Map<K, V>> op(GridNearTxLocal tx,
@@ -338,46 +307,28 @@ public class GridDhtColocatedCache<K, V> extends GridDhtTransactionalCacheAdapte
                         skipVals,
                         false,
                         opCtx != null && opCtx.skipStore(),
+                        opCtx != null && opCtx.skipReadThrough(),
+                        opCtx != null && opCtx.keepBinaryInInterceptor(),
                         recovery,
-                        readRepair,
+                        readRepairStrategy,
                         needVer);
                 }
             }, opCtx, /*retry*/false);
-        }
-
-        MvccSnapshot mvccSnapshot = null;
-        MvccQueryTracker mvccTracker = null;
-
-        if (ctx.mvccEnabled()) {
-            try {
-                if (tx != null)
-                    mvccSnapshot = MvccUtils.requestSnapshot(tx);
-                else {
-                    mvccTracker = MvccUtils.mvccTracker(ctx, null);
-
-                    mvccSnapshot = mvccTracker.snapshot();
-                }
-
-                assert mvccSnapshot != null;
-            }
-            catch (IgniteCheckedException ex) {
-                return new GridFinishedFuture<>(ex);
-            }
         }
 
         AffinityTopologyVersion topVer;
 
         if (tx != null)
             topVer = tx.topologyVersion();
-        else if (mvccTracker != null)
-            topVer = mvccTracker.topologyVersion();
         else
             topVer = ctx.affinity().affinityTopologyVersion();
 
-        if (readRepair) {
+        if (readRepairStrategy != null) {
             return new GridNearReadRepairCheckOnlyFuture(
+                topVer,
                 ctx,
                 ctx.cacheKeysView(keys),
+                readRepairStrategy,
                 opCtx == null || !opCtx.skipStore(),
                 taskName,
                 deserializeBinary,
@@ -389,7 +340,7 @@ public class GridDhtColocatedCache<K, V> extends GridDhtTransactionalCacheAdapte
                 tx).multi();
         }
 
-        IgniteInternalFuture<Map<K, V>> fut = loadAsync(
+        return loadAsync(
             ctx.cacheKeysView(keys),
             opCtx == null || !opCtx.skipStore(),
             forcePrimary,
@@ -401,23 +352,8 @@ public class GridDhtColocatedCache<K, V> extends GridDhtTransactionalCacheAdapte
             skipVals,
             needVer,
             false,
-            null,
-            mvccSnapshot
+            null
         );
-
-        if (mvccTracker != null) {
-            final MvccQueryTracker mvccTracker0 = mvccTracker;
-
-            fut.listen(new CI1<IgniteInternalFuture<Map<K, V>>>() {
-                /** {@inheritDoc} */
-                @Override public void apply(IgniteInternalFuture<Map<K, V>> future) {
-                    if (future.isDone())
-                        mvccTracker0.onDone();
-                }
-            });
-        }
-
-        return fut;
     }
 
     /**
@@ -446,7 +382,6 @@ public class GridDhtColocatedCache<K, V> extends GridDhtTransactionalCacheAdapte
         boolean needVer,
         boolean keepCacheObj,
         boolean recovery,
-        @Nullable MvccSnapshot mvccSnapshot,
         @Nullable String txLbl
     ) {
         GridPartitionedSingleGetFuture fut = new GridPartitionedSingleGetFuture(ctx,
@@ -461,8 +396,7 @@ public class GridDhtColocatedCache<K, V> extends GridDhtTransactionalCacheAdapte
             needVer,
             keepCacheObj,
             recovery,
-            txLbl,
-            mvccSnapshot);
+            txLbl);
 
         fut.init();
 
@@ -481,7 +415,6 @@ public class GridDhtColocatedCache<K, V> extends GridDhtTransactionalCacheAdapte
      * @param needVer If {@code true} returns values as tuples containing value and version.
      * @param keepCacheObj Keep cache objects flag.
      * @param txLbl Transaction label.
-     * @param mvccSnapshot Mvcc snapshot.
      * @return Load future.
      */
     public final IgniteInternalFuture<Map<K, V>> loadAsync(
@@ -496,11 +429,8 @@ public class GridDhtColocatedCache<K, V> extends GridDhtTransactionalCacheAdapte
         boolean skipVals,
         boolean needVer,
         boolean keepCacheObj,
-        @Nullable String txLbl,
-        @Nullable MvccSnapshot mvccSnapshot
+        @Nullable String txLbl
     ) {
-        assert (mvccSnapshot == null) == !ctx.mvccEnabled();
-
         if (keys == null || keys.isEmpty())
             return new GridFinishedFuture<>(Collections.<K, V>emptyMap());
 
@@ -521,9 +451,7 @@ public class GridDhtColocatedCache<K, V> extends GridDhtTransactionalCacheAdapte
 
                 for (KeyCacheObject key : keys) {
                     if (readNoEntry) {
-                        CacheDataRow row = mvccSnapshot != null ?
-                            ctx.offheap().mvccRead(ctx, key, mvccSnapshot) :
-                            ctx.offheap().read(ctx, key);
+                        CacheDataRow row = ctx.offheap().read(ctx, key);
 
                         if (row != null) {
                             long expireTime = row.expireTime();
@@ -695,7 +623,6 @@ public class GridDhtColocatedCache<K, V> extends GridDhtTransactionalCacheAdapte
             needVer,
             keepCacheObj,
             txLbl,
-            mvccSnapshot,
             null);
 
         fut.init(topVer);
@@ -711,11 +638,10 @@ public class GridDhtColocatedCache<K, V> extends GridDhtTransactionalCacheAdapte
     @Override public IgniteInternalFuture<Boolean> lockAllAsync(
         Collection<KeyCacheObject> keys,
         long timeout,
+        long waitTimeout,
         @Nullable IgniteTxLocalEx tx,
-        boolean isInvalidate,
         boolean isRead,
         boolean retval,
-        @Nullable TransactionIsolation isolation,
         long createTtl,
         long accessTtl
     ) {
@@ -731,10 +657,12 @@ public class GridDhtColocatedCache<K, V> extends GridDhtTransactionalCacheAdapte
             isRead,
             retval,
             timeout,
+            waitTimeout,
             createTtl,
             accessTtl,
-            CU.empty0(),
             opCtx != null && opCtx.skipStore(),
+            opCtx != null && opCtx.skipReadThrough(),
+            opCtx != null && opCtx.keepBinaryInInterceptor(),
             opCtx != null && opCtx.isKeepBinary(),
             opCtx != null && opCtx.recovery());
 
@@ -752,9 +680,11 @@ public class GridDhtColocatedCache<K, V> extends GridDhtTransactionalCacheAdapte
     }
 
     /** {@inheritDoc} */
-    @Override public void unlockAll(Collection<? extends K> keys) {
+    @Override public boolean unlockAll(Collection<? extends K> keys) {
         if (keys.isEmpty())
-            return;
+            return true;
+
+        boolean locked = true;
 
         try {
             GridCacheVersion ver = null;
@@ -809,15 +739,14 @@ public class GridDhtColocatedCache<K, V> extends GridDhtTransactionalCacheAdapte
                             GridNearUnlockRequest req = map.get(primary);
 
                             if (req == null) {
-                                map.put(primary, req = new GridNearUnlockRequest(ctx.cacheId(), keyCnt,
-                                    ctx.deploymentEnabled()));
+                                map.put(primary, req = new GridNearUnlockRequest(ctx.cacheId(), keyCnt));
 
                                 req.version(ver);
                             }
 
                             KeyCacheObject key0 = entry != null ? entry.key() : cacheKey;
 
-                            req.addKey(key0, ctx);
+                            req.addKey(key0);
                         }
                         else
                             locKeys.add(cacheKey);
@@ -829,10 +758,12 @@ public class GridDhtColocatedCache<K, V> extends GridDhtTransactionalCacheAdapte
                         log.debug("Current thread still owns lock (or there are no other nodes)" +
                             " [lock=" + lock + ", curThreadId=" + Thread.currentThread().getId() + ']');
                 }
+                else
+                    locked = false;
             }
 
             if (ver == null)
-                return;
+                return locked;
 
             if (!locKeys.isEmpty())
                 removeLocks(ctx.localNodeId(), ver, locKeys, true);
@@ -840,7 +771,7 @@ public class GridDhtColocatedCache<K, V> extends GridDhtTransactionalCacheAdapte
             for (Map.Entry<ClusterNode, GridNearUnlockRequest> mapping : map.entrySet()) {
                 ClusterNode n = mapping.getKey();
 
-                GridDistributedUnlockRequest req = mapping.getValue();
+                GridNearUnlockRequest req = mapping.getValue();
 
                 assert !n.isLocal();
 
@@ -863,6 +794,8 @@ public class GridDhtColocatedCache<K, V> extends GridDhtTransactionalCacheAdapte
         catch (IgniteCheckedException ex) {
             U.error(log, "Failed to unlock the lock for keys: " + keys, ex);
         }
+
+        return locked;
     }
 
     /**
@@ -877,96 +810,90 @@ public class GridDhtColocatedCache<K, V> extends GridDhtTransactionalCacheAdapte
         if (keys.isEmpty())
             return;
 
-        try {
-            int keyCnt = -1;
+        int keyCnt = -1;
 
-            Map<ClusterNode, GridNearUnlockRequest> map = null;
+        Map<ClusterNode, GridNearUnlockRequest> map = null;
 
-            Collection<KeyCacheObject> locKeys = new LinkedList<>();
+        Collection<KeyCacheObject> locKeys = new LinkedList<>();
 
-            for (KeyCacheObject key : keys) {
-                IgniteTxKey txKey = ctx.txKey(key);
+        for (KeyCacheObject key : keys) {
+            IgniteTxKey txKey = ctx.txKey(key);
 
-                GridCacheMvccCandidate lock = ctx.mvcc().removeExplicitLock(threadId, txKey, ver);
+            GridCacheMvccCandidate lock = ctx.mvcc().removeExplicitLock(threadId, txKey, ver);
 
-                if (lock != null) {
-                    AffinityTopologyVersion topVer = lock.topologyVersion();
+            if (lock != null) {
+                AffinityTopologyVersion topVer = lock.topologyVersion();
 
-                    if (map == null) {
-                        Collection<ClusterNode> affNodes = CU.affinityNodes(ctx, topVer);
+                if (map == null) {
+                    Collection<ClusterNode> affNodes = CU.affinityNodes(ctx, topVer);
 
-                        keyCnt = (int)Math.ceil((double)keys.size() / affNodes.size());
+                    keyCnt = (int)Math.ceil((double)keys.size() / affNodes.size());
 
-                        map = U.newHashMap(affNodes.size());
-                    }
-
-                    ClusterNode primary = ctx.affinity().primaryByKey(key, topVer);
-
-                    if (primary == null) {
-                        if (log.isDebugEnabled())
-                            log.debug("Failed to remove locks (all partition nodes left the grid).");
-
-                        continue;
-                    }
-
-                    if (!primary.isLocal()) {
-                        // Send request to remove from remote nodes.
-                        GridNearUnlockRequest req = map.get(primary);
-
-                        if (req == null) {
-                            map.put(primary, req = new GridNearUnlockRequest(ctx.cacheId(), keyCnt,
-                                ctx.deploymentEnabled()));
-
-                            req.version(ver);
-                        }
-
-                        GridCacheEntryEx entry = peekEx(key);
-
-                        KeyCacheObject key0 = entry != null ? entry.key() : key;
-
-                        req.addKey(key0, ctx);
-                    }
-                    else
-                        locKeys.add(key);
+                    map = U.newHashMap(affNodes.size());
                 }
-            }
 
-            if (!locKeys.isEmpty())
-                removeLocks(ctx.localNodeId(), ver, locKeys, true);
+                ClusterNode primary = ctx.affinity().primaryByKey(key, topVer);
 
-            if (map == null || map.isEmpty())
-                return;
+                if (primary == null) {
+                    if (log.isDebugEnabled())
+                        log.debug("Failed to remove locks (all partition nodes left the grid).");
 
-            IgnitePair<Collection<GridCacheVersion>> versPair = ctx.tm().versions(ver);
-
-            Collection<GridCacheVersion> committed = versPair.get1();
-            Collection<GridCacheVersion> rolledback = versPair.get2();
-
-            for (Map.Entry<ClusterNode, GridNearUnlockRequest> mapping : map.entrySet()) {
-                ClusterNode n = mapping.getKey();
-
-                GridDistributedUnlockRequest req = mapping.getValue();
-
-                if (!F.isEmpty(req.keys())) {
-                    req.completedVersions(committed, rolledback);
-
-                    try {
-                        // We don't wait for reply to this message.
-                        ctx.io().send(n, req, ctx.ioPolicy());
-                    }
-                    catch (ClusterTopologyCheckedException e) {
-                        if (log.isDebugEnabled())
-                            log.debug("Failed to send unlock request (node has left the grid) [keys=" + req.keys() +
-                                ", n=" + n + ", e=" + e + ']');
-                    }
-                    catch (IgniteCheckedException e) {
-                        U.error(log, "Failed to send unlock request [keys=" + req.keys() + ", n=" + n + ']', e);
-                    }
+                    continue;
                 }
+
+                if (!primary.isLocal()) {
+                    // Send request to remove from remote nodes.
+                    GridNearUnlockRequest req = map.get(primary);
+
+                    if (req == null) {
+                        map.put(primary, req = new GridNearUnlockRequest(ctx.cacheId(), keyCnt));
+
+                        req.version(ver);
+                    }
+
+                    GridCacheEntryEx entry = peekEx(key);
+
+                    KeyCacheObject key0 = entry != null ? entry.key() : key;
+
+                    req.addKey(key0);
+                }
+                else
+                    locKeys.add(key);
             }
         }
-        catch (IgniteCheckedException ex) {
-            U.error(log, "Failed to unlock the lock for keys: " + keys, ex);
+
+        if (!locKeys.isEmpty())
+            removeLocks(ctx.localNodeId(), ver, locKeys, true);
+
+        if (map == null || map.isEmpty())
+            return;
+
+        IgnitePair<Collection<GridCacheVersion>> versPair = ctx.tm().versions(ver);
+
+        Collection<GridCacheVersion> committed = versPair.get1();
+        Collection<GridCacheVersion> rolledback = versPair.get2();
+
+        for (Map.Entry<ClusterNode, GridNearUnlockRequest> mapping : map.entrySet()) {
+            ClusterNode n = mapping.getKey();
+
+            GridNearUnlockRequest req = mapping.getValue();
+
+            if (!F.isEmpty(req.keys())) {
+                req.completedVersions(committed, rolledback);
+
+                try {
+                    // We don't wait for reply to this message.
+                    ctx.io().send(n, req, ctx.ioPolicy());
+                }
+                catch (ClusterTopologyCheckedException e) {
+                    if (log.isDebugEnabled())
+                        log.debug("Failed to send unlock request (node has left the grid) [keys=" + req.keys() +
+                            ", n=" + n + ", e=" + e + ']');
+                }
+                catch (IgniteCheckedException e) {
+                    U.error(log, "Failed to send unlock request [keys=" + req.keys() + ", n=" + n + ']', e);
+                }
+            }
         }
     }
 
@@ -980,10 +907,12 @@ public class GridDhtColocatedCache<K, V> extends GridDhtTransactionalCacheAdapte
      * @param txRead Tx read.
      * @param retval Return value flag.
      * @param timeout Lock timeout.
+     * @param waitTimeout Lock wait timeout.
      * @param createTtl TTL for create operation.
      * @param accessTtl TTL for read operation.
-     * @param filter filter Optional filter.
      * @param skipStore Skip store flag.
+     * @param skipReadThrough Skip read-through cache store flag.
+     * @param keepBinaryInInterceptor Handle binary in interceptor operation flag.
      * @return Lock future.
      */
     IgniteInternalFuture<Exception> lockAllAsync(
@@ -996,10 +925,12 @@ public class GridDhtColocatedCache<K, V> extends GridDhtTransactionalCacheAdapte
         final boolean txRead,
         final boolean retval,
         final long timeout,
+        final long waitTimeout,
         final long createTtl,
         final long accessTtl,
-        @Nullable final CacheEntryPredicate[] filter,
         final boolean skipStore,
+        final boolean skipReadThrough,
+        boolean keepBinaryInInterceptor,
         final boolean keepBinary
     ) {
         assert keys != null;
@@ -1021,10 +952,12 @@ public class GridDhtColocatedCache<K, V> extends GridDhtTransactionalCacheAdapte
                 txRead,
                 retval,
                 timeout,
+                waitTimeout,
                 createTtl,
                 accessTtl,
-                filter,
                 skipStore,
+                skipReadThrough,
+                keepBinaryInInterceptor,
                 keepBinary);
         }
         else {
@@ -1043,10 +976,12 @@ public class GridDhtColocatedCache<K, V> extends GridDhtTransactionalCacheAdapte
                             txRead,
                             retval,
                             timeout,
+                            waitTimeout,
                             createTtl,
                             accessTtl,
-                            filter,
                             skipStore,
+                            skipReadThrough,
+                            keepBinaryInInterceptor,
                             keepBinary);
                     }
                 }
@@ -1064,10 +999,12 @@ public class GridDhtColocatedCache<K, V> extends GridDhtTransactionalCacheAdapte
      * @param txRead Tx read.
      * @param retval Return value flag.
      * @param timeout Lock timeout.
+     * @param waitTimeout Lock wait timeout.
      * @param createTtl TTL for create operation.
      * @param accessTtl TTL for read operation.
-     * @param filter filter Optional filter.
      * @param skipStore Skip store flag.
+     * @param skipReadThrough Skip read-through cache store flag.
+     * @param keepBinaryInInterceptor Handle binary in interceptor operation flag.
      * @return Lock future.
      */
     private IgniteInternalFuture<Exception> lockAllAsync0(
@@ -1080,10 +1017,12 @@ public class GridDhtColocatedCache<K, V> extends GridDhtTransactionalCacheAdapte
         final boolean txRead,
         boolean retval,
         final long timeout,
+        long waitTimeout,
         final long createTtl,
         final long accessTtl,
-        @Nullable final CacheEntryPredicate[] filter,
         boolean skipStore,
+        boolean skipReadThrough,
+        boolean keepBinaryInInterceptor,
         boolean keepBinary) {
         int cnt = keys.size();
 
@@ -1096,12 +1035,14 @@ public class GridDhtColocatedCache<K, V> extends GridDhtTransactionalCacheAdapte
                 txRead,
                 retval,
                 timeout,
+                waitTimeout,
                 tx,
                 threadId,
                 createTtl,
                 accessTtl,
-                filter,
                 skipStore,
+                skipReadThrough,
+                keepBinaryInInterceptor,
                 keepBinary);
 
             // Add before mapping.
@@ -1148,7 +1089,7 @@ public class GridDhtColocatedCache<K, V> extends GridDhtTransactionalCacheAdapte
                     @Override public Exception apply(Boolean b, Exception e) {
                         if (e != null)
                             e = U.unwrap(e);
-                        else if (!b)
+                        else if (!b && !CU.isWaitTimeoutExpiresFirst(waitTimeout, timeout))
                             e = new GridCacheLockTimeoutException(ver);
 
                         return e;
@@ -1170,7 +1111,10 @@ public class GridDhtColocatedCache<K, V> extends GridDhtTransactionalCacheAdapte
                 createTtl,
                 accessTtl,
                 skipStore,
-                keepBinary);
+                skipReadThrough,
+                keepBinaryInInterceptor,
+                keepBinary,
+                waitTimeout);
 
             return new GridDhtEmbeddedFuture<>(
                 new C2<GridCacheReturn, Exception, Exception>() {
@@ -1178,8 +1122,8 @@ public class GridDhtColocatedCache<K, V> extends GridDhtTransactionalCacheAdapte
                         Exception e) {
                         if (e != null)
                             e = U.unwrap(e);
-
-                        assert !tx.empty();
+                        else if (ret != null && !ret.success())
+                            e = new GridCacheLockTimeoutException(ver);
 
                         return e;
                     }

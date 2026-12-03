@@ -39,7 +39,6 @@ import org.apache.ignite.IgniteJdbcThinDataSource;
 import org.apache.ignite.configuration.CacheConfiguration;
 import org.apache.ignite.configuration.ClientConnectorConfiguration;
 import org.apache.ignite.configuration.IgniteConfiguration;
-import org.apache.ignite.internal.binary.BinaryMarshaller;
 import org.apache.ignite.internal.jdbc.thin.JdbcThinConnection;
 import org.apache.ignite.internal.jdbc.thin.JdbcThinTcpIo;
 import org.apache.ignite.testframework.GridTestUtils;
@@ -51,13 +50,10 @@ import org.junit.Test;
 @SuppressWarnings("ThrowableNotThrown")
 public class JdbcThinDataSourceSelfTest extends JdbcThinAbstractSelfTest {
     /** {@inheritDoc} */
-    @SuppressWarnings("deprecation")
     @Override protected IgniteConfiguration getConfiguration(String igniteInstanceName) throws Exception {
         IgniteConfiguration cfg = super.getConfiguration(igniteInstanceName);
 
         cfg.setCacheConfiguration(cacheConfiguration(DEFAULT_CACHE_NAME));
-
-        cfg.setMarshaller(new BinaryMarshaller());
 
         return cfg;
     }
@@ -132,16 +128,18 @@ public class JdbcThinDataSourceSelfTest extends JdbcThinAbstractSelfTest {
     public void testResetUrl() throws Exception {
         IgniteJdbcThinDataSource ids = new IgniteJdbcThinDataSource();
 
-        ids.setUrl("jdbc:ignite:thin://127.0.0.1:10800/test?lazy=true");
+        ids.setUrl("jdbc:ignite:thin://127.0.0.1:10800/test");
 
         assertEquals("test", ids.getSchema());
-        assertTrue(ids.isLazy());
 
         ids.setUrl("jdbc:ignite:thin://mydomain.org,localhost?collocated=true");
 
         assertNull(ids.getSchema());
-        assertFalse(ids.isLazy());
         assertTrue(ids.isCollocated());
+
+        ids.setUrl("jdbc:ignite:thin://127.0.0.1:10800?local=true");
+
+        assertTrue(ids.isLocal());
     }
 
     /**
@@ -159,18 +157,18 @@ public class JdbcThinDataSourceSelfTest extends JdbcThinAbstractSelfTest {
                 assertFalse(io.connectionProperties().isAutoCloseServerCursor());
                 assertFalse(io.connectionProperties().isCollocated());
                 assertFalse(io.connectionProperties().isEnforceJoinOrder());
-                assertFalse(io.connectionProperties().isLazy());
                 assertFalse(io.connectionProperties().isDistributedJoins());
                 assertFalse(io.connectionProperties().isReplicatedOnly());
+                assertFalse(io.connectionProperties().isLocal());
             }
         }
 
         ids.setAutoCloseServerCursor(true);
         ids.setCollocated(true);
         ids.setEnforceJoinOrder(true);
-        ids.setLazy(true);
         ids.setDistributedJoins(true);
         ids.setReplicatedOnly(true);
+        ids.setLocal(true);
 
         try (Connection conn = ids.getConnection()) {
 
@@ -178,9 +176,9 @@ public class JdbcThinDataSourceSelfTest extends JdbcThinAbstractSelfTest {
                 assertTrue(io.connectionProperties().isAutoCloseServerCursor());
                 assertTrue(io.connectionProperties().isCollocated());
                 assertTrue(io.connectionProperties().isEnforceJoinOrder());
-                assertTrue(io.connectionProperties().isLazy());
                 assertTrue(io.connectionProperties().isDistributedJoins());
                 assertTrue(io.connectionProperties().isReplicatedOnly());
+                assertTrue(io.connectionProperties().isLocal());
             }
         }
     }

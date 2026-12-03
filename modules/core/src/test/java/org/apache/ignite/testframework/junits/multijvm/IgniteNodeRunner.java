@@ -29,6 +29,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
 import com.thoughtworks.xstream.XStream;
+import com.thoughtworks.xstream.security.AnyTypePermission;
 import org.apache.ignite.Ignite;
 import org.apache.ignite.IgniteCheckedException;
 import org.apache.ignite.Ignition;
@@ -38,9 +39,7 @@ import org.apache.ignite.internal.processors.cache.GridCacheAbstractFullApiSelfT
 import org.apache.ignite.internal.util.GridJavaProcess;
 import org.apache.ignite.internal.util.typedef.X;
 import org.apache.ignite.internal.util.typedef.internal.U;
-import org.apache.ignite.marshaller.Marshaller;
 import org.apache.ignite.spi.discovery.tcp.TcpDiscoverySpi;
-import org.apache.ignite.testframework.junits.IgniteTestResources;
 import sun.jvmstat.monitor.HostIdentifier;
 import sun.jvmstat.monitor.MonitoredHost;
 import sun.jvmstat.monitor.MonitoredVm;
@@ -69,9 +68,48 @@ public class IgniteNodeRunner {
 
         X.println("Starting Ignite Node... Args=" + Arrays.toString(args));
 
+        startParentPipeWatcher();
+        
         IgniteConfiguration cfg = readCfgFromFileAndDeleteFile(args[0]);
 
         ignite = Ignition.start(cfg);
+    }
+
+    /**
+     * Checks that parent process is alive.
+     *
+     * <p>We listen on {@code System.in} because this node runner is started by the parent JVM via
+     * {@link ProcessBuilder}, where {@code System.in} is a pipe from the parent. When the parent process exits,
+     * the write-end of the pipe is closed and {@code System.in.read()} returns EOF. We treat this as a signal
+     * to stop Ignite and terminate the process.</p>
+     */
+    private static void startParentPipeWatcher() {
+        Thread thread = new Thread(() -> {
+            try {
+                while (System.in.read() != -1) {
+                    // No-op
+                }
+            }
+            catch (IOException e) {
+                X.println("Failed to read parent stdin pipe, stopping Ignite node: " + e);
+            }
+
+            X.println("Parent JVM stdin pipe is closed, stopping Ignite node");
+
+            try {
+                if (ignite != null)
+                    Ignition.stop(ignite.name(), true);
+            }
+            catch (Throwable e) {
+                X.println("Failed to stop Ignite node after parent pipe closure: " + e);
+            }
+            finally {
+                System.exit(0);
+            }
+        }, "ignite-parent-pipe-watcher");
+
+        thread.setDaemon(true);
+        thread.start();
     }
 
     /**
@@ -99,7 +137,7 @@ public class IgniteNodeRunner {
     public static String storeToFile(IgniteConfiguration cfg, boolean resetDiscovery) throws IOException, IgniteCheckedException {
         String fileName = IGNITE_CONFIGURATION_FILE + cfg.getNodeId();
 
-        storeToFile(cfg, fileName, true, resetDiscovery);
+        storeToFile(cfg, fileName, resetDiscovery);
 
         return fileName;
     }
@@ -109,19 +147,14 @@ public class IgniteNodeRunner {
      *
      * @param cfg Ignite Configuration.
      * @param fileName A name of file where the configuration was stored.
-     * @param resetMarshaller Reset marshaller configuration to default.
      * @param resetDiscovery Reset discovery configuration to default.
      * @throws IOException If failed.
      * @see #readCfgFromFileAndDeleteFile(String)
      */
     public static void storeToFile(IgniteConfiguration cfg, String fileName,
-        boolean resetMarshaller,
         boolean resetDiscovery) throws IOException, IgniteCheckedException {
         try (OutputStream out = new BufferedOutputStream(new FileOutputStream(fileName))) {
             IgniteConfiguration cfg0 = new IgniteConfiguration(cfg);
-
-            if (resetMarshaller)
-                cfg0.setMarshaller(null);
 
             if (resetDiscovery)
                 cfg0.setDiscoverySpi(null);
@@ -141,20 +174,15 @@ public class IgniteNodeRunner {
      * @return Readed configuration.
      * @throws IOException If failed.
      * @see #storeToFile(IgniteConfiguration, boolean)
-     * @throws IgniteCheckedException On error.
      */
     private static IgniteConfiguration readCfgFromFileAndDeleteFile(String fileName)
-        throws IOException, IgniteCheckedException {
+        throws IOException {
         try (BufferedReader cfgReader = new BufferedReader(new FileReader(fileName))) {
-            IgniteConfiguration cfg = (IgniteConfiguration)new XStream().fromXML(cfgReader);
+            XStream xstream = new XStream();
 
-            if (cfg.getMarshaller() == null) {
-                Marshaller marsh = IgniteTestResources.getMarshaller();
+            xstream.addPermission(AnyTypePermission.ANY);
 
-                cfg.setMarshaller(marsh);
-            }
-
-            X.println("Configured marshaller class: " + cfg.getMarshaller().getClass().getName());
+            IgniteConfiguration cfg = (IgniteConfiguration)xstream.fromXML(cfgReader);
 
             if (cfg.getDiscoverySpi() == null) {
                 TcpDiscoverySpi disco = new TcpDiscoverySpi();

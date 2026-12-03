@@ -67,10 +67,6 @@ import org.apache.ignite.internal.processors.cache.distributed.dht.topology.Grid
 import org.apache.ignite.internal.processors.cache.distributed.near.GridNearCacheAdapter;
 import org.apache.ignite.internal.processors.cache.distributed.near.GridNearTxPrepareRequest;
 import org.apache.ignite.internal.processors.cache.distributed.near.GridNearTxPrepareResponse;
-import org.apache.ignite.internal.processors.cache.mvcc.MvccSnapshot;
-import org.apache.ignite.internal.processors.cache.mvcc.MvccUpdateVersionAware;
-import org.apache.ignite.internal.processors.cache.mvcc.MvccVersionAware;
-import org.apache.ignite.internal.processors.cache.mvcc.txlog.TxState;
 import org.apache.ignite.internal.processors.cache.transactions.IgniteInternalTx;
 import org.apache.ignite.internal.processors.cache.transactions.IgniteTxEntry;
 import org.apache.ignite.internal.processors.cache.transactions.IgniteTxKey;
@@ -78,8 +74,6 @@ import org.apache.ignite.internal.processors.cache.transactions.TxCounters;
 import org.apache.ignite.internal.processors.cache.version.GridCacheVersion;
 import org.apache.ignite.internal.processors.dr.GridDrType;
 import org.apache.ignite.internal.processors.timeout.GridTimeoutObjectAdapter;
-import org.apache.ignite.internal.processors.tracing.MTC;
-import org.apache.ignite.internal.processors.tracing.Span;
 import org.apache.ignite.internal.transactions.IgniteTxOptimisticCheckedException;
 import org.apache.ignite.internal.transactions.IgniteTxRollbackCheckedException;
 import org.apache.ignite.internal.util.GridLeanSet;
@@ -109,8 +103,6 @@ import static org.apache.ignite.internal.processors.cache.GridCacheOperation.NOO
 import static org.apache.ignite.internal.processors.cache.GridCacheOperation.READ;
 import static org.apache.ignite.internal.processors.cache.GridCacheOperation.TRANSFORM;
 import static org.apache.ignite.internal.processors.cache.GridCacheOperation.UPDATE;
-import static org.apache.ignite.internal.processors.tracing.MTC.TraceSurroundings;
-import static org.apache.ignite.internal.processors.tracing.SpanType.TX_DHT_PREPARE;
 import static org.apache.ignite.internal.util.lang.GridFunc.isEmpty;
 import static org.apache.ignite.transactions.TransactionState.PREPARED;
 
@@ -122,9 +114,6 @@ public final class GridDhtTxPrepareFuture extends GridCacheCompoundFuture<Ignite
     implements GridCacheVersionedFuture<GridNearTxPrepareResponse>, IgniteDiagnosticAware {
     /** */
     private static final long serialVersionUID = 0L;
-
-    /** Tracing span. */
-    private Span span;
 
     /** Logger reference. */
     private static final AtomicReference<IgniteLogger> logRef = new AtomicReference<>();
@@ -194,8 +183,8 @@ public final class GridDhtTxPrepareFuture extends GridCacheCompoundFuture<Ignite
     /** Near mini future id. */
     private int nearMiniId;
 
-    /** DHT versions map. */
-    private Map<IgniteTxKey, GridCacheVersion> dhtVerMap;
+    /** DHT version keys. */
+    private Collection<IgniteTxKey> dhtVerKeys;
 
     /** {@code True} if this is last prepare operation for node. */
     private boolean last;
@@ -237,7 +226,7 @@ public final class GridDhtTxPrepareFuture extends GridCacheCompoundFuture<Ignite
      * @param tx Transaction.
      * @param timeout Timeout.
      * @param nearMiniId Near mini future id.
-     * @param dhtVerMap DHT versions map.
+     * @param dhtVerKeys Keys whose DHT version is verified.
      * @param last {@code True} if this is last prepare operation for node.
      * @param retVal Return value flag.
      */
@@ -246,7 +235,7 @@ public final class GridDhtTxPrepareFuture extends GridCacheCompoundFuture<Ignite
         final GridDhtTxLocalAdapter tx,
         long timeout,
         int nearMiniId,
-        Map<IgniteTxKey, GridCacheVersion> dhtVerMap,
+        Collection<IgniteTxKey> dhtVerKeys,
         boolean last,
         boolean retVal
     ) {
@@ -254,7 +243,7 @@ public final class GridDhtTxPrepareFuture extends GridCacheCompoundFuture<Ignite
 
         this.cctx = cctx;
         this.tx = tx;
-        this.dhtVerMap = dhtVerMap;
+        this.dhtVerKeys = dhtVerKeys;
         this.last = last;
         this.deploymentLdrId = U.contextDeploymentClassLoaderId(cctx.kernalContext());
 
@@ -382,7 +371,7 @@ public final class GridDhtTxPrepareFuture extends GridCacheCompoundFuture<Ignite
             cctx.database().checkpointReadLock();
 
             try {
-                if ((txEntry.op() == CREATE || txEntry.op() == UPDATE) &&
+                if ((txEntry.op() == CREATE || txEntry.op() == UPDATE || txEntry.op() == TRANSFORM) &&
                     txEntry.conflictExpireTime() == CU.EXPIRE_TIME_CALCULATE) {
                     if (expiry != null) {
                         cached.unswap(true);
@@ -403,7 +392,7 @@ public final class GridDhtTxPrepareFuture extends GridCacheCompoundFuture<Ignite
                     tx.nearOnOriginatingNode() || tx.hasInterceptor();
 
                 if (readOld) {
-                    boolean readThrough = !txEntry.skipStore() &&
+                    boolean readThrough = !txEntry.skipStore() && !txEntry.skipReadThrough() &&
                         (txEntry.op() == TRANSFORM || ((retVal || hasFilters) && cacheCtx.config().isLoadPreviousValue()));
 
                     boolean evt = retVal || txEntry.op() == TRANSFORM;
@@ -446,18 +435,18 @@ public final class GridDhtTxPrepareFuture extends GridCacheCompoundFuture<Ignite
                                 CacheInvokeEntry<Object, Object> invokeEntry = new CacheInvokeEntry<>(key, val,
                                     txEntry.cached().version(), keepBinary, txEntry.cached());
 
-                                EntryProcessor<Object, Object, Object> processor = t.get1();
+                                EntryProcessor<Object, Object, Object> proc = t.get1();
 
                                 IgniteThread.onEntryProcessorEntered(false);
 
                                 if (cctx.kernalContext().deploy().enabled() &&
-                                    cctx.kernalContext().deploy().isGlobalLoader(processor.getClass().getClassLoader())) {
+                                    cctx.kernalContext().deploy().isGlobalLoader(proc.getClass().getClassLoader())) {
                                     U.restoreDeploymentContext(cctx.kernalContext(), cctx.kernalContext()
-                                        .deploy().getClassLoaderId(processor.getClass().getClassLoader()));
+                                        .deploy().getClassLoaderId(proc.getClass().getClassLoader()));
                                 }
 
                                 try {
-                                    procRes = processor.process(invokeEntry, t.get2());
+                                    procRes = proc.process(invokeEntry, t.get2());
 
                                     val = cacheCtx.toCacheObject(invokeEntry.getValue(true));
 
@@ -498,6 +487,7 @@ public final class GridDhtTxPrepareFuture extends GridCacheCompoundFuture<Ignite
                             }
 
                             txEntry.entryProcessorCalculatedValue(new T2<>(op, op == NOOP ? null : val));
+                            txEntry.noop(op == NOOP);
 
                             if (retVal) {
                                 if (err != null || procRes != null)
@@ -528,8 +518,7 @@ public final class GridDhtTxPrepareFuture extends GridCacheCompoundFuture<Ignite
                 }
 
                 // Send old value in case if rebalancing is not finished.
-                final boolean sndOldVal = !cacheCtx.isLocal() &&
-                    !cacheCtx.topology().rebalanceFinished(tx.topologyVersion());
+                final boolean sndOldVal = !cacheCtx.topology().rebalanceFinished(tx.topologyVersion());
 
                 if (sndOldVal) {
                     if (oldVal == null && !readOld) {
@@ -544,9 +533,6 @@ public final class GridDhtTxPrepareFuture extends GridCacheCompoundFuture<Ignite
                             /*expiryPlc*/null,
                             /*keepBinary*/true);
                     }
-
-                    if (oldVal != null)
-                        oldVal.prepareMarshal(cacheCtx.cacheObjectContext());
 
                     txEntry.oldValue(oldVal);
                 }
@@ -668,9 +654,6 @@ public final class GridDhtTxPrepareFuture extends GridCacheCompoundFuture<Ignite
         for (IgniteTxEntry txEntry : checkEntries) {
             GridCacheContext cacheCtx = txEntry.context();
 
-            if (cacheCtx.isLocal())
-                continue;
-
             GridDistributedCacheEntry entry = (GridDistributedCacheEntry)txEntry.cached();
 
             if (entry == null) {
@@ -760,106 +743,104 @@ public final class GridDhtTxPrepareFuture extends GridCacheCompoundFuture<Ignite
 
     /** {@inheritDoc} */
     @Override public boolean onDone(GridNearTxPrepareResponse res0, Throwable err) {
-        try (TraceSurroundings ignored2 = MTC.support(span)) {
-            assert err != null || (initialized() && !hasPending()) : "On done called for prepare future that has " +
-                "pending mini futures: " + this;
+        assert err != null || (initialized() && !hasPending()) : "On done called for prepare future that has " +
+            "pending mini futures: " + this;
 
-            ERR_UPD.compareAndSet(this, null, err);
+        ERR_UPD.compareAndSet(this, null, err);
 
-            // Must clear prepare future before response is sent or listeners are notified.
-            if (tx.optimistic())
-                tx.clearPrepareFuture(this);
+        // Must clear prepare future before response is sent or listeners are notified.
+        if (tx.optimistic())
+            tx.clearPrepareFuture(this);
 
-            // Do not commit one-phase commit transaction if originating node has near cache enabled.
-            if (tx.commitOnPrepare()) {
-                assert last;
+        // Do not commit one-phase commit transaction if originating node has near cache enabled.
+        if (tx.commitOnPrepare()) {
+            assert last;
 
-                Throwable prepErr = this.err;
+            Throwable prepErr = this.err;
 
-                // Must create prepare response before transaction is committed to grab correct return value.
-                final GridNearTxPrepareResponse res = createPrepareResponse(prepErr);
+            // Must create prepare response before transaction is committed to grab correct return value.
+            final GridNearTxPrepareResponse res = createPrepareResponse(prepErr);
 
-                onComplete(res);
+            onComplete(res);
 
-                if (tx.markFinalizing(IgniteInternalTx.FinalizationStatus.USER_FINISH)) {
-                    CIX1<IgniteInternalFuture<IgniteInternalTx>> resClo =
-                        new CIX1<IgniteInternalFuture<IgniteInternalTx>>() {
-                            @Override public void applyx(IgniteInternalFuture<IgniteInternalTx> fut) {
-                                if (res.error() == null && fut.error() != null)
-                                    res.error(fut.error());
+            if (tx.markFinalizing(IgniteInternalTx.FinalizationStatus.USER_FINISH)) {
+                CIX1<IgniteInternalFuture<IgniteInternalTx>> resClo =
+                    new CIX1<IgniteInternalFuture<IgniteInternalTx>>() {
+                        @Override public void applyx(IgniteInternalFuture<IgniteInternalTx> fut) {
+                            if (res.error() == null && fut.error() != null)
+                                res.error(fut.error());
 
-                                if (REPLIED_UPD.compareAndSet(GridDhtTxPrepareFuture.this, 0, 1))
-                                    sendPrepareResponse(res);
-                            }
-                        };
-
-                    try {
-                        if (prepErr == null) {
-                            try {
-                                tx.commitAsync().listen(resClo);
-                            }
-                            catch (Throwable e) {
-                                res.error(e);
-
-                                tx.systemInvalidate(true);
-
-                                try {
-                                    tx.rollbackAsync().listen(resClo);
-                                }
-                                catch (Throwable e1) {
-                                    e.addSuppressed(e1);
-                                }
-
-                                throw e;
-                            }
+                            if (REPLIED_UPD.compareAndSet(GridDhtTxPrepareFuture.this, 0, 1))
+                                sendPrepareResponse(res);
                         }
-                        else if (!cctx.kernalContext().isStopping()) {
+                    };
+
+                try {
+                    if (prepErr == null) {
+                        try {
+                            tx.commitAsync().listen(resClo);
+                        }
+                        catch (Throwable e) {
+                            res.error(e);
+
+                            tx.systemInvalidate(true);
+
                             try {
                                 tx.rollbackAsync().listen(resClo);
                             }
-                            catch (Throwable e) {
-                                if (err != null)
-                                    err.addSuppressed(e);
-
-                                throw err;
+                            catch (Throwable e1) {
+                                e.addSuppressed(e1);
                             }
+
+                            throw e;
                         }
                     }
-                    catch (Throwable e) {
-                        tx.logTxFinishErrorSafe(log, true, e);
+                    else if (!cctx.kernalContext().isStopping()) {
+                        try {
+                            tx.rollbackAsync().listen(resClo);
+                        }
+                        catch (Throwable e) {
+                            if (err != null)
+                                err.addSuppressed(e);
 
-                        cctx.kernalContext().failure().process(new FailureContext(FailureType.CRITICAL_ERROR, e));
+                            throw err;
+                        }
                     }
                 }
+                catch (Throwable e) {
+                    tx.logTxFinishErrorSafe(log, true, e);
+
+                    cctx.kernalContext().failure().process(new FailureContext(FailureType.CRITICAL_ERROR, e));
+                }
+            }
+
+            return true;
+        }
+        else {
+            if (REPLIED_UPD.compareAndSet(this, 0, 1)) {
+                GridNearTxPrepareResponse res = createPrepareResponse(this.err);
+
+                // Will call super.onDone().
+                onComplete(res);
+
+                sendPrepareResponse(res);
 
                 return true;
             }
             else {
-                if (REPLIED_UPD.compareAndSet(this, 0, 1)) {
-                    GridNearTxPrepareResponse res = createPrepareResponse(this.err);
-
-                    // Will call super.onDone().
-                    onComplete(res);
-
-                    sendPrepareResponse(res);
-
-                    return true;
+                // Other thread is completing future. Wait for it to complete.
+                try {
+                    if (err != null)
+                        get();
                 }
-                else {
-                    // Other thread is completing future. Wait for it to complete.
-                    try {
-                        if (err != null)
-                            get();
-                    }
-                    catch (IgniteInterruptedException e) {
-                        onError(new IgniteCheckedException("Got interrupted while waiting for replies to be sent.", e));
-                    }
-                    catch (IgniteCheckedException ignored) {
-                        // No-op, get() was just synchronization.
-                    }
-
-                    return false;
+                catch (IgniteInterruptedException e) {
+                    onError(new IgniteCheckedException("Got interrupted while waiting for replies to be sent.", e));
                 }
+                catch (IgniteCheckedException ignored) {
+                    // No-op, get() was just synchronization.
+                }
+
+                return false;
             }
         }
     }
@@ -884,7 +865,7 @@ public final class GridDhtTxPrepareFuture extends GridCacheCompoundFuture<Ignite
             }
 
             try {
-                cctx.io().send(tx.nearNodeId(), res, tx.ioPolicy());
+                cctx.tm().sendTransactionMessage(tx.nearNodeId(), res, tx, tx.ioPolicy());
 
                 if (msgLog.isDebugEnabled()) {
                     msgLog.debug("DHT prepare fut, sent response [txId=" + tx.nearXidVersion() +
@@ -930,7 +911,7 @@ public final class GridDhtTxPrepareFuture extends GridCacheCompoundFuture<Ignite
             prepErr,
             null,
             tx.onePhaseCommit(),
-            tx.activeCachesDeploymentEnabled());
+            false);
 
         if (prepErr == null) {
             if (tx.needReturnValue() || tx.nearOnOriginatingNode() || tx.hasInterceptor())
@@ -960,6 +941,8 @@ public final class GridDhtTxPrepareFuture extends GridCacheCompoundFuture<Ignite
      * @param res Response being sent.
      */
     private void addDhtValues(GridNearTxPrepareResponse res) {
+        Collection<IgniteTxKey> added = new HashSet<>();
+
         // Interceptor on near node needs old values to execute callbacks.
         if (req.writes() != null) {
             for (IgniteTxEntry e : req.writes()) {
@@ -977,8 +960,11 @@ public final class GridDhtTxPrepareFuture extends GridCacheCompoundFuture<Ignite
 
                         CacheObject val0 = entry.valueBytes();
 
-                        if (val0 != null)
+                        if (val0 != null) {
                             res.addOwnedValue(txEntry.txKey(), dhtVer, val0);
+
+                            added.add(txEntry.txKey());
+                        }
 
                         break;
                     }
@@ -990,13 +976,13 @@ public final class GridDhtTxPrepareFuture extends GridCacheCompoundFuture<Ignite
             }
         }
 
-        for (Map.Entry<IgniteTxKey, GridCacheVersion> ver : dhtVerMap.entrySet()) {
-            IgniteTxEntry txEntry = tx.entry(ver.getKey());
+        for (IgniteTxKey key : dhtVerKeys) {
+            IgniteTxEntry txEntry = tx.entry(key);
 
-            if (res.hasOwnedValue(ver.getKey()))
+            if (added.contains(key))
                 continue;
 
-            assert txEntry != null : ver;
+            assert txEntry != null : key;
 
             GridCacheContext cacheCtx = txEntry.context();
 
@@ -1004,13 +990,7 @@ public final class GridDhtTxPrepareFuture extends GridCacheCompoundFuture<Ignite
                 try {
                     GridCacheEntryEx entry = txEntry.cached();
 
-                    GridCacheVersion dhtVer = entry.version();
-
-                    if (ver.getValue() == null || !ver.getValue().equals(dhtVer)) {
-                        CacheObject val0 = entry.valueBytes();
-
-                        res.addOwnedValue(txEntry.txKey(), dhtVer, val0);
-                    }
+                    res.addOwnedValue(txEntry.txKey(), entry.version(), entry.valueBytes());
 
                     break;
                 }
@@ -1084,59 +1064,56 @@ public final class GridDhtTxPrepareFuture extends GridCacheCompoundFuture<Ignite
      */
     public void prepare(GridNearTxPrepareRequest req) {
         assert req != null;
-        try (MTC.TraceSurroundings ignored =
-                 MTC.supportContinual(span = cctx.kernalContext().tracing().create(TX_DHT_PREPARE, MTC.span()))) {
-            if (tx.empty() && !req.queryUpdate()) {
-                tx.setRollbackOnly();
+        if (tx.empty()) {
+            tx.setRollbackOnly();
 
-                onDone((GridNearTxPrepareResponse) null);
-            }
-
-            this.req = req;
-
-            ClusterNode node = cctx.discovery().node(tx.topologyVersion(), tx.nearNodeId());
-
-            if (node != null) {
-                GridDhtTopologyFuture topFut = cctx.exchange().lastFinishedFuture();
-
-                if (topFut != null) {
-                    IgniteCheckedException err = tx.txState().validateTopology(cctx, isEmpty(req.writes()), topFut);
-
-                    if (err != null)
-                        onDone(null, err);
-                }
-            }
-
-            boolean ser = tx.serializable() && tx.optimistic();
-
-            if (!F.isEmpty(req.writes()) || (ser && !F.isEmpty(req.reads()))) {
-                Map<Integer, Collection<KeyCacheObject>> forceKeys = null;
-
-                for (IgniteTxEntry entry : req.writes())
-                    forceKeys = checkNeedRebalanceKeys(entry, forceKeys);
-
-                if (ser) {
-                    for (IgniteTxEntry entry : req.reads())
-                        forceKeys = checkNeedRebalanceKeys(entry, forceKeys);
-                }
-
-                forceKeysFut = forceRebalanceKeys(forceKeys);
-            }
-
-            readyLocks();
-
-            // Start timeout tracking after 'readyLocks' to avoid race with timeout processing.
-            if (timeoutObj != null) {
-                cctx.time().addTimeoutObject(timeoutObj);
-
-                // Fix race with add/remove timeout object if locks are mapped from another
-                // thread before timeout object is enqueued.
-                if (tx.onePhaseCommit())
-                    timeoutAddedLatch.countDown();
-            }
-
-            mapIfLocked();
+            onDone((GridNearTxPrepareResponse)null);
         }
+
+        this.req = req;
+
+        ClusterNode node = cctx.discovery().node(tx.topologyVersion(), tx.nearNodeId());
+
+        if (node != null) {
+            GridDhtTopologyFuture topFut = cctx.exchange().lastFinishedFuture();
+
+            if (topFut != null) {
+                IgniteCheckedException err = tx.txState().validateTopology(cctx, isEmpty(req.writes()), topFut);
+
+                if (err != null)
+                    onDone(null, err);
+            }
+        }
+
+        boolean ser = tx.serializable() && tx.optimistic();
+
+        if (!F.isEmpty(req.writes()) || (ser && !F.isEmpty(req.reads()))) {
+            Map<Integer, Collection<KeyCacheObject>> forceKeys = null;
+
+            for (IgniteTxEntry entry : req.writes())
+                forceKeys = checkNeedRebalanceKeys(entry, forceKeys);
+
+            if (ser) {
+                for (IgniteTxEntry entry : req.reads())
+                    forceKeys = checkNeedRebalanceKeys(entry, forceKeys);
+            }
+
+            forceKeysFut = forceRebalanceKeys(forceKeys);
+        }
+
+        readyLocks();
+
+        // Start timeout tracking after 'readyLocks' to avoid race with timeout processing.
+        if (timeoutObj != null) {
+            cctx.time().addTimeoutObject(timeoutObj);
+
+            // Fix race with add/remove timeout object if locks are mapped from another
+            // thread before timeout object is enqueued.
+            if (tx.onePhaseCommit())
+                timeoutAddedLatch.countDown();
+        }
+
+        mapIfLocked();
     }
 
     /**
@@ -1336,7 +1313,7 @@ public final class GridDhtTxPrepareFuture extends GridCacheCompoundFuture<Ignite
 
                     assert entry != null && entry.cached() != null : entry;
 
-                    // Counter shouldn't be reserved for mvcc, local cache entries, NOOP operations and NOOP transforms.
+                    // Counter shouldn't be reserved for local cache entries, NOOP operations and NOOP transforms.
                     if (!entry.cached().isLocal() && entry.op() != NOOP &&
                         !(entry.op() == TRANSFORM &&
                             (entry.entryProcessorCalculatedValue() == null || // Possible for txs over cachestore
@@ -1356,11 +1333,7 @@ public final class GridDhtTxPrepareFuture extends GridCacheCompoundFuture<Ignite
                 return;
 
             if (last) {
-                if (!tx.txState().mvccEnabled()) {
-                    /** For MVCC counters are assigned on enlisting. */
-                    /** See usage of {@link TxCounters#incrementUpdateCounter(int, int)} ) */
-                    tx.calculatePartitionUpdateCounters();
-                }
+                tx.calculatePartitionUpdateCounters();
 
                 recheckOnePhaseCommit();
 
@@ -1400,23 +1373,15 @@ public final class GridDhtTxPrepareFuture extends GridCacheCompoundFuture<Ignite
      *
      */
     private void sendPrepareRequests() {
-        assert !tx.txState().mvccEnabled() || !tx.onePhaseCommit() || tx.mvccSnapshot() != null;
-
         int miniId = 0;
 
         assert tx.transactionNodes() != null;
 
         final long timeout = timeoutObj != null ? timeoutObj.timeout : 0;
 
-        // Do not need process active transactions on backups.
-        MvccSnapshot mvccSnapshot = tx.mvccSnapshot();
-
-        if (mvccSnapshot != null)
-            mvccSnapshot = mvccSnapshot.withoutActiveTransactions();
-
         // Create mini futures.
         for (GridDistributedTxMapping dhtMapping : tx.dhtMap().values()) {
-            assert !dhtMapping.empty() || dhtMapping.queryUpdate();
+            assert !dhtMapping.empty();
 
             ClusterNode n = dhtMapping.primary();
 
@@ -1428,7 +1393,7 @@ public final class GridDhtTxPrepareFuture extends GridCacheCompoundFuture<Ignite
 
             Collection<IgniteTxEntry> dhtWrites = dhtMapping.writes();
 
-            if (!dhtMapping.queryUpdate() && F.isEmpty(dhtWrites) && F.isEmpty(nearWrites))
+            if (F.isEmpty(dhtWrites) && F.isEmpty(nearWrites))
                 continue;
 
             MiniFuture fut = new MiniFuture(n.id(), ++miniId, dhtMapping, nearMapping);
@@ -1450,13 +1415,9 @@ public final class GridDhtTxPrepareFuture extends GridCacheCompoundFuture<Ignite
                 true,
                 tx.onePhaseCommit(),
                 tx.taskNameHash(),
-                tx.activeCachesDeploymentEnabled(),
                 tx.storeWriteThrough(),
                 retVal,
-                mvccSnapshot,
                 cctx.tm().txHandler().filterUpdateCountersForBackupNode(tx, n));
-
-            req.queryUpdate(dhtMapping.queryUpdate());
 
             int idx = 0;
 
@@ -1520,7 +1481,7 @@ public final class GridDhtTxPrepareFuture extends GridCacheCompoundFuture<Ignite
             assert req.transactionNodes() != null;
 
             try {
-                cctx.io().send(n, req, tx.ioPolicy());
+                cctx.tm().sendTransactionMessage(n, req, tx, tx.ioPolicy());
 
                 if (msgLog.isDebugEnabled()) {
                     msgLog.debug("DHT prepare fut, sent request dht [txId=" + tx.nearXidVersion() +
@@ -1564,10 +1525,8 @@ public final class GridDhtTxPrepareFuture extends GridCacheCompoundFuture<Ignite
                     true,
                     tx.onePhaseCommit(),
                     tx.taskNameHash(),
-                    tx.activeCachesDeploymentEnabled(),
                     tx.storeWriteThrough(),
                     retVal,
-                    mvccSnapshot,
                     null);
 
                 for (IgniteTxEntry entry : nearMapping.entries()) {
@@ -1947,8 +1906,8 @@ public final class GridDhtTxPrepareFuture extends GridCacheCompoundFuture<Ignite
                 }
 
                 // Process invalid partitions (no need to remap).
-                if (!F.isEmpty(res.invalidPartitionsByCacheId())) {
-                    Map<Integer, int[]> invalidPartsMap = res.invalidPartitionsByCacheId();
+                if (!F.isEmpty(res.invalidPartitions())) {
+                    Map<Integer, int[]> invalidPartsMap = res.invalidPartitions();
 
                     for (Iterator<IgniteTxEntry> it = dhtMapping.entries().iterator(); it.hasNext();) {
                         IgniteTxEntry entry = it.next();
@@ -1964,7 +1923,7 @@ public final class GridDhtTxPrepareFuture extends GridCacheCompoundFuture<Ignite
                         }
                     }
 
-                    if (!dhtMapping.queryUpdate() && dhtMapping.empty()) {
+                    if (dhtMapping.empty()) {
                         dhtMap.remove(nodeId);
 
                         if (log.isDebugEnabled())
@@ -1977,7 +1936,7 @@ public final class GridDhtTxPrepareFuture extends GridCacheCompoundFuture<Ignite
 
                 boolean rec = cctx.gridEvents().isRecordable(EVT_CACHE_REBALANCE_OBJECT_LOADED);
 
-                for (GridCacheEntryInfo info : res.preloadEntries()) {
+                for (GridCacheEntryInfo info : F.emptyIfNull(res.preloadEntries())) {
                     GridCacheContext<?, ?> cacheCtx = cctx.cacheContext(info.cacheId());
 
                     GridCacheAdapter<?, ?> cache0 = cacheCtx.cache();
@@ -1995,10 +1954,6 @@ public final class GridDhtTxPrepareFuture extends GridCacheCompoundFuture<Ignite
                         try {
                             if (entry.initialValue(info.value(),
                                 info.version(),
-                                cacheCtx.mvccEnabled() ? ((MvccVersionAware)info).mvccVersion() : null,
-                                cacheCtx.mvccEnabled() ? ((MvccUpdateVersionAware)info).newMvccVersion() : null,
-                                cacheCtx.mvccEnabled() ? ((MvccVersionAware)info).mvccTxState() : TxState.NA,
-                                cacheCtx.mvccEnabled() ? ((MvccUpdateVersionAware)info).newMvccTxState() : TxState.NA,
                                 info.ttl(),
                                 info.expireTime(),
                                 true,

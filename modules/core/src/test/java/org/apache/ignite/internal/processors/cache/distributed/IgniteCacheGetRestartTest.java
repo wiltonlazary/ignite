@@ -33,7 +33,6 @@ import org.apache.ignite.configuration.NearCacheConfiguration;
 import org.apache.ignite.internal.IgniteInternalFuture;
 import org.apache.ignite.internal.processors.cache.IgniteCacheProxy;
 import org.apache.ignite.internal.util.typedef.internal.U;
-import org.apache.ignite.spi.communication.tcp.TcpCommunicationSpi;
 import org.apache.ignite.testframework.GridTestUtils;
 import org.apache.ignite.testframework.junits.common.GridCommonAbstractTest;
 import org.junit.Test;
@@ -48,7 +47,7 @@ import static org.apache.ignite.cache.CacheWriteSynchronizationMode.FULL_SYNC;
  */
 public class IgniteCacheGetRestartTest extends GridCommonAbstractTest {
     /** */
-    private static final long TEST_TIME = 60_000;
+    private static final long TEST_TIME = GridTestUtils.SF.applyLB(60_000, 10_000);
 
     /** */
     private static final int SRVS = 3;
@@ -57,7 +56,7 @@ public class IgniteCacheGetRestartTest extends GridCommonAbstractTest {
     private static final int CLIENTS = 1;
 
     /** */
-    private static final int KEYS = 100_000;
+    private static final int KEYS = GridTestUtils.SF.applyLB(100_000, 10_000);
 
     /** */
     private ThreadLocal<Boolean> client = new ThreadLocal<>();
@@ -65,8 +64,6 @@ public class IgniteCacheGetRestartTest extends GridCommonAbstractTest {
     /** {@inheritDoc} */
     @Override protected IgniteConfiguration getConfiguration(String igniteInstanceName) throws Exception {
         IgniteConfiguration cfg = super.getConfiguration(igniteInstanceName);
-
-        ((TcpCommunicationSpi)cfg.getCommunicationSpi()).setSharedMemoryPort(-1);
 
         Boolean clientMode = client.get();
 
@@ -157,8 +154,11 @@ public class IgniteCacheGetRestartTest extends GridCommonAbstractTest {
         ignite(0).createCache(ccfg);
 
         try {
-            if (ccfg.getNearConfiguration() != null)
+            if (ccfg.getNearConfiguration() != null) {
+                awaitCacheOnClient(ignite(SRVS), ccfg.getName());
+
                 ignite(SRVS).createNearCache(ccfg.getName(), new NearCacheConfiguration<>());
+            }
 
             try (IgniteDataStreamer<Object, Object> streamer = ignite(0).dataStreamer(ccfg.getName())) {
                 streamer.allowOverwrite(true);

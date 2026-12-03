@@ -20,7 +20,6 @@ package org.apache.ignite.internal.processors.datastructures;
 
 import java.io.Externalizable;
 import javax.cache.processor.EntryProcessorException;
-import org.apache.ignite.IgniteCacheRestartingException;
 import org.apache.ignite.IgniteCheckedException;
 import org.apache.ignite.IgniteException;
 import org.apache.ignite.IgniteLogger;
@@ -28,8 +27,6 @@ import org.apache.ignite.internal.GridKernalContext;
 import org.apache.ignite.internal.processors.cache.GridCacheContext;
 import org.apache.ignite.internal.processors.cache.IgniteInternalCache;
 import org.apache.ignite.internal.processors.cluster.IgniteChangeGlobalStateSupport;
-import org.apache.ignite.internal.util.future.GridFutureAdapter;
-import org.apache.ignite.internal.util.future.IgniteFutureImpl;
 import org.apache.ignite.internal.util.typedef.internal.U;
 
 /**
@@ -42,9 +39,6 @@ public abstract class AtomicDataStructureProxy<V extends AtomicDataStructureValu
 
     /** Removed flag. */
     protected volatile boolean rmvd;
-
-    /** Suspended future. */
-    private volatile GridFutureAdapter<Void> suspendFut;
 
     /** Check removed flag. */
     private volatile boolean rmvCheck;
@@ -75,10 +69,11 @@ public abstract class AtomicDataStructureProxy<V extends AtomicDataStructureValu
      * @param key Structure key.
      * @param cacheView Cache projection.
      */
-    public AtomicDataStructureProxy(String name,
+    public AtomicDataStructureProxy(
+        String name,
         GridCacheInternalKey key,
-        IgniteInternalCache<GridCacheInternalKey, V> cacheView)
-    {
+        IgniteInternalCache<GridCacheInternalKey, V> cacheView
+    ) {
         assert key != null;
         assert cacheView != null;
 
@@ -114,16 +109,11 @@ public abstract class AtomicDataStructureProxy<V extends AtomicDataStructureValu
     /**
      * Check removed status.
      *
-     * @throws IllegalStateException If removed.
+     * @throws IgniteException If removed.
      */
-    protected void checkRemoved() throws IllegalStateException {
+    protected void checkRemoved() throws IgniteException {
         if (rmvd)
             throw removedError();
-
-        GridFutureAdapter<Void> suspendFut0 = suspendFut;
-
-        if (suspendFut0 != null && !suspendFut0.isDone())
-            throw suspendedError();
 
         if (rmvCheck) {
             try {
@@ -162,7 +152,7 @@ public abstract class AtomicDataStructureProxy<V extends AtomicDataStructureValu
         }
 
         if (cause instanceof IgniteCheckedException)
-            return U.convertException((IgniteCheckedException) cause);
+            return U.convertException((IgniteCheckedException)cause);
         else if (cause instanceof EntryProcessorException)
             return new IgniteException(cause.getMessage(), cause);
         else {
@@ -175,15 +165,8 @@ public abstract class AtomicDataStructureProxy<V extends AtomicDataStructureValu
     /**
      * @return Error.
      */
-    private IllegalStateException removedError() {
-        return new IllegalStateException("Sequence was removed from cache: " + name);
-    }
-
-    /**
-     * @return Error.
-     */
-    private IllegalStateException suspendedError() {
-        throw new IgniteCacheRestartingException(new IgniteFutureImpl<>(suspendFut), ctx.name());
+    private IgniteException removedError() {
+        return new IgniteException("Sequence was removed from cache: " + name);
     }
 
     /** {@inheritDoc} */
@@ -197,21 +180,6 @@ public abstract class AtomicDataStructureProxy<V extends AtomicDataStructureValu
     }
 
     /** {@inheritDoc} */
-    @Override public void suspend() {
-        suspendFut = new GridFutureAdapter<>();
-    }
-
-    /** {@inheritDoc} */
-    @Override public void restart(IgniteInternalCache cache) {
-        invalidateLocalState();
-
-        cacheView = cache;
-        ctx = cache.context();
-        rmvCheck = true;
-        suspendFut.onDone();
-    }
-
-    /** {@inheritDoc} */
     @Override public void onActivate(GridKernalContext kctx) throws IgniteCheckedException {
         this.ctx = kctx.cache().<GridCacheInternalKey, V>context().cacheContext(ctx.cacheId());
         this.cacheView = ctx.cache();
@@ -220,13 +188,6 @@ public abstract class AtomicDataStructureProxy<V extends AtomicDataStructureValu
     /** {@inheritDoc} */
     @Override public void onDeActivate(GridKernalContext kctx) {
         // No-op.
-    }
-
-    /**
-     * Invalidates local state.
-     */
-    protected void invalidateLocalState() {
-        // No-op
     }
 
 }

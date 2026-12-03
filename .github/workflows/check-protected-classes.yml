@@ -1,0 +1,102 @@
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Wire format report
+
+on:
+  workflow_run:
+    workflows: ['Code Style, Abandoned Tests, Javadocs']
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  report:
+    if: github.event.workflow_run.event == 'pull_request'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: wire-report-${{ github.event.workflow_run.head_repository.id }}-${{ github.event.workflow_run.head_branch }}
+      queue: max
+    permissions:
+      actions: read
+      pull-requests: write
+    steps:
+      - name: Report the wire comparison
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const label = 'compatibility';
+            const marker = '<!-- ignite-rolling-upgrade-check -->';
+
+            const run = context.payload.workflow_run;
+            const repo = context.repo;
+            const {actions, issues, pulls} = github.rest;
+            const singleOrUndefined = items => items.length === 1 ? items[0] : undefined;
+            const list = (method, params) => github.paginate(method, {...repo, ...params, per_page: 100});
+
+            function findStepConclusion(job, name) {
+              return singleOrUndefined(job?.steps?.filter(step => step.name === name && step.status === 'completed') ?? [])?.conclusion;
+            }
+
+            async function findPullRequestForRun(run) {
+              if (run.pull_requests.length) return singleOrUndefined(run.pull_requests);
+
+              const head = `${run.head_repository.owner.login}:${run.head_branch}`;
+              const candidates = await list(pulls.list, {head, state: 'all'});
+              return singleOrUndefined(candidates.filter(pr => pr.head.repo?.id === run.head_repository.id
+                && pr.created_at <= run.created_at && (!pr.closed_at || pr.closed_at >= run.created_at)));
+            }
+
+            const jobs = await list(actions.listJobsForWorkflowRun, {run_id: run.id});
+            const wire = singleOrUndefined(jobs.filter(job => job.name === 'Compare wire format descriptions'));
+            const java = singleOrUndefined(jobs.filter(job => job.name === 'Check java code on JDK 17'));
+            const upload = findStepConclusion(wire, 'Upload wire diff');
+            if (wire?.conclusion !== 'success' || findStepConclusion(wire, 'Compare descriptions and publish summary') !== 'success'
+              || findStepConclusion(java, 'Check all wire format descriptions are collected') !== 'success'
+              || !['success', 'skipped'].includes(upload))
+              return core.info('The wire comparison or completeness check could not be verified.');
+
+            const target = await findPullRequestForRun(run);
+            if (!target)
+              return core.info('Could not identify the PR and its target branch.');
+
+            const issue = {...repo, issue_number: target.number};
+            const comments = await list(issues.listComments, issue);
+            const oldWarnings = comments.filter(comment => comment.user?.login === 'github-actions[bot]'
+              && comment.body?.startsWith(marker));
+
+            const {data: pr} = await pulls.get({...repo, pull_number: target.number});
+            if (pr.state !== 'open' || pr.head.repo?.id !== run.head_repository.id || pr.head.ref !== run.head_branch
+              || pr.head.sha !== run.head_sha || pr.base.ref !== target.base.ref)
+              return core.info('The PR has closed or changed since the comparison.');
+
+            const labeled = pr.labels.some(l => l.name === label);
+            if (upload === 'success') {
+              if (!labeled)
+                await issues.addLabels({...issue, labels: [label]});
+
+              const url = `${run.html_url}/attempts/${wire.run_attempt}#summary-${wire.id}`;
+              const body = `> [!IMPORTANT]
+            > **Wire format changed**
+            >
+            > [Review the wire diff in Job Summary](${url}) before approving this PR. Check that the change is compatible with rolling upgrades.`;
+              await issues.createComment({...issue, body: `${marker}\n\n${body}`});
+            }
+
+            for (const warning of oldWarnings)
+              await issues.deleteComment({...repo, comment_id: warning.id});
+
+            if (upload === 'skipped' && labeled)
+              await issues.removeLabel({...issue, name: label});

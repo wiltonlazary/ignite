@@ -14,7 +14,7 @@ The following pattern must be used: `IGNITE-XXXX Change summary` where `XXXX` - 
 - [ ] A reviewer has been mentioned through the JIRA comments 
 (see [the Maintainers list](https://cwiki.apache.org/confluence/display/IGNITE/How+to+Contribute#HowtoContribute-ReviewProcessandMaintainers)) 
 - [ ] The pull request has been checked by the Teamcity Bot and 
-the `green visa` attached to the JIRA ticket (see [TC.Bot: Check PR](https://mtcga.gridgain.com/prs.html))
+the `green visa` attached to the JIRA ticket (see tab `PR Check` at [TC.Bot - Instance 1](https://tcbot2.sbt-ignite-dev.ru/prs.html) or [TC.Bot - Instance 2](https://mtcga.gridgain.com/prs.html))
 
 ### Notes
 - [How to Contribute](https://cwiki.apache.org/confluence/display/IGNITE/How+to+Contribute)
@@ -22,4 +22,4 @@ the `green visa` attached to the JIRA ticket (see [TC.Bot: Check PR](https://mtc
 - [Coding Guidelines](https://cwiki.apache.org/confluence/display/IGNITE/Coding+Guidelines)
 - [Apache Ignite Teamcity Bot](https://cwiki.apache.org/confluence/display/IGNITE/Apache+Ignite+Teamcity+Bot)
 
-If you need any help, please email dev@ignite.apache.org or ask anу advice on http://asf.slack.com _#ignite_ channel.
+If you need any help, please email dev@ignite.apache.org or ask any advice on https://the-asf.slack.com _#ignite_ channel.

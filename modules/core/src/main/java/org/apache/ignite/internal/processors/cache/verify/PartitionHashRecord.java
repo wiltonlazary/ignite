@@ -17,51 +17,154 @@
 package org.apache.ignite.internal.processors.cache.verify;
 
 import java.io.Serializable;
+import java.util.Objects;
+import org.apache.ignite.configuration.BinaryConfiguration;
+import org.apache.ignite.internal.JdkMarshalled;
+import org.apache.ignite.internal.Marshalled;
+import org.apache.ignite.internal.Order;
+import org.apache.ignite.internal.binary.GridBinaryMarshaller;
+import org.apache.ignite.internal.management.cache.PartitionKey;
+import org.apache.ignite.internal.processors.cache.verify.IdleVerifyUtility.VerifyPartitionContext;
 import org.apache.ignite.internal.util.tostring.GridToStringExclude;
+import org.apache.ignite.internal.util.tostring.GridToStringInclude;
 import org.apache.ignite.internal.util.typedef.internal.S;
+import org.apache.ignite.plugin.extensions.communication.AbstractMessage;
+import org.apache.ignite.plugin.extensions.communication.MessageFactory;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Record containing partition checksum, primary flag and consistent ID of owner.
+ * <p>
+ * Travels both transports, Communication and Discovery, inside the result of a snapshot check, and carries a user
+ * consistent id.
  */
-public class PartitionHashRecord implements Serializable {
+@JdkMarshalled
+public class PartitionHashRecord extends AbstractMessage implements Serializable {
     /** */
     private static final long serialVersionUID = 0L;
 
+    /** Moving partition size. */
+    public static final long MOVING_PARTITION_SIZE = Long.MIN_VALUE;
+
     /** Partition key. */
+    @Order(0)
     @GridToStringExclude
-    private final PartitionKey partKey;
+    PartitionKey partKey;
 
     /** Is primary flag. */
-    private final boolean isPrimary;
+    @Order(1)
+    boolean isPrimary;
 
     /** Consistent id. */
-    private final Object consistentId;
+    @GridToStringInclude
+    @Marshalled("consistentIdBytes")
+    Object consistentId;
 
-    /** Partition hash. */
-    private final int partHash;
+    /** Bytes of {@link #consistentId}. */
+    @Order(2)
+    @GridToStringExclude
+    transient byte[] consistentIdBytes;
 
-    /** Update counter. */
-    private final long updateCntr;
+    /** Partition entries content hash. */
+    @Order(3)
+    @GridToStringExclude
+    int partHash;
+
+    /** Partition entries versions hash. */
+    @Order(4)
+    @GridToStringExclude
+    int partVerHash;
+
+    /** Update counter's state. */
+    @GridToStringInclude
+    @Marshalled("updateCntrBytes")
+    Object updateCntr;
+
+    /** Bytes of {@link #updateCntr}. */
+    @Order(5)
+    @GridToStringExclude
+    transient byte[] updateCntrBytes;
 
     /** Size. */
-    private final long size;
+    @Order(6)
+    @GridToStringExclude
+    long size;
+
+    /** Partition state. */
+    @Order(7)
+    PartitionState partitionState;
+
+    /**
+     * Count of keys with compact footer.
+     * @see BinaryConfiguration#isCompactFooter()
+     */
+    @Order(8)
+    @GridToStringExclude
+    int cfKeys;
+
+    /**
+     * Count of keys without compact footer.
+     * @see BinaryConfiguration#isCompactFooter()
+     */
+    @Order(9)
+    @GridToStringExclude
+    int noCfKeys;
+
+    /**
+     * Count of {@link org.apache.ignite.binary.BinaryObject} keys.
+     * @see GridBinaryMarshaller#BINARY_OBJ
+     */
+    @Order(10)
+    @GridToStringExclude
+    int binKeys;
+
+    /** Count of type supported by Ignite out of the box (numbers, strings, etc). */
+    @Order(11)
+    @GridToStringExclude
+    int regKeys;
+
+    /** If partition has entries to expire. */
+    @Order(12)
+    @GridToStringExclude
+    boolean hasExpiringEntries;
 
     /**
      * @param partKey Partition key.
      * @param isPrimary Is primary.
      * @param consistentId Consistent id.
-     * @param partHash Partition hash.
      * @param updateCntr Update counter.
      * @param size Size.
+     * @param partitionState Partition state.
+     * @param ctx Verify partition data.
      */
-    public PartitionHashRecord(PartitionKey partKey, boolean isPrimary,
-        Object consistentId, int partHash, long updateCntr, long size) {
+    public PartitionHashRecord(
+        PartitionKey partKey,
+        boolean isPrimary,
+        Object consistentId,
+        Object updateCntr,
+        long size,
+        PartitionState partitionState,
+        VerifyPartitionContext ctx
+    ) {
         this.partKey = partKey;
         this.isPrimary = isPrimary;
         this.consistentId = consistentId;
-        this.partHash = partHash;
+        this.partHash = ctx.partHash;
+        this.partVerHash = ctx.partVerHash;
         this.updateCntr = updateCntr;
         this.size = size;
+        this.partitionState = partitionState;
+        this.cfKeys = ctx.cf;
+        this.noCfKeys = ctx.noCf;
+        this.binKeys = ctx.binary;
+        this.regKeys = ctx.regular;
+    }
+
+    /**
+     * Default constructor for Externalizable and a {@link MessageFactory}.
+     */
+    public PartitionHashRecord() {
+        // No-op.
     }
 
     /**
@@ -93,9 +196,16 @@ public class PartitionHashRecord implements Serializable {
     }
 
     /**
+     * @return Partition versions hash.
+     */
+    public int partitionVersionsHash() {
+        return partVerHash;
+    }
+
+    /**
      * @return Update counter.
      */
-    public long updateCounter() {
+    public Object updateCounter() {
         return updateCntr;
     }
 
@@ -106,25 +216,93 @@ public class PartitionHashRecord implements Serializable {
         return size;
     }
 
+    /**
+     * @return Partitions state.
+     */
+    public PartitionState partitionState() {
+        return partitionState;
+    }
+
+    /** */
+    public int compactFooterKeys() {
+        return cfKeys;
+    }
+
+    /** */
+    public int noCompactFooterKeys() {
+        return noCfKeys;
+    }
+
+    /** */
+    public int binaryKeys() {
+        return binKeys;
+    }
+
+    /** */
+    public int regularKeys() {
+        return regKeys;
+    }
+
+    /** */
+    public boolean hasExpiringEntries() {
+        return hasExpiringEntries;
+    }
+
+    /** */
+    public void hasExpiringEntries(boolean hasExpiringEntries) {
+        this.hasExpiringEntries = hasExpiringEntries;
+    }
+
     /** {@inheritDoc} */
     @Override public String toString() {
-        return S.toString(PartitionHashRecord.class, this, "consistentId", consistentId);
+        return size == MOVING_PARTITION_SIZE ?
+            S.toString(PartitionHashRecord.class, this, "state", "MOVING") :
+            S.toString(PartitionHashRecord.class, this, "size", size, "partHash", partHash, "partVerHash", partVerHash);
     }
 
     /** {@inheritDoc} */
     @Override public boolean equals(Object o) {
         if (this == o)
             return true;
+
         if (o == null || getClass() != o.getClass())
             return false;
 
-        PartitionHashRecord record = (PartitionHashRecord)o;
+        PartitionHashRecord v2 = (PartitionHashRecord)o;
 
-        return consistentId.equals(record.consistentId);
+        return partHash == v2.partHash && partVerHash == v2.partVerHash && Objects.equals(updateCntr, v2.updateCntr) &&
+            size == v2.size && partKey.equals(v2.partKey) && consistentId.equals(v2.consistentId) &&
+            partitionState == v2.partitionState &&
+            cfKeys == v2.cfKeys && noCfKeys == v2.noCfKeys &&
+            binKeys == v2.binKeys && regKeys == v2.regKeys;
     }
 
     /** {@inheritDoc} */
     @Override public int hashCode() {
-        return consistentId.hashCode();
+        return Objects.hash(partKey, consistentId, partHash, partVerHash, updateCntr, size, partitionState,
+            cfKeys, noCfKeys, binKeys, regKeys);
+    }
+
+    /** **/
+    public enum PartitionState {
+        /** */
+        OWNING,
+        /** */
+        MOVING,
+        /** */
+        LOST;
+
+        /** Enumerated values. */
+        private static final PartitionState[] VALS = values();
+
+        /**
+         * Efficiently gets enumerated value from its ordinal.
+         *
+         * @param ord Ordinal value.
+         * @return Enumerated value or {@code null} if ordinal out of range.
+         */
+        public static @Nullable PartitionState fromOrdinal(int ord) {
+            return ord >= 0 && ord < VALS.length ? VALS[ord] : null;
+        }
     }
 }

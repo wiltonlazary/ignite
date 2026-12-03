@@ -32,9 +32,6 @@ import org.apache.ignite.internal.cluster.ClusterTopologyCheckedException;
 import org.apache.ignite.internal.managers.communication.GridIoMessage;
 import org.apache.ignite.internal.processors.cache.distributed.dht.preloader.GridDhtPartitionDemandMessage;
 import org.apache.ignite.internal.processors.cache.distributed.dht.preloader.GridDhtPartitionsSingleMessage;
-import org.apache.ignite.internal.processors.tracing.MTC;
-import org.apache.ignite.internal.processors.tracing.MTC.TraceSurroundings;
-import org.apache.ignite.internal.processors.tracing.Span;
 import org.apache.ignite.internal.util.typedef.G;
 import org.apache.ignite.internal.util.typedef.internal.U;
 import org.apache.ignite.lang.IgniteBiInClosure;
@@ -62,10 +59,10 @@ public class TestRecordingCommunicationSpi extends TcpCommunicationSpi {
     private List<Object> recordedMsgs = new ArrayList<>();
 
     /** */
-    private List<BlockedMessageDescriptor> blockedMsgs = new ArrayList<>();
+    private final List<BlockedMessageDescriptor> blockedMsgs = new ArrayList<>();
 
     /** */
-    private Map<Class<?>, Set<String>> blockCls = new HashMap<>();
+    private final Map<Class<?>, Set<String>> blockCls = new HashMap<>();
 
     /** */
     private IgniteBiPredicate<ClusterNode, Message> blockP;
@@ -123,7 +120,7 @@ public class TestRecordingCommunicationSpi extends TcpCommunicationSpi {
                     ignite.log().info("Block message [node=" + node.id() + ", order=" + node.order() +
                         ", msg=" + ioMsg.message() + ']');
 
-                    blockedMsgs.add(new BlockedMessageDescriptor(node, ioMsg, MTC.span()));
+                    blockedMsgs.add(new BlockedMessageDescriptor(node, ioMsg));
 
                     notifyAll();
 
@@ -251,6 +248,13 @@ public class TestRecordingCommunicationSpi extends TcpCommunicationSpi {
         }
     }
 
+    /** */
+    public List<BlockedMessageDescriptor> blockedMessages() {
+        synchronized (this) {
+            return new ArrayList<>(blockedMsgs);
+        }
+    }
+
     /**
      * @param cls Message class.
      * @param nodeName Node name.
@@ -355,7 +359,7 @@ public class TestRecordingCommunicationSpi extends TcpCommunicationSpi {
                     continue;
 
                 if (sndMsgs) {
-                    try (TraceSurroundings ignored = MTC.supportContinual(blockedMsg.span())) {
+                    try {
                         ignite.log().info("Send blocked message " + blockedMsg);
 
                         super.sendMessage(blockedMsg.destinationNode(), blockedMsg.ioMessage());
@@ -386,7 +390,7 @@ public class TestRecordingCommunicationSpi extends TcpCommunicationSpi {
         return new IgniteBiPredicate<ClusterNode, Message>() {
             @Override public boolean apply(ClusterNode clusterNode, Message msg) {
                 if (msg instanceof GridDhtPartitionDemandMessage) {
-                    GridDhtPartitionDemandMessage msg0 = (GridDhtPartitionDemandMessage) msg;
+                    GridDhtPartitionDemandMessage msg0 = (GridDhtPartitionDemandMessage)msg;
 
                     return msg0.groupId() == grpId;
                 }
@@ -401,7 +405,7 @@ public class TestRecordingCommunicationSpi extends TcpCommunicationSpi {
         return new IgniteBiPredicate<ClusterNode, Message>() {
             @Override public boolean apply(ClusterNode clusterNode, Message msg) {
                 if (msg instanceof GridDhtPartitionsSingleMessage) {
-                    GridDhtPartitionsSingleMessage msg0 = (GridDhtPartitionsSingleMessage) msg;
+                    GridDhtPartitionsSingleMessage msg0 = (GridDhtPartitionsSingleMessage)msg;
 
                     return msg0.exchangeId() != null;
                 }
@@ -416,7 +420,7 @@ public class TestRecordingCommunicationSpi extends TcpCommunicationSpi {
         return new IgniteBiPredicate<ClusterNode, Message>() {
             @Override public boolean apply(ClusterNode clusterNode, Message msg) {
                 if (msg instanceof GridDhtPartitionsSingleMessage) {
-                    GridDhtPartitionsSingleMessage msg0 = (GridDhtPartitionsSingleMessage) msg;
+                    GridDhtPartitionsSingleMessage msg0 = (GridDhtPartitionsSingleMessage)msg;
 
                     return msg0.exchangeId() == null;
                 }
@@ -436,16 +440,12 @@ public class TestRecordingCommunicationSpi extends TcpCommunicationSpi {
         /** Blocked message. */
         private final GridIoMessage msg;
 
-        /** Span in which context sending must be done. */
-        private final Span span;
-
         /**
          *
          */
-        public BlockedMessageDescriptor(ClusterNode destNode, GridIoMessage msg, Span span) {
+        public BlockedMessageDescriptor(ClusterNode destNode, GridIoMessage msg) {
             this.destNode = destNode;
             this.msg = msg;
-            this.span = span;
         }
 
         /**
@@ -460,13 +460,6 @@ public class TestRecordingCommunicationSpi extends TcpCommunicationSpi {
          */
         public GridIoMessage ioMessage() {
             return msg;
-        }
-
-        /**
-         * @return Span in which context sending must be done.
-         */
-        public Span span() {
-            return span;
         }
 
         /** {@inheritDoc} */

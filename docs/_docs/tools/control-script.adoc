@@ -36,32 +36,167 @@ control.bat <connection parameters> <command> <arguments>
 
 == Connecting to Cluster
 
-When executed without connection parameters, the control script tries to connect to a node running on localhost (`localhost:11211`).
+NOTE: Starting from Apache Ignite version 2.17, the utility by default uses a connection through the thin client protocol (configured on a node via `org.apache.ignite.configuration.ClientConnectorConfiguration`). See link:#migration-to-the-thin-client-protocol[Migration Notes] for more information.
+
+When executed without connection parameters, the control script tries to connect to a node running on localhost (`localhost:10800`).
 If you want to connect to a node that is running on a remove machine, specify the connection parameters.
 
 [cols="2,3,1",opts="header"]
 |===
 |Parameter | Description | Default Value
-
 | --host HOST_OR_IP | The host name or IP address of the node. | `localhost`
-
-| --port PORT | The port to connect to. | `11211`
-
+| --port PORT | The port to connect to. | `10800`
 | --user USER | The user name. |
-| --password PASSWORD |The user password. |
-| --ping-interval PING_INTERVAL | The ping interval. | 5000
-| --ping-timeout PING_TIMEOUT | Ping response timeout. | 30000
-| --ssl-protocol PROTOCOL1, PROTOCOL2... | A list of SSL protocols to try when connecting to the cluster. link:https://docs.oracle.com/javase/8/docs/technotes/guides/security/SunProviders.html#SunJSSE_Protocols[Supported protocols,window=_blank]. | `TLS`
-| --ssl-cipher-suites CIPHER1,CIPHER2...  | A list of SSL ciphers. link:https://docs.oracle.com/javase/8/docs/technotes/guides/security/SunProviders.html#SupportedCipherSuites[Supported ciphers,window=_blank]. |
+| --password | Force `control.sh` to prompt for a user password before connecting to a cluster. Although you can explicitly specify a value for this option like `--password PASSWORD`, doing so is strongly discouraged due to security concerns. If this option is omitted, `control.sh` will automatically prompt for a user password if the server requires password authentication. However, `control.sh` will waste a connection attempt while determining whether the server needs a password. |
+| --ssl-protocol PROTOCOL1, PROTOCOL2... | A list of SSL protocols to try when connecting to the cluster. link:https://docs.oracle.com/en/java/javase/11/security/java-security-overview1.html#GUID-FCF419A7-B856-46DD-A36F-C6F88F9AF37F[Supported protocols,window=_blank]. | `TLS`
+| --ssl-cipher-suites CIPHER1,CIPHER2...  | A list of SSL ciphers. link:https://docs.oracle.com/en/java/javase/11/docs/specs/security/standard-names.html#jsse-cipher-suite-names[Supported ciphers,window=_blank]. |
 | --ssl-key-algorithm ALG | The SSL key algorithm. | `SunX509`
 | --keystore-type KEYSTORE_TYPE | The keystore type. | `JKS`
 | --keystore KEYSTORE_PATH | The path to the keystore. Specify a keystore to enable SSL for the control script.|
-| --keystore-password KEYSTORE_PWD | The password to the keystore.  |
+| --keystore-password | Force `control.sh` to prompt for a keystore password before connecting to a cluster. Although you can explicitly specify a value for this option like `--keystore-password KEYSTORE_PWD`, doing so is strongly discouraged due to security concerns. If this option is omitted, `control.sh` will automatically prompt for a keystore password before connecting to the cluster if `--keystore KEYSTORE_PATH` argument is specified. |
 | --truststore-type TRUSTSTORE_TYPE | The type of the truststore. | `JKS`
 | --truststore TRUSTSTORE_PATH | The path to the truststore. |
-| --truststore-password TRUSTSTORE_PWD | The password to the truststore. |
+| --truststore-password | Force `control.sh` to prompt for a truststore password before connecting to a cluster. Although you can explicitly specify a value for this option like `--truststore-password TRUSTSTORE_PWD`, doing so is strongly discouraged due to security concerns. If this option is omitted, `control.sh` will automatically prompt for a truststore password before connecting to the cluster if `--truststore TRUSTSTORE_PATH` argument is specified. |
+| --ssl-factory SSL_FACTORY_PATH | Custom SSL factory Spring xml file path. |
 |===
 
+== Migration to the thin client protocol
+
+With the default configuration of Ignite, no migration actions will be required. Additional configuration of the connector is no longer necessary.
+
+If you connect to the wrong connector, you will receive an error and may see the message:
+
+`Make sure you are connecting to the client connector (configured on a node via 'org.apache.ignite.configuration.ClientConnectorConfiguration'). Connection to the REST connector was deprecated and will be removed for the control utility in future releases. Set up the 'IGNITE_CONTROL_UTILITY_USE_CONNECTOR_CONNECTION' system property to 'true' to forcefully connect to the REST connector (configured on a node via 'org.apache.ignite.configuration.ConnectorConfiguration').`
+
+To ensure backward compatibility, a system property has been added to provide the old behavior (note: it will be removed in version 2.18):
+
+[tabs]
+--
+tab:Unix[]
+[source, shell]
+----
+export IGNITE_CONTROL_UTILITY_USE_CONNECTOR_CONNECTION=true;
+control.sh --state --host x.x.x.x --port 11212
+----
+tab:Windows[]
+[source, shell]
+----
+SET IGNITE_CONTROL_UTILITY_USE_CONNECTOR_CONNECTION=true
+control.bat --state --host x.x.x.x --port 11212
+----
+--
+
+In some cases, the following actions may be required to migrate user scripts using the utility:
+
+=== 1. A custom port is specified:
+
+[tabs]
+--
+tab:Unix[]
+[source, shell]
+----
+control.sh --state --host x.x.x.x --port 11212
+----
+tab:Windows[]
+[source, shell]
+----
+control.bat --state --host x.x.x.x --port 11212
+----
+--
+
+To migrate, specify the port for the thin client connector:
+
+[tabs]
+--
+tab:Unix[]
+[source, shell]
+----
+control.sh --state --host x.x.x.x
+control.sh --state --host x.x.x.x --port 10801
+----
+tab:Windows[]
+[source, shell]
+----
+control.bat --state --host x.x.x.x
+control.bat --state --host x.x.x.x --port 10801
+----
+--
+
+=== 2. A custom SSL factory for the binary REST connector is specified, different from the SSL factory for the thin client connector:
+
+[tabs]
+--
+tab:Unix[]
+[source, shell]
+----
+control.sh --state --ssl-factory connector-ssl-factory.xml
+----
+tab:Windows[]
+[source, shell]
+----
+control.bat --state --ssl-factory connector-ssl-factory.xml
+----
+--
+
+To migrate, specify the SSL factory for the thin client connector:
+
+[tabs]
+--
+tab:Unix[]
+[source, shell]
+----
+control.sh --state --ssl-factory ignite-ssl-factory.xml
+control.sh --state --ssl-factory client-connector-ssl-factory.xml
+----
+tab:Windows[]
+[source, shell]
+----
+control.bat --state --ssl-factory ignite-ssl-factory.xml
+control.bat --state --ssl-factory client-connector-ssl-factory.xml
+----
+--
+
+=== 3. The client connector is disabled.
+
+Enable it in the configuration (`IgniteConfiguration#setClientConnectorConfiguration`).
+
+== Reloading TLS Certificates
+
+Use `--ssl reload` to load replaced key and trust stores on all server and thick-client nodes in the current topology.
+It reloads discovery, communication, client connector, binary REST, and the link:restapi#https[HTTP REST endpoint] when they use TLS.
+New connections use the replacement context; established connections stay open.
+
+Follow link:security/ssl-tls#upgrading-certificates[Upgrading Certificates] to prepare peer trust, replace the files, and verify the result.
+Add the <<connecting-to-cluster,connection parameters>> required by your cluster:
+
+[tabs]
+--
+tab:Unix[]
+[source,shell]
+----
+control.sh --ssl reload [--yes]
+----
+tab:Windows[]
+[source,shell]
+----
+control.bat --ssl reload [--yes]
+----
+--
+
+The command requires `ADMIN_OPS` permission when security is enabled and asks for confirmation unless `--yes` is given.
+Each node logs its reload results.
+When security is enabled, logs identify the initiator by login and subject ID.
+This is the control-script user, or the node receiving a JMX call.
+
+The report lists every target node, even if none of its TCP transports use TLS.
+Each node first checks that the factories of discovery, communication, client connector, and binary REST extend `AbstractSslContextFactory`.
+The HTTP REST endpoint passes this check with any Jetty factory, standard or custom, as described in link:restapi#https[HTTPS].
+If any factory is unsupported, that node reloads none of its factories.
+Otherwise, it reloads them until the first failure and reports the error.
+Other nodes continue independently.
+It exits with code `4` if any reload fails, any factory is unsupported, or a target node leaves before responding.
+A result received from a node stays in the report even if the node leaves later.
+Successful reloads remain in effect even if a later reload fails; their results are recorded in the node logs.
 
 == Activation, Deactivation and Topology Management
 
@@ -356,6 +491,65 @@ For example, to cancel the transactions that have been running for more than 100
 control.sh --tx --min-duration 100 --kill
 ----
 
+== Mass Cancellation of Queries
+
+The control script allows you to mass cancel SQL queries, scan queries, index queries and continuous queries that match specific criteria.
+
+The syntax for the mass cancellation command is as follows:
+
+[tabs]
+--
+tab:Unix[]
+[source,shell,subs="verbatim,quotes"]
+----
+control.sh --kill all <target> [--node-id <nodeId>] [--min-duration <seconds>]
+----
+tab:Windows[]
+[source,shell,subs="verbatim,quotes"]
+----
+control.bat --kill all <target> [--node-id <nodeId>] [--min-duration <seconds>]
+----
+--
+
+The following target types are supported:
+
+[cols="1,3",opts="header"]
+|===
+|Target | Description
+|`sql`| SQL queries
+|`scan`| Scan queries
+|`index`| Index queries
+|`continuous`| Continuous queries
+|===
+
+Parameters:
+
+[cols="2,5",opts="header"]
+|===
+|Parameter | Description
+|--nodeId <nodeId>| Optional. UUID of the originator node to filter targets.
+|--min-duration <seconds>| Optional. Minimum duration in seconds. Only objects that have been running longer than the specified value will be cancelled.
+|===
+
+Example commands:
+
+[source, shell]
+----
+# Cancel all SQL queries that have been running for more than 60 seconds
+control.sh --kill all sql --min-duration 60
+
+# Cancel scan queries that have been running for more than 30 seconds on a specific node
+control.sh --kill all scan --nodeId <uuid> --min-duration 30
+
+# Cancel index queries on a specific node
+control.sh --kill all index --nodeId <uuid>
+
+# Cancel continuous queries
+control.sh --kill all continuous
+----
+
+To cancel specific individual objects (without mass filtering) see link:sql-reference/operational-commands[Operational Commands] section.
+
 == Contention Detection in Transactions
 
 The `contention` command detects when multiple transactions are in contention to create a lock for the same key. The command is useful if you have long-running or hanging transactions.
@@ -421,6 +615,37 @@ control.sh|bat --cache list . --seq
 control.sh|bat --cache list counter-.* --seq
 ----
 
+== Creating Caches
+
+You can use the control script to create specific caches.
+
+NOTE: The 'ignite-spring' module should be enabled.
+
+[source, shell]
+----
+control.sh|bat --cache create --springXmlConfig springXmlFilePath --skip-existing
+----
+
+Parameters:
+
+[cols="1,3",opts="header"]
+|===
+| Parameter | Description
+| `--springXmlConfig springXmlConfigPath` | Path to the Spring XML configuration that contains
+'org.apache.ignite.configuration.CacheConfiguration' beans to create caches from.
+|`--skip-existing`| Optional flag to skip existing caches.
+|===
+
+Examples:
+[source, shell]
+----
+# Create caches from the `/ignite/config/userCaches.xml` configuration.
+control.sh|bat --cache create --springXmlConfig /ignite/config/userCaches.xml
+
+# Create caches from the `/ignite/config/userCaches.xml` configuration except existing ones.
+control.sh|bat --cache create --springXmlConfig /ignite/config/userCaches.xml --skip-existing
+----
+
 == Destroying Caches
 
 You can use the control script to destroy specific caches.
@@ -449,35 +674,89 @@ control.sh|bat --cache destroy --caches cache1,cache2
 control.sh|bat --cache destroy --destroy-all-caches
 ----
 
+== Clearing Caches
+
+You can use the control script to clear specific caches.
+
+[source, shell]
+----
+control.sh|bat --cache clear --caches cache1,...,cacheN
+----
+
+Parameters:
+
+[cols="1,3",opts="header"]
+|===
+| Parameter | Description
+| `--caches cache1,...,cacheN`| Specifies a comma-separated list of cache names to be cleared.
+|===
+
+Examples:
+[source, shell]
+----
+# Clear cache1 and cache2.
+control.sh|bat --cache clear --caches cache1,cache2
+----
+
+== Scanning Caches
+
+You can use the control script to scan cache entries.
+
+[source, shell]
+----
+control.sh|bat --cache scan cacheName [--limit N]
+----
+
+For each entry four columns will be displayed: key class, string representation of key, value class, and string representation of value.
+
+Parameters:
+
+[cols="1,3",opts="header"]
+|===
+| Parameter | Description
+| `--limit N`| Limit amount of entries to scan (default 1000).
+|===
+
+Examples:
+[source, shell]
+----
+# Query no more than 10 entries from cache "cache1"
+control.sh|bat --cache scan cache1 --limit 10
+----
+
 == Resetting Lost Partitions
 
-You can use the control script to reset lost partitions for specific caches.
+You can use the control script to reset lost partitions for specific cache groups.
 Refer to link:configuring-caches/partition-loss-policy[Partition Loss Policy] for details.
 
 [source, shell]
 ----
-control.sh --cache reset_lost_partitions cacheName1,cacheName2,...
+control.sh --cache reset_lost_partitions cacheGroupName1,cacheGroupName2,...
 ----
 
 
-== Consistency Check Commands
+== Consistency Check and Repair Commands
 
-`control.sh|bat` includes a set of consistency check commands that enable you to verify internal data consistency.
+`control.sh|bat` includes a set of consistency check commands that enable you to verify and repair internal data consistency.
 
 First, the commands can be used for debugging and troubleshooting purposes especially if you're in active development.
 
 Second, if there is a suspicion that a query (such as a SQL query, etc.) returns an incomplete or wrong result set, the commands can verify whether there is inconsistency in the data.
 
-Finally, the consistency check commands can be utilized as part of regular cluster health monitoring.
+Third, the consistency check commands can be utilized as a part of regular cluster health monitoring.
+
+Finally, consistency can be repaired if necessary.
 
 Let's review these usage scenarios in more detail.
 
 === Verifying Partition Checksums
 
-//Even if update counters and size are equal on the primary and backup nodes, there might be a case when the primary and backup  diverge due to some critical failure.
+Even if update counters and size are equal on the primary and backup nodes, the primary and backup might diverge due to some critical failure.
+
 The `idle_verify` command compares the hash of the primary partition with that of the backup partitions and reports any differences.
 The differences might be the result of node failure or incorrect shutdown during an update operation.
-If any inconsistency is detected, we recommend remove the incorrect partitions.
+
+If any inconsistency is detected, we recommend removing the incorrect partitions or repairing the consistency using the `--consistency repair` command.
 
 [source,shell]
 ----
@@ -506,6 +785,116 @@ Partition instances: [PartitionHashRecord [isPrimary=true, partHash=97595430, up
 === Cluster Should Be Idle During `idle_verify` Check
 All updates should be stopped when `idle_verify` calculates hashes, otherwise it may show false positive error results. It's impossible to compare big datasets in a distributed system if they are being constantly updated​.
 ====
+
+To cancel a running `idle_verify` operation, use the `--cancel` argument:
+
+[source, shell]
+----
+control.sh --cache idle_verify --cancel
+----
+
+[NOTE]
+====
+[discrete]
+`idle_verify` command uses its own utility thread pool of default size `Total CPUs - 2` with the minimum of `4` threads.
+The pool size might be adjusted at node startup with the system property
+
+`-DIGNITE_IDLE_VERIFY_POOL_SIZE=...`.
+[discrete]
+These pool threads expire after some time being unused.
+====
+
+=== Repairing cache consistency
+[WARNING]
+====
+[discrete]
+===  Experimental feature
+The command may not work on some special/unique configurations or even cause a cluster/node failure.
+
+Command execution MUST be checked on the test environment using the data/configuration similar to the production before the execution on the real production environment.
+====
+
+`idle_verify` command provides the inconsistent cache group names and partitions list as a result.
+The `repair` command allows performing cache consistency check and repair (when possible) using the link:key-value-api/read-repair[Read Repair] approach for every inconsistent partition found by `idle_verify`.
+
+The command uses special strategies to perform the repair. It's recommended to use `CHECK_ONLY` strategy to list inconsistent values and then choose the proper link:key-value-api/read-repair#strategies[Repair Strategy].
+
+By default, found inconsistent entries will be listed in the application log. You may change the location by configuring the logger for a special logging path for the `org.apache.ignite.internal.visor.consistency` package.
+
+By default, found inconsistent entries will be listed as is but may be masked by enabling link:logging#suppressing-sensitive-information[IGNITE_TO_STRING_INCLUDE_SENSITIVE] system property.
+
+[tabs]
+--
+tab:Unix[]
+[source,shell]
+----
+control.sh --enable-experimental --consistency repair --cache cache-name --partitions partitions --strategy strategy
+----
+tab:Window[]
+[source,shell]
+----
+control.bat --enable-experimental --consistency repair --cache cache-name --partitions partitions --strategy strategy
+----
+--
+Parameters:
+
+[cols="1,3",opts="header"]
+|===
+| Parameter | Description
+| `cache-name`| Cache (or cache group) name to be checked/repaired.
+| `partitions`| Comma separated list of cache's partitions to be checked/repaired.
+| `strategy`| See link:key-value-api/read-repair#strategies[Repair Strategies].
+|===
+
+Optional parameters:
+
+[cols="1,3",opts="header"]
+|===
+| Parameter | Description
+| `--parallel`| Allows performing check/repair in the fastest way, by parallel execution at all partition owners.
+|===
+
+=== Cache consistency check/repair operations status
+
+The command allows to check `--consistency repair` commands status.
+
+[tabs]
+--
+tab:Unix[]
+[source,shell]
+----
+control.sh --enable-experimental --consistency status
+----
+tab:Window[]
+[source,shell]
+----
+control.bat --enable-experimental --consistency status
+----
+--
+
+[NOTE]
+====
+Consistency `repair` uses the same thread pool as `idle_verify`.
+====
+
+=== Partition update counters finalization
+
+The command allows fo finalize partition update counters after the manual repair.
+Finalization closes gaps at transactional cache partition update counters.
+
+[tabs]
+--
+tab:Unix[]
+[source,shell]
+----
+control.sh --enable-experimental --consistency finalize
+----
+tab:Window[]
+[source,shell]
+----
+control.bat --enable-experimental --consistency finalize
+----
+--
 
 === Validating SQL Index Consistency
 The `validate_indexes` command validates the indexes of given caches on all cluster nodes.
@@ -556,6 +945,19 @@ a primary partition and a corresponding backup partitions and prints a report if
 Differences may be the result of inconsistencies in some data on the cluster from which the snapshot was taken. It is
 recommended to perform the `idle_verify` procedure on the cluster if this case occurs.
 
+The checking incremental snapshot command verifies data in WAL segments only. It checks that every transaction included into
+snapshot is fully committed on every participated node. It also calculates hashes of these transactions and committed data
+changes and compares it between nodes.
+
+[WARNING]
+====
+[discrete]
+=== The Incremental Snapshot Check verifies transactional caches only
+Please note, incremental snapshots doesn't guarantee consistency of atomic caches. It is highly recommended verifying these
+caches after restoring with the `idle_verify` command. If it is needed it's possible to repair inconsistent partitions with
+the `--consistency` command.
+====
+
 This procedure does not require the cluster to be in the `idle` state.
 
 [tabs]
@@ -565,6 +967,10 @@ tab:Shell[]
 ----
 # Checks that partitions of all snapshot caches have the correct checksums and primary/backup ones actually contain the same data.
 control.(sh|bat) --snapshot check snapshot_name
+
+# Checks the transactional data included into incremental snapshots. Incremental snapshots with indices from 1 to 3 are checked.
+control.(sh|bat) --snapshot check snapshot_name --increment 3
+
 ----
 --
 
@@ -593,7 +999,7 @@ If the index inline sizes are different, the console output is similar to the da
 [source,text]
 ----
 Control utility [ver. 2.10.0]
-2021 Copyright(C) Apache Software Foundation
+2022 Copyright(C) Apache Software Foundation
 User: test
 Time: 2021-04-27T16:13:21.213
 Command [CACHE] started
@@ -613,79 +1019,6 @@ Index(es):
 [ca1d23ae-89d4-4e8d-ae12-6c68f3900000] inline size: 1, nodes:
 [8327bbd1-df08-4b97-8721-de95e363e745] inline size: 2
 ----
-
-== Tracing Configuration
-
-You can enable or disable sampling of traces for a specific API by using the `--tracing-configuration` command.
-Refer to the link:monitoring-metrics/tracing[Tracing] section for details.
-
-Before using the command, enable experimental features of the control script:
-
-[source, shell]
-----
-export IGNITE_ENABLE_EXPERIMENTAL_COMMAND=true
-----
-
-To view the current tracing configuration, execute the following command:
-
-[source, shell]
-----
-control.sh --tracing-configuration
-----
-
-To enable trace sampling for a specific API:
-
-
-[source, shell]
-----
-control.sh --tracing-configuration set --scope <scope> --sampling-rate <rate> --label <label>
-----
-
-Parameters:
-
-[cols="1,3",opts="header"]
-|===
-| Parameter | Description
-| `--scope` a| The API you want to trace:
-
-* `DISCOVERY`: discovery events
-* `EXCHANGE`: exchange events
-* `COMMUNICATION`: communication events
-* `TX`: transactions
-
-| `--sampling-rate` a|  The probabilistic sampling rate, a number between `0.0` and `1.0` inclusive.
- `0` means no sampling (default), `1` means always sampling. Ex. `0.5` means every trace is sampled with the probability of 50%.
-
-| `--label` | Only applicable to the `TX` scope. The parameter defines the sampling rate for the transactions with the given label.
-When the `--label` parameter is specified, Ignite will trace transactions with the given label. You can configure different sampling rates for different labels.
-
-Transaction traces with no label will be sampled at the default sampling rate.
-The default rate for the `TX` scope can be set by using this command without the `--label` parameter.
-|===
-
-
-Examples:
-
-* Trace all discovery events:
-+
-[source, shell]
-----
-control.sh --tracing-configuration set --scope DISCOVER --sampling-rate 1
-----
-* Trace all transactions:
-+
-[source, shell]
-----
-control.sh --tracing-configuration set --scope TX --sampling-rate 1
-----
-* Trace transactions with label "report" at a 50% rate:
-+
-[source, shell]
-----
-control.sh --tracing-configuration set --scope TX --sampling-rate 0.5
-----
-
-
 
 == Cluster ID and Tag
 
@@ -758,9 +1091,9 @@ control.bat --metric sys
 
 Example of the metric output:
 [source, text]
-control.sh --metric sysCurrentThreadCpuTime
+control.sh --metric sys.CurrentThreadCpuTime
 Command [METRIC] started
-Arguments: --metric sys
+Arguments: --metric sys.CurrentThreadCpuTime
 --------------------------------------------------------------------------------
 metric                          value
 sys.CurrentThreadCpuTime        17270000
@@ -771,7 +1104,7 @@ Example of the metric registry output:
 [source, text]
 control.sh --metric io.dataregion.default
 Command [METRIC] started
-Arguments: --metric sys
+Arguments: --metric io.dataregion.default
 --------------------------------------------------------------------------------
 metric                          value
 io.dataregion.default.TotalAllocatedSize          0
@@ -797,6 +1130,37 @@ io.dataregion.default.TotalAllocatedPages         0
 io.dataregion.default.PagesReplaceAge             0
 io.dataregion.default.PhysicalMemoryPages         0
 Command [METRIC] finished with code: 0
+
+== Metric configure command
+
+The metrics command configure bounds of histogram metrics, rate time interval of hitrate metric or time interval of max value metric.
+Time intervals are set in milliseconds.
+
+[tabs]
+--
+tab:Unix[]
+[source,shell,subs="verbatim,quotes"]
+----
+control.sh --metric --configure-histogram histogram-metric-name 1,2,3
+control.sh --metric --configure-hitrate hitrate-metric-name 1000
+control.sh --metric --configure-max-value max-value-metric-name 60000
+----
+tab:Windows[]
+[source,shell,subs="verbatim,quotes"]
+----
+control.bat --metric --configure-histogram histogram-metric-name 1,2,3
+control.bat --metric --configure-hitrate hitrate-metric-name 1000
+control.bat --metric --configure-max-value max-value-metric-name 60000
+----
+--
+
+NOTE: For metric command use following format as metric name: `<register-name>.<metric-name>`. For example: `io.datastorage.WalLoggingRate` must be set for `WalLoggingRate` metric.
+
+NOTE: For the `PageTimestampHistogram` metric, the values set
+link:monitoring-metrics/system-views#pages_timestamp_histogram[time intervals] rather than bounds:
+the interval length in milliseconds is the difference between the first two values, the number of intervals is
+the number of values, and the other values are ignored.
+For example, `0,600000,0` sets three 10-minute intervals.
 
 == Indexes Management
 
@@ -854,12 +1218,12 @@ To trigger the rebuild process of all indexes for the specified caches or the ca
 tab:Unix[]
 [source,shell]
 ----
-control.sh --cache indexes_force_rebuild --node-id nodeId --cache-name cacheName1,...cacheNameN|--group-name groupName1,...groupNameN
+control.sh --cache indexes_force_rebuild --node-ids nodeId1,...nodeIdN|--all-nodes --cache-names cacheName1,...cacheNameN|--group-names groupName1,...groupNameN
 ----
 tab:Window[]
 [source,shell]
 ----
-control.bat --cache indexes_force_rebuild --node-id nodeId --cache-name cacheName1,...cacheNameN|--group-name groupName1,...groupNameN
+control.bat --cache indexes_force_rebuild --node-ids nodeId1,...nodeIdN|--all-nodes --cache-names cacheName1,...cacheNameN|--group-names groupName1,...groupNameN
 ----
 --
 
@@ -900,9 +1264,9 @@ control.sh --system-view nodes
 Command [SYSTEM-VIEW] started
 Arguments: --system-view nodes
 --------------------------------------------------------------------------------
-nodeId                                  consistentId                                         version                          isClient    isDaemon    nodeOrder    addresses                                          hostnames          isLocal
-a8a28869-cac6-4b17-946a-6f7f547b9f62    0:0:0:0:0:0:0:1%lo0,127.0.0.1,192.168.31.45:47500    2.10.0#20201230-sha1:00000000    false       false               1    [0:0:0:0:0:0:0:1%lo0, 127.0.0.1, 192.168.31.45]    [192.168.31.45]    true
-d580433d-c621-45ff-a558-b4df82d09613    0:0:0:0:0:0:0:1%lo0,127.0.0.1,192.168.31.45:47501    2.10.0#20201230-sha1:00000000    false       false               2    [0:0:0:0:0:0:0:1%lo0, 127.0.0.1, 192.168.31.45]    [192.168.31.45]    false
+nodeId                                  consistentId                                         version                          isClient    nodeOrder    addresses                                          hostnames          isLocal
+a8a28869-cac6-4b17-946a-6f7f547b9f62    0:0:0:0:0:0:0:1%lo0,127.0.0.1,192.168.31.45:47500    2.10.0#20201230-sha1:00000000    false               1    [0:0:0:0:0:0:0:1%lo0, 127.0.0.1, 192.168.31.45]    [192.168.31.45]    true
+d580433d-c621-45ff-a558-b4df82d09613    0:0:0:0:0:0:0:1%lo0,127.0.0.1,192.168.31.45:47501    2.10.0#20201230-sha1:00000000    false               2    [0:0:0:0:0:0:0:1%lo0, 127.0.0.1, 192.168.31.45]    [192.168.31.45]    false
 Command [SYSTEM-VIEW] finished with code: 0
 
 
@@ -945,6 +1309,273 @@ TASKS                          SYS       Running compute tasks
 Command [SYSTEM-VIEW] finished with code: 0
 
 
+== Network I/O Diagnostics
+
+The `--io-test` commands actively measure network latency between cluster nodes.
+
+=== Communication SPI Diagnostic
+
+The `communication` test sends request-response messages from the selected source node to every remote server node through the
+Communication SPI.
+The source node specified by `--node-id` and at least one remote server node must be available.
+The first failed or timed-out request aborts the test.
+
+Optional parameters:
+
+* `--warmup` - warm-up period before samples are recorded, in milliseconds (`0` to `3600000`; default: `5000`).
+* `--duration` - sampling period after warm-up, in milliseconds (`1` to `3600000`; default: `30000`).
+* `--threads` - number of concurrent test threads (`1` to `64`; default: `1`).
+* `--payload-size` - payload in each request and response, in bytes (`0` to `1048576`; default: `0`).
+* `--process-in-nio-thread` - processes requests and responses in network I/O threads instead of the system pool.
+
+[source,shell]
+----
+control.sh --io-test communication --node-id <source-node-id>
+----
+
+=== Discovery SPI Diagnostic
+
+The `discovery` test measures how custom messages traverse the server ring and is executed on the cluster coordinator.
+It requires `TcpDiscoverySpi` on the coordinator and at least two server nodes.
+
+Optional parameters:
+
+* `--samples` - number of full-ring samples (`1` to `100`; default: `10`).
+* `--interval` - delay between samples, in milliseconds (`10` to `60000`; default: `100`).
+* `--payload-size` - discovery message payload, in bytes (`0` to `65536`; default: `100`).
+
+[source,shell]
+----
+control.sh --io-test discovery
+----
+
+WARNING: These tests generate network traffic and consume CPU on participating nodes. High thread counts, long durations, or large
+payloads can affect cluster workloads.
+The `--process-in-nio-thread` communication option handles test messages directly on network I/O threads and should only be used
+during controlled diagnostic runs because it can delay normal network processing.
+
+NOTE: Estimated one-way Communication SPI delivery times and per-hop Discovery SPI delays use the operating system wall clock
+(`System.currentTimeMillis`) on different nodes and therefore require synchronized clocks.
+RTT and full-ring latency use a monotonic clock and do not require clock synchronization.
+
+
+== Working With Persistence Data
+
+[WARNING]
+====
+All `--persistence` commands below function exclusively in link:maintenance-mode[Maintenance Mode]
+====
+
+=== Displaying Information About Damaged Caches
+
+Use the `--persistence info` option to display information about potentially damaged caches in the local node:
+
+[tabs]
+--
+tab:Unix[]
+[source,shell]
+----
+control.sh --persistence info
+----
+tab:Window[]
+[source,shell]
+----
+control.bat --persistence info
+----
+--
+
+=== Cleaning Up Damaged Caches
+
+Use the `--persistence clean corrupted` option to clear directories containing caches with corrupted data files:
+
+[tabs]
+--
+tab:Unix[]
+[source,shell]
+----
+control.sh --persistence clean corrupted
+----
+tab:Window[]
+[source,shell]
+----
+control.bat --persistence clean corrupted
+----
+--
+
+=== Clearing All Caches
+
+Use the `--persistence clean all` option to delete all cache directories:
+
+[tabs]
+--
+tab:Unix[]
+[source,shell]
+----
+control.sh --persistence clean all
+----
+tab:Window[]
+[source,shell]
+----
+control.bat --persistence clean all
+----
+--
+
+=== Clearing Specific Caches
+
+Use the `--persistence clean caches` option to delete specific listed caches:
+
+[tabs]
+--
+tab:Unix[]
+[source,shell]
+----
+control.sh --persistence clean caches cache1,cache2,cache3
+----
+tab:Window[]
+[source,shell]
+----
+control.bat --persistence clean caches cache1,cache2,cache3
+----
+--
+
+where `cache1,cache2,cache3` are comma-separated cache names.
+
+=== Backing Up Damaged Files
+
+Use the `--persistence backup corrupted` option to back up corrupted data files:
+
+[tabs]
+--
+tab:Unix[]
+[source,shell]
+----
+control.sh --persistence backup corrupted
+----
+tab:Window[]
+[source,shell]
+----
+control.bat --persistence backup corrupted
+----
+--
+
+=== Backing Up All Cache Files
+
+Use the `--persistence backup all` option to back up all cache data files:
+
+[tabs]
+--
+tab:Unix[]
+[source,shell]
+----
+control.sh --persistence backup all
+----
+tab:Window[]
+[source,shell]
+----
+control.bat --persistence backup all
+----
+--
+
+=== Backing Up Specific Cache Files
+
+Use the `--persistence backup caches` option to back up specified cache data files:
+
+[tabs]
+--
+tab:Unix[]
+[source,shell]
+----
+control.sh --persistence backup caches cache1,cache2,cache3
+----
+tab:Window[]
+[source,shell]
+----
+control.bat --persistence backup caches cache1,cache2,cache3
+----
+--
+
+where `cache1,cache2,cache3` are comma-separated cache names.
+
+The layout these backup files are stored is `{IGNITE_WORK_DIR}/db/{nodeId}/backup_cache-{CACHE_NAME}`.
+
+[WARNING]
+====
+Backup files created via the `./control.sh --persistence backup ...` commands should not be regarded as snapshot recovery mechanisms.
+These are exact copies of folders containing caches intended for subsequent analysis of the causes of corruption or attempts to recover data, but it's important to remember that these operations require specialized knowledge, and there are no universal methods for analyzing and recovering corrupted caches.
+====
+
+After completing all manipulations with the copied corrupted data backed up or if they become unnecessary, they can be manually deleted from the above-specified directory.
+
+== Defragmentation
+
+=== Scheduling Defragmentation
+
+Use the `--defragmentation schedule` option to schedule Persistent Data Store (PDS) defragmentation:
+
+[tabs]
+--
+tab:Unix[]
+[source,shell]
+----
+control.sh --defragmentation schedule --nodes consistentId0,consistentId1 [--caches cache1,cache2,cache3]
+----
+tab:Window[]
+[source,shell]
+----
+control.bat --defragmentation schedule --nodes consistentId0,consistentId1 [--caches cache1,cache2,cache3]
+----
+--
+
+As a result, the next node start-up will occur in Maintenance Mode, during which the defragmentation will be performed automatically.
+To exit Maintenance Mode afterward, simply restart the node.
+
+=== Checking Defragmentation Status
+
+[WARNING]
+====
+Available Exclusively in link:maintenance-mode[Maintenance Mode]
+====
+
+Use the `--defragmentation status` option to retrieve the status of ongoing defragmentation processes:
+
+[tabs]
+--
+tab:Unix[]
+[source,shell]
+----
+control.sh --defragmentation status
+----
+tab:Window[]
+[source,shell]
+----
+control.bat --defragmentation status
+----
+--
+
+=== Canceling Defragmentation
+
+[WARNING]
+====
+Available Exclusively in link:maintenance-mode[Maintenance Mode]
+====
+
+Use the `--defragmentation cancel` option to cancel either a scheduled or active Persistent Data Store (PDS) defragmentation:
+
+[tabs]
+--
+tab:Unix[]
+[source,shell]
+----
+control.sh --defragmentation cancel
+----
+tab:Window[]
+[source,shell]
+----
+control.bat --defragmentation cancel
+----
+--
+
+
 == Performance Statistics
 
 Ignite provides a built-in tool for cluster profiling. Read link:monitoring-metrics/performance-statistics[Performance Statistics] for more information.
@@ -975,28 +1606,191 @@ Parameters:
 | `status`| Get status of collecting performance statistics in the cluster.
 |===
 
-== Cache Consistency
+== Working with Cluster Properties
 
-The command allows to perform cache consistency check and repair (when possible) using Read Repair approach.
+The `control.sh|bat` script allows administrators to view and modify cluster-wide properties.
+
+To get the full list of available properties, use the `--property list` command. This command returns the list of all available properties to work with:
 
 [tabs]
 --
 tab:Unix[]
 [source,shell]
 ----
-control.sh --enable-experimental --consistency repair cache-name partition
+control.sh --property list
 ----
-tab:Window[]
+tab:Windows[]
 [source,shell]
 ----
-control.bat --enable-experimental --consistency repair cache-name partition
+control.bat --property list
 ----
 --
+
+You can set property value with `--property set` command. For example, to enable or disable SQL statistics in cluster use, specify `ON`, `OFF`,  or `NO_UPDATE` values:
+
+[tabs]
+--
+tab:Unix[]
+[source,shell]
+----
+control.sh --property set --name 'statistics.usage.state' --val 'ON'
+----
+tab:Windows[]
+[source,shell]
+----
+control.bat --property set --name 'statistics.usage.state' --val 'ON'
+----
+--
+
+You can also get property value with `--property get` command. For example:
+
+[tabs]
+--
+tab:Unix[]
+[source,shell]
+----
+control.sh --property get --name 'statistics.usage.state'
+----
+tab:Windows[]
+[source,shell]
+----
+control.bat --property get --name 'statistics.usage.state'
+----
+--
+
+NOTE: Available values depend on the property.
+For example, link:SQL/sql-statistics[SQL statistics,window=_blank] use `ON|OFF|NO_UPDATE`, while link:#managing_cluster_connection_properties[Cluster Connection Properties,window=_blank]
+use `true|false`.
+
+=== Managing Cluster Connection Properties
+
+You can control whether new client or server connections are accepted by the cluster setting the cluster-wide properties.
+
+The following properties are available:
+
+[cols="3,5,2,2", opts="header"]
+|===
+|Property | Description | Available values | Default value
+|newClientNodeConnectionsEnabled | If true then new client node connections allowed. | true / false | true
+|newServerNodeConnectionsEnabled | If true then new server node connections allowed. | true / false | true
+|newThinConnectionsEnabled | If true then new thin client connections allowed. | true / false | true
+|newJdbcConnectionsEnabled | If true then new JDBC connections allowed. | true / false | true
+|newOdbcConnectionsEnabled | If true then new ODBC connections allowed. | true / false | true
+|===
+
+NOTE: Setting a property to `false` affects only new connections. Existing connections remain active.
+
+For example, the following command disables new thin client connections:
+
+[tabs]
+--
+tab:Unix[]
+[source,shell]
+----
+control.sh --property set --name newThinConnectionsEnabled --val false
+----
+tab:Windows[]
+[source,shell]
+----
+control.bat --property set --name newThinConnectionsEnabled --val false
+----
+--
+
+== Manage cache metrics collection
+
+The command provides an ability to enable, disable or show status of cache metrics collection.
+
+[source, shell]
+----
+control.sh|bat --cache metrics enable|disable|status --caches cache1[,...,cacheN]|--all-caches
+----
+
 Parameters:
 
 [cols="1,3",opts="header"]
 |===
 | Parameter | Description
-| `cache-name`| Cache to be checked/repaired..
-| `partition`| Cache's partition to be checked/repaired.
+| `--caches cache1[,...,cacheN]`| Specifies a comma-separated list of cache names to which operation should be applied.
+| `--all-caches` | Applies operation to all user caches.
 |===
+
+Examples:
+[source, shell]
+----
+# Show metrics statuses for all caches:
+control.sh|bat --cache metrics status --all-caches
+
+# Enable metrics collection for cache-1 and cache-2:
+control.sh|bat --cache metrics enable --caches cache-2,cache-1
+----
+
+== Rebuild index
+
+The `schedule_indexes_rebuild` command instructs Apache Ignite to schedule the rebuild of indexes for the specified caches or cache groups. This will result in the specified nodes being scheduled to start in link:maintenance-mode[Maintenance Mode] during the next startup.
+
+[source, shell]
+----
+ control.sh|bat --cache schedule_indexes_rebuild --node-ids nodeId1,...nodeIdN|--all-nodes --cache-names cacheName[index1,...indexN],cacheName2,cacheName3[index1] --group-names groupName1,groupName2,...groupNameN
+----
+
+Parameters:
+
+[cols="1,3",opts="header"]
+|===
+| Parameter | Description
+|--node-id | A list of nodes to rebuild indexes on. If not specified, schedules rebuild on all nodes.
+|--cache-names | Comma-separated list of cache names, optionally with indexes. If indexes are not specified, all indexes of the cache will be scheduled for the rebuild operation. Can be used simultaneously with cache group names.
+|--group-names | Comma-separated list of cache group names. Can be used simultaneously with cache names.
+|===
+
+
+== Event management
+
+The control utility provides commands to enable, disable and check the status of events on all server nodes.
+
+=== Enable/disable events
+
+To enable or disable events on all server nodes, use the `--event enable/disable` command.
+
+[source, shell]
+----
+control.sh|bat --event enable|disable event1[,...,eventN]
+----
+
+Parameters:
+
+[cols="1,3",opts="header"]
+|===
+| Parameter | Description
+| `event1[,...,eventN]`| Specifies a comma-separated list of events to enable/disable.
+|===
+
+Examples:
+[source, shell]
+----
+control.sh|bat --event enable EVT_CACHE_STARTED,EVT_CACHE_STOPPED
+control.sh|bat --event disable EVT_CACHE_STARTED,EVT_CACHE_STOPPED
+----
+
+=== Events list and status
+
+To get the list and status of available events, use the `--event list` command.
+
+[source, shell]
+----
+control.sh|bat --event list [--enabled]
+----
+
+Parameters:
+
+[cols="1,3",opts="header"]
+|===
+| Parameter | Description
+| `--enabled`| List only enabled evente.
+|===
+
+Examples:
+[source, shell]
+----
+control.sh|bat --event list --enabled
+----

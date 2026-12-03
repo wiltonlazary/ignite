@@ -17,10 +17,9 @@
 
 package org.apache.ignite.spi.communication.tcp.internal;
 
-import java.nio.ByteBuffer;
+import org.apache.ignite.internal.Order;
 import org.apache.ignite.internal.util.typedef.internal.S;
-import org.apache.ignite.plugin.extensions.communication.MessageReader;
-import org.apache.ignite.plugin.extensions.communication.MessageWriter;
+import org.apache.ignite.plugin.extensions.communication.AbstractMessage;
 
 /**
  * Inverse connection response message sent by client node as a response to
@@ -29,12 +28,10 @@ import org.apache.ignite.plugin.extensions.communication.MessageWriter;
  * The main purpose of this message is to communicate back to server node connection index of a thread waiting for
  * establishing of communication connection.
  */
-public class TcpInverseConnectionResponseMessage implements TcpConnectionIndexAwareMessage {
+public class TcpInverseConnectionResponseMessage extends AbstractMessage implements TcpConnectionIndexAwareMessage {
     /** */
-    private static final long serialVersionUID = 0L;
-
-    /** */
-    private int connIdx;
+    @Order(0)
+    int connIdx;
 
     /** */
     public TcpInverseConnectionResponseMessage() {
@@ -48,65 +45,6 @@ public class TcpInverseConnectionResponseMessage implements TcpConnectionIndexAw
     /** {@inheritDoc} */
     @Override public int connectionIndex() {
         return connIdx;
-    }
-
-    /** {@inheritDoc} */
-    @Override public boolean writeTo(ByteBuffer buf, MessageWriter writer) {
-        writer.setBuffer(buf);
-
-        if (!writer.isHeaderWritten()) {
-            if (!writer.writeHeader(directType(), fieldsCount()))
-                return false;
-
-            writer.onHeaderWritten();
-        }
-
-        switch (writer.state()) {
-            case 0:
-                if (!writer.writeInt("connIdx", connIdx))
-                    return false;
-
-                writer.incrementState();
-
-        }
-
-        return true;
-    }
-
-    /** {@inheritDoc} */
-    @Override public void onAckReceived() {
-        // No-op.
-    }
-
-    /** {@inheritDoc} */
-    @Override public boolean readFrom(ByteBuffer buf, MessageReader reader) {
-        reader.setBuffer(buf);
-
-        if (!reader.beforeMessageRead())
-            return false;
-
-        switch (reader.state()) {
-            case 0:
-                connIdx = reader.readInt("connIdx");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-        }
-
-        return reader.afterMessageRead(TcpInverseConnectionResponseMessage.class);
-    }
-
-    /** {@inheritDoc} */
-    @Override public short directType() {
-        return 177;
-    }
-
-    /** {@inheritDoc} */
-    @Override public byte fieldsCount() {
-        return 1;
     }
 
     /** {@inheritDoc} */

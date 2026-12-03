@@ -365,7 +365,7 @@ public class GridCacheSetProxy<T> implements IgniteSet<T>, Externalizable {
 
             if (delegate.separated()) {
                 IgniteInternalFuture<Boolean> fut = cctx.kernalContext().cache().dynamicDestroyCache(
-                    cctx.cache().name(), false, true, false, null);
+                    cctx.cache().name(), false, true);
 
                 ((GridFutureAdapter)fut).ignoreInterrupts();
 
@@ -413,6 +413,11 @@ public class GridCacheSetProxy<T> implements IgniteSet<T>, Externalizable {
     /** {@inheritDoc} */
     @Override public <R> R affinityCall(final IgniteCallable<R> job) {
         return delegate.affinityCall(job);
+    }
+
+    /** {@inheritDoc} */
+    @Override public <T1> IgniteSet<T1> withKeepBinary() {
+        return new GridCacheSetProxy<>(cctx, (GridCacheSetImpl<T1>)delegate.<T1>withKeepBinary());
     }
 
     /**

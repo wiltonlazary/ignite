@@ -37,6 +37,7 @@ import org.apache.ignite.events.DiscoveryEvent;
 import org.apache.ignite.events.Event;
 import org.apache.ignite.internal.GridKernalContext;
 import org.apache.ignite.internal.managers.eventstorage.GridLocalEventListener;
+import org.apache.ignite.internal.marshaller.ClassLoaderUtils;
 import org.apache.ignite.internal.processors.timeout.GridTimeoutObject;
 import org.apache.ignite.internal.util.GridAnnotationsCache;
 import org.apache.ignite.internal.util.GridBoundedConcurrentLinkedHashSet;
@@ -49,7 +50,6 @@ import org.apache.ignite.internal.util.typedef.internal.S;
 import org.apache.ignite.internal.util.typedef.internal.U;
 import org.apache.ignite.lang.IgniteBiTuple;
 import org.apache.ignite.lang.IgniteUuid;
-import org.apache.ignite.marshaller.AbstractMarshaller;
 import org.apache.ignite.spi.deployment.DeploymentSpi;
 import org.jetbrains.annotations.Nullable;
 
@@ -386,9 +386,15 @@ public class GridDeploymentPerVersionStore extends GridDeploymentStoreAdapter {
 
                         checkRedeploy(meta);
 
-                        // Find existing deployments that need to be checked
-                        // whether they should be reused for this request.
-                        if (ctx.config().getDeploymentMode() == CONTINUOUS) {
+                        // Find existing deployments that need to be checked whether they should be reused for this
+                        // request. In both SHARED and CONTINUOUS modes a deployment whose participants are able to
+                        // provide the requested class is reused, so that the same class coming from different nodes
+                        // is represented by a single class on this node.
+                        // Classes of a sandboxed subject are never shared with other subjects: the JVM checks the
+                        // package access permissions of the subject that resolves a class first and caches the result
+                        // per class loader, so a shared loader would extend that subject's permissions to all other
+                        // participants. Hence in SHARED mode under the sandbox every sender gets its own deployment.
+                        if (meta.deploymentMode() != SHARED || !ctx.security().sandbox().enabled()) {
                             for (SharedDeployment d : deps) {
                                 if (!d.pendingUndeploy() && !d.undeployed()) {
                                     Map<UUID, IgniteUuid> parties = d.participants();
@@ -470,7 +476,9 @@ public class GridDeploymentPerVersionStore extends GridDeploymentStoreAdapter {
                 if (cls != null) {
                     synchronized (mux) {
                         if (!d.undeployed() && !d.pendingUndeploy()) {
-                            if (!addParticipant(d, meta))
+                            // The class was provided by the existing participants, while the sender is only known
+                            // to have this very class, so the sender is asked for further classes after them.
+                            if (!addParticipant(d, meta, false))
                                 return null;
 
                             if (log.isDebugEnabled())
@@ -490,6 +498,11 @@ public class GridDeploymentPerVersionStore extends GridDeploymentStoreAdapter {
             // We are here either because all participant nodes failed
             // or the class indeed should have a separate deployment.
             for (SharedDeployment d : depsToCheck) {
+                // In SHARED mode a class unknown to the existing deployments gets a separate deployment, so that
+                // a deployment is never extended with classes its participants do not have.
+                if (meta.deploymentMode() != CONTINUOUS)
+                    break;
+
                 // We check if any random class from existing deployment can be
                 // loaded from sender node. If it can, then we reuse existing
                 // deployment.
@@ -500,7 +513,7 @@ public class GridDeploymentPerVersionStore extends GridDeploymentStoreAdapter {
 
                         // Add new node prior to loading the class, so we attempt
                         // to load the class from the latest node.
-                        if (!addParticipant(d, meta)) {
+                        if (!addParticipant(d, meta, true)) {
                             if (log.isDebugEnabled())
                                 log.debug("Failed to add participant to deployment " +
                                     "[meta=" + meta + ", dep=" + dep + ']');
@@ -703,17 +716,12 @@ public class GridDeploymentPerVersionStore extends GridDeploymentStoreAdapter {
             // Temporary class loader.
             GridDeploymentClassLoader temp = new GridDeploymentClassLoader(
                 IgniteUuid.fromUuid(ctx.localNodeId()),
-                meta.userVersion(),
-                meta.deploymentMode(),
+                meta,
                 true,
                 ctx,
-                ctx.config().getClassLoader() != null ? ctx.config().getClassLoader() : U.gridClassLoader(),
-                meta.classLoaderId(),
-                meta.senderNodeId(),
+                U.resolveClassLoader(ctx.config()),
                 comm,
-                ctx.config().getNetworkTimeout(),
                 log,
-                ctx.config().getPeerClassLoadingLocalClassPathExclude(),
                 0,
                 false,
                 true);
@@ -802,9 +810,11 @@ public class GridDeploymentPerVersionStore extends GridDeploymentStoreAdapter {
      *
      * @param dep Shared deployment.
      * @param meta Request metadata.
+     * @param first {@code True} to ask the added nodes for classes first, {@code false} to ask them after
+     *      the existing participants.
      * @return {@code True} if participant was added.
      */
-    private boolean addParticipant(SharedDeployment dep, GridDeploymentMetadata meta) {
+    private boolean addParticipant(SharedDeployment dep, GridDeploymentMetadata meta, boolean first) {
         assert dep != null;
         assert meta != null;
 
@@ -816,7 +826,7 @@ public class GridDeploymentPerVersionStore extends GridDeploymentStoreAdapter {
         if (meta.participants() != null) {
             for (Map.Entry<UUID, IgniteUuid> e : meta.participants().entrySet()) {
                 if (ctx.discovery().node(e.getKey()) != null) {
-                    dep.addParticipant(e.getKey(), e.getValue());
+                    dep.addParticipant(e.getKey(), e.getValue(), first);
 
                     if (log.isDebugEnabled())
                         log.debug("Added new participant [nodeId=" + e.getKey() + ", clsLdrId=" + e.getValue() +
@@ -829,7 +839,7 @@ public class GridDeploymentPerVersionStore extends GridDeploymentStoreAdapter {
         }
 
         if (dep.deployMode() == CONTINUOUS || meta.participants() == null) {
-            if (!dep.addParticipant(meta.senderNodeId(), meta.classLoaderId())) {
+            if (!dep.addParticipant(meta.senderNodeId(), meta.classLoaderId(), first)) {
                 U.warn(log, "Failed to create shared mode deployment " +
                     "(requested class loader was already undeployed, did sender node leave grid?) " +
                     "[clsLdrId=" + meta.classLoaderId() + ", senderNodeId=" + meta.senderNodeId() + ']');
@@ -1007,21 +1017,14 @@ public class GridDeploymentPerVersionStore extends GridDeploymentStoreAdapter {
 
         if (meta.deploymentMode() == CONTINUOUS || meta.participants() == null) {
             // Create peer class loader.
-            // Note that we are passing empty list for local P2P exclude, as it really
-            // does not make sense with shared deployment.
             clsLdr = new GridDeploymentClassLoader(
                 ldrId,
-                meta.userVersion(),
-                meta.deploymentMode(),
+                meta,
                 false,
                 ctx,
-                ctx.config().getClassLoader() != null ? ctx.config().getClassLoader() : U.gridClassLoader(),
-                meta.classLoaderId(),
-                meta.senderNodeId(),
+                U.resolveClassLoader(ctx.config()),
                 comm,
-                ctx.config().getNetworkTimeout(),
                 log,
-                ctx.config().getPeerClassLoadingLocalClassPathExclude(),
                 ctx.config().getPeerClassLoadingMissedResourcesCacheSize(),
                 meta.deploymentMode() == CONTINUOUS /* enable class byte cache in CONTINUOUS mode */,
                 false);
@@ -1038,21 +1041,14 @@ public class GridDeploymentPerVersionStore extends GridDeploymentStoreAdapter {
             assert meta.deploymentMode() == SHARED;
 
             // Create peer class loader.
-            // Note that we are passing empty list for local P2P exclude, as it really
-            // does not make sense with shared deployment.
             clsLdr = new GridDeploymentClassLoader(
                 ldrId,
-                meta.userVersion(),
-                meta.deploymentMode(),
+                meta,
                 false,
                 ctx,
                 U.gridClassLoader(),
-                meta.participants(),
                 comm,
-                ctx.config().getNetworkTimeout(),
                 log,
-                ctx.config().getPeerClassLoadingLocalClassPathExclude(),
-                ctx.config().getPeerClassLoadingMissedResourcesCacheSize(),
                 false,
                 false);
 
@@ -1120,13 +1116,24 @@ public class GridDeploymentPerVersionStore extends GridDeploymentStoreAdapter {
          * @return Whether actually added or not.
          */
         boolean addParticipant(UUID nodeId, IgniteUuid ldrId) {
+            return addParticipant(nodeId, ldrId, true);
+        }
+
+        /**
+         * @param nodeId Node ID to add.
+         * @param ldrId Class loader ID to add.
+         * @param first {@code True} to ask the node for classes first, {@code false} to ask it after
+         *      the existing participants.
+         * @return {@code True} if participant was added.
+         */
+        boolean addParticipant(UUID nodeId, IgniteUuid ldrId, boolean first) {
             assert nodeId != null;
             assert ldrId != null;
 
             assert Thread.holdsLock(mux);
 
             if (!deadClsLdrs.contains(ldrId)) {
-                classLoader().register(nodeId, ldrId);
+                classLoader().register(nodeId, ldrId, first);
 
                 return true;
             }
@@ -1186,7 +1193,6 @@ public class GridDeploymentPerVersionStore extends GridDeploymentStoreAdapter {
             return classLoader().registeredClassLoaderIds();
         }
 
-
         /**
          * @return {@code True} if deployment has any node participants.
          */
@@ -1243,8 +1249,6 @@ public class GridDeploymentPerVersionStore extends GridDeploymentStoreAdapter {
 
         /** {@inheritDoc} */
         @Override public void onDeployed(Class<?> cls) {
-            assert !Thread.holdsLock(mux);
-
             boolean isTask = isTask(cls);
 
             String msg = (isTask ? "Task" : "Class") + " was deployed in SHARED or CONTINUOUS mode: " + cls;
@@ -1303,17 +1307,14 @@ public class GridDeploymentPerVersionStore extends GridDeploymentStoreAdapter {
 
                 ClassLoader ldr = classLoader();
 
-                ctx.cache().onUndeployed(ldr);
-
                // Clear static class cache.
-                U.clearClassFromClassCache(ctx.cache().context().deploy().globalLoader(), sampleClassName());
+                ClassLoaderUtils.clearClassFromClassCache(ctx.cache().context().deploy().globalLoader(), sampleClassName());
 
                 for (String alias : deployedClassMap().keySet())
-                    U.clearClassFromClassCache(ctx.cache().context().deploy().globalLoader(), alias);
+                    ClassLoaderUtils.clearClassFromClassCache(ctx.cache().context().deploy().globalLoader(), alias);
 
                 // Clear optimized marshaller's cache.
-                if (ctx.config().getMarshaller() instanceof AbstractMarshaller)
-                    ((AbstractMarshaller)ctx.config().getMarshaller()).onUndeploy(ldr);
+                ctx.marshaller().onUndeploy(ldr);
 
                 clearSerializationCaches();
 

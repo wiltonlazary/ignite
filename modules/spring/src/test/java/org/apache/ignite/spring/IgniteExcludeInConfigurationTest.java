@@ -41,7 +41,7 @@ public class IgniteExcludeInConfigurationTest extends GridCommonAbstractTest {
     /** Spring should exclude properties by list and ignore beans with class not existing in classpath. */
     @Test
     public void testExclude() throws Exception {
-         IgniteSpringHelper spring = SPRING.create(false);
+        IgniteSpringHelper spring = SPRING.create(false);
 
         Collection<IgniteConfiguration> cfgs = spring.loadConfigurations(cfgLocation, "queryEntities").get1();
 
@@ -63,10 +63,10 @@ public class IgniteExcludeInConfigurationTest extends GridCommonAbstractTest {
 
         assertEquals(1, cfg.getCacheConfiguration().length);
 
-        Collection<QueryEntity> queryEntities = cfg.getCacheConfiguration()[0].getQueryEntities();
+        Collection<QueryEntity> qryEntities = cfg.getCacheConfiguration()[0].getQueryEntities();
 
-        assertEquals(1, queryEntities.size());
-        assertNull(queryEntities.iterator().next().getKeyType());
+        assertEquals(1, qryEntities.size());
+        assertNull(qryEntities.iterator().next().getKeyType());
     }
 
     /** Spring should fail if bean class not exist in classpath. */
@@ -75,8 +75,9 @@ public class IgniteExcludeInConfigurationTest extends GridCommonAbstractTest {
         IgniteSpringHelper spring = SPRING.create(false);
 
         try {
-             assertNotNull(spring.loadConfigurations(cfgLocation).get1());
-        } catch (Exception e) {
+            assertNotNull(spring.loadConfigurations(cfgLocation).get1());
+        }
+        catch (Exception e) {
             assertTrue(X.hasCause(e, ClassNotFoundException.class));
         }
     }

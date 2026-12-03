@@ -23,10 +23,12 @@ import java.util.List;
 import java.util.Set;
 import java.util.Spliterators;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.StreamSupport;
 import org.apache.ignite.configuration.IgniteConfiguration;
 import org.apache.ignite.internal.IgniteInternalFuture;
-import org.apache.ignite.internal.processors.metric.MetricRegistry;
+import org.apache.ignite.internal.processors.metric.MetricRegistryImpl;
 import org.apache.ignite.internal.processors.metric.impl.AtomicLongMetric;
 import org.apache.ignite.internal.processors.metric.impl.BooleanMetricImpl;
 import org.apache.ignite.internal.processors.metric.impl.DoubleMetricImpl;
@@ -34,6 +36,8 @@ import org.apache.ignite.internal.processors.metric.impl.HistogramMetricImpl;
 import org.apache.ignite.internal.processors.metric.impl.HitRateMetric;
 import org.apache.ignite.internal.processors.metric.impl.IntMetricImpl;
 import org.apache.ignite.internal.processors.metric.impl.LongAdderMetric;
+import org.apache.ignite.internal.processors.metric.impl.MaxValueMetric;
+import org.apache.ignite.internal.util.GridTestClockTimer;
 import org.apache.ignite.internal.util.typedef.T2;
 import org.apache.ignite.internal.util.typedef.internal.U;
 import org.apache.ignite.spi.IgniteSpiException;
@@ -65,12 +69,12 @@ import static org.junit.Assert.assertArrayEquals;
 /** */
 public class MetricsSelfTest extends GridCommonAbstractTest {
     /** */
-    private MetricRegistry mreg;
+    private MetricRegistryImpl mreg;
 
     /** */
     @Before
     public void setUp() throws Exception {
-        mreg = new MetricRegistry("group", name -> null, name -> null, null);
+        mreg = new MetricRegistryImpl("group", name -> null, name -> null, name -> null, null);
     }
 
     /** */
@@ -145,7 +149,7 @@ public class MetricsSelfTest extends GridCommonAbstractTest {
         assertEquals(0, l.value());
 
         assertThrowsWithCause(() -> mreg.register(new AtomicLongMetric(mName, "")),
-            StringIndexOutOfBoundsException.class);
+            AssertionError.class);
 
         assertThrowsWithCause(() -> mreg.register(new AtomicLongMetric(metricName("mreg", mName), "")),
             AssertionError.class);
@@ -233,6 +237,26 @@ public class MetricsSelfTest extends GridCommonAbstractTest {
 
     /** */
     @Test
+    public void testArrayMetricAsString() {
+        mreg.register("intArr", () -> new int[] {1, 2, 3}, int[].class, "test");
+        mreg.register("longArr", () -> new long[] {4L, 5L}, long[].class, "test");
+        mreg.register("boolArr", () -> new boolean[] {true, false}, boolean[].class, "test");
+        mreg.register("strArr", () -> new String[] {"a", null}, String[].class, "test");
+        mreg.register("nestedArr", () -> new int[][] {{1}, {2, 3}}, int[][].class, "test");
+        mreg.register("emptyArr", () -> new int[0], int[].class, "test");
+        mreg.register("nullArr", () -> null, int[].class, "test");
+
+        assertEquals("[1, 2, 3]", mreg.findMetric("intArr").getAsString());
+        assertEquals("[4, 5]", mreg.findMetric("longArr").getAsString());
+        assertEquals("[true, false]", mreg.findMetric("boolArr").getAsString());
+        assertEquals("[a, null]", mreg.findMetric("strArr").getAsString());
+        assertEquals("[[1], [2, 3]]", mreg.findMetric("nestedArr").getAsString());
+        assertEquals("[]", mreg.findMetric("emptyArr").getAsString());
+        assertNull(mreg.findMetric("nullArr").getAsString());
+    }
+
+    /** */
+    @Test
     public void testBooleanGauges() throws Exception {
         BooleanMetricImpl bg = mreg.booleanMetric("bg", "test");
 
@@ -253,6 +277,11 @@ public class MetricsSelfTest extends GridCommonAbstractTest {
         List<IgniteInternalFuture> futs = new ArrayList<>();
 
         int cnt = 10;
+
+        futs.add(runAsync(() -> {
+            for (int i = 0; i < cnt; i++)
+                h.value(-100);
+        }));
 
         futs.add(runAsync(() -> {
             for (int i = 0; i < cnt; i++)
@@ -279,7 +308,7 @@ public class MetricsSelfTest extends GridCommonAbstractTest {
 
         long[] res = h.value();
 
-        assertEquals(cnt, res[0]);
+        assertEquals(cnt * 2, res[0]);
         assertEquals(cnt * 2, res[1]);
         assertEquals(cnt * 3, res[2]);
         assertEquals(cnt * 4, res[3]);
@@ -288,7 +317,7 @@ public class MetricsSelfTest extends GridCommonAbstractTest {
     /** */
     @Test
     public void testGetMetrics() throws Exception {
-        MetricRegistry mreg = new MetricRegistry("group", name -> null, name -> null, null);
+        MetricRegistryImpl mreg = new MetricRegistryImpl("group", name -> null, name -> null, name -> null, null);
 
         mreg.longMetric("test1", "");
         mreg.longMetric("test2", "");
@@ -309,7 +338,7 @@ public class MetricsSelfTest extends GridCommonAbstractTest {
     /** */
     @Test
     public void testRemove() throws Exception {
-        MetricRegistry mreg = new MetricRegistry("group", name -> null, name -> null, null);
+        MetricRegistryImpl mreg = new MetricRegistryImpl("group", name -> null, name -> null, name -> null, null);
 
         AtomicLongMetric cntr = mreg.longMetric("my.name", null);
         AtomicLongMetric cntr2 = mreg.longMetric("my.name.x", null);
@@ -349,12 +378,88 @@ public class MetricsSelfTest extends GridCommonAbstractTest {
 
         assertEquals(0, metric.value());
 
-        assertEquals(rateTimeInterval, metric.rateTimeInterval());
+        assertEquals(rateTimeInterval, metric.timeInterval());
 
         metric.reset(rateTimeInterval * 2, 10);
 
-        assertEquals(rateTimeInterval * 2, metric.rateTimeInterval());
+        assertEquals(rateTimeInterval * 2, metric.timeInterval());
     }
+
+    /** */
+    @Test
+    public void testMaxValueMetric() {
+        try {
+            long timeInterval = 500;
+
+            MaxValueMetric metric = mreg.maxValueMetric("testMaxVal", null, timeInterval, 5);
+
+            assertEquals(0, metric.value());
+
+            long startTs = U.currentTimeMillis();
+
+            updateMaxValMetric(metric, startTs + 40, 5);
+            updateMaxValMetric(metric, startTs + 50, 10);
+            updateMaxValMetric(metric, startTs + 60, 5);
+
+            assertEquals(10, metric.value());
+
+            updateMaxValMetric(metric, startTs + 140, 10);
+            updateMaxValMetric(metric, startTs + 150, 20);
+            updateMaxValMetric(metric, startTs + 160, 10);
+
+            assertEquals(20, metric.value());
+
+            updateMaxValMetric(metric, startTs + 240, 10);
+            updateMaxValMetric(metric, startTs + 250, 15);
+            updateMaxValMetric(metric, startTs + 260, 10);
+
+            assertEquals(20, metric.value());
+
+            GridTestClockTimer.timeSupplier(() -> startTs + 650);
+            GridTestClockTimer.update();
+
+            assertEquals(15, metric.value());
+
+            GridTestClockTimer.timeSupplier(() -> startTs + 750);
+            GridTestClockTimer.update();
+
+            assertEquals(0, metric.value());
+        }
+        finally {
+            GridTestClockTimer.timeSupplier(GridTestClockTimer.DFLT_TIME_SUPPLIER);
+        }
+    }
+
+    /** */
+    @Test
+    public void testMaxValueMetricMultithreaded() throws Exception {
+        long timeInterval = 500;
+        long maxVal = 100;
+        AtomicInteger threadId = new AtomicInteger();
+
+        MaxValueMetric metric = mreg.maxValueMetric("testMaxVal", null, timeInterval, 500);
+
+        assertEquals(0, metric.value());
+
+        long startTs = U.currentTimeMillis();
+
+        GridTestUtils.runMultiThreaded(() -> {
+            int id = threadId.getAndIncrement();
+
+            while (U.currentTimeMillis() < startTs + timeInterval)
+                metric.update(id == 0 ? maxVal : ThreadLocalRandom.current().nextLong(maxVal));
+        }, 10, "metric-update");
+
+        assertEquals(maxVal, metric.value());
+    }
+
+    /** */
+    private void updateMaxValMetric(MaxValueMetric metric, long ts, long val) {
+        GridTestClockTimer.timeSupplier(() -> ts);
+        GridTestClockTimer.update();
+        metric.update(val);
+    }
+
 
     /** */
     @Test

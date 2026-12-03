@@ -30,7 +30,6 @@ import org.apache.ignite.cache.CacheMode;
 import org.apache.ignite.configuration.CacheConfiguration;
 import org.apache.ignite.configuration.IgniteConfiguration;
 import org.apache.ignite.internal.IgniteInternalFuture;
-import org.apache.ignite.spi.communication.tcp.TcpCommunicationSpi;
 import org.apache.ignite.testframework.GridTestUtils;
 import org.apache.ignite.testframework.junits.common.GridCommonAbstractTest;
 import org.junit.Test;
@@ -53,8 +52,6 @@ public class IgniteCachePutAllRestartTest extends GridCommonAbstractTest {
         IgniteConfiguration cfg = super.getConfiguration(igniteInstanceName);
 
         cfg.setPeerClassLoadingEnabled(false);
-
-        ((TcpCommunicationSpi)cfg.getCommunicationSpi()).setSharedMemoryPort(-1);
 
         CacheConfiguration cacheCfg = defaultCacheConfiguration();
 
@@ -128,7 +125,7 @@ public class IgniteCachePutAllRestartTest extends GridCommonAbstractTest {
         try {
             ThreadLocalRandom rnd = ThreadLocalRandom.current();
 
-            long endTime = System.currentTimeMillis() + 2 * 60_000;
+            long endTime = System.currentTimeMillis() + GridTestUtils.SF.applyLB(2 * 60_000, 20_000);
 
             while (System.currentTimeMillis() < endTime) {
                 int node = rnd.nextInt(1, NODES);
@@ -154,7 +151,7 @@ public class IgniteCachePutAllRestartTest extends GridCommonAbstractTest {
 
         ThreadLocalRandom rnd = ThreadLocalRandom.current();
 
-        long endTime = System.currentTimeMillis() + 2 * 60_000;
+        long endTime = System.currentTimeMillis() + GridTestUtils.SF.applyLB(2 * 60_000, 20_000);
 
         while (System.currentTimeMillis() < endTime) {
             int node = rnd.nextInt(0, NODES);
@@ -171,7 +168,7 @@ public class IgniteCachePutAllRestartTest extends GridCommonAbstractTest {
 
                     Random rnd = new Random();
 
-                    long endTime = System.currentTimeMillis() + 60_000;
+                    long endTime = System.currentTimeMillis() + GridTestUtils.SF.applyLB(60_000, 10_000);
 
                     try {
                         int iter = 0;

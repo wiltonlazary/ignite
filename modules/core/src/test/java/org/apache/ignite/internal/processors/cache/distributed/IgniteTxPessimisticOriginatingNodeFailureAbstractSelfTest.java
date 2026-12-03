@@ -63,7 +63,6 @@ import org.apache.ignite.testframework.GridTestUtils;
 import org.apache.ignite.transactions.Transaction;
 import org.junit.Test;
 
-import static org.apache.ignite.cache.CacheAtomicityMode.TRANSACTIONAL_SNAPSHOT;
 import static org.apache.ignite.transactions.TransactionConcurrency.PESSIMISTIC;
 
 /**
@@ -278,10 +277,8 @@ public abstract class IgniteTxPessimisticOriginatingNodeFailureAbstractSelfTest 
 
                         assertNotNull(cache);
 
-                        if (atomicityMode() != TRANSACTIONAL_SNAPSHOT) {
-                            assertEquals("Failed to check entry value on node: " + checkNodeId,
-                                fullFailure ? initVal : val, cache.localPeek(key));
-                        }
+                        assertEquals("Failed to check entry value on node: " + checkNodeId,
+                            fullFailure ? initVal : val, cache.localPeek(key));
 
                         return null;
                     }
@@ -430,9 +427,6 @@ public abstract class IgniteTxPessimisticOriginatingNodeFailureAbstractSelfTest 
 
             assertFalse(e.getValue().isEmpty());
 
-            if (atomicityMode() == TRANSACTIONAL_SNAPSHOT)
-                continue;
-
             for (ClusterNode node : e.getValue()) {
                 final UUID checkNodeId = node.id();
 
@@ -475,18 +469,6 @@ public abstract class IgniteTxPessimisticOriginatingNodeFailureAbstractSelfTest 
                 }
             }
         }
-    }
-
-    /**
-     * @return All node IDs.
-     */
-    private Collection<UUID> allNodeIds() {
-        Collection<UUID> nodeIds = new ArrayList<>(gridCount());
-
-        for (int i = 0; i < gridCount(); i++)
-            nodeIds.add(grid(i).localNode().id());
-
-        return nodeIds;
     }
 
     /** {@inheritDoc} */

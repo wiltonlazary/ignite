@@ -121,7 +121,8 @@ import static org.apache.ignite.internal.processors.rest.GridRestCommand.CACHE_S
 import static org.apache.ignite.internal.processors.rest.GridRestCommand.CACHE_UPDATE_TLL;
 import static org.apache.ignite.internal.processors.rest.GridRestCommand.DESTROY_CACHE;
 import static org.apache.ignite.internal.processors.rest.GridRestCommand.GET_OR_CREATE_CACHE;
-import static org.apache.ignite.internal.processors.task.GridTaskThreadContextKey.TC_NO_FAILOVER;
+import static org.apache.ignite.internal.processors.task.TaskExecutionOptions.options;
+import static org.apache.ignite.internal.util.lang.ClusterNodeFunc.nodeForNodeId;
 
 /**
  * Command handler for API requests.
@@ -750,8 +751,10 @@ public class GridCacheCommandHandler extends GridRestCommandHandlerAdapter {
             destId == null || destId.equals(ctx.localNodeId()) || replicatedCacheAvailable(cacheName);
 
         if (locExec) {
-            IgniteInternalCache<?, ?> prj = localCache(cacheName)
-                .setSkipStore(cacheFlags.contains(SKIP_STORE));
+            IgniteInternalCache<?, ?> prj = localCache(cacheName);
+
+            if (cacheFlags.contains(SKIP_STORE))
+                prj = prj.withSkipStore();
 
             if (cacheFlags.contains(KEEP_BINARIES))
                 prj = prj.keepBinary();
@@ -760,13 +763,13 @@ public class GridCacheCommandHandler extends GridRestCommandHandlerAdapter {
                 chain(resultWrapper((IgniteInternalCache<Object, Object>)prj, key));
         }
         else {
-            ClusterGroup prj = ctx.grid().cluster().forPredicate(F.nodeForNodeId(destId));
+            ClusterGroup prj = ctx.grid().cluster().forPredicate(nodeForNodeId(destId));
 
-            ctx.task().setThreadContext(TC_NO_FAILOVER, true);
-
-            return ctx.closure().callAsync(BALANCE,
+            return ctx.closure().callAsync(
+                BALANCE,
                 new FlaggedCacheOperationCallable(cacheName, cacheFlags, op, key),
-                prj.nodes());
+                options(prj.nodes()).withFailoverDisabled()
+            );
         }
     }
 
@@ -794,13 +797,13 @@ public class GridCacheCommandHandler extends GridRestCommandHandlerAdapter {
             return op.apply(cache, ctx).chain(resultWrapper(cache, key));
         }
         else {
-            ClusterGroup prj = ctx.grid().cluster().forPredicate(F.nodeForNodeId(destId));
+            ClusterGroup prj = ctx.grid().cluster().forPredicate(nodeForNodeId(destId));
 
-            ctx.task().setThreadContext(TC_NO_FAILOVER, true);
-
-            return ctx.closure().callAsync(BALANCE,
+            return ctx.closure().callAsync(
+                BALANCE,
                 new CacheOperationCallable(cacheName, op, key),
-                prj.nodes());
+                options(prj.nodes()).withFailoverDisabled()
+            );
         }
     }
 
@@ -918,8 +921,10 @@ public class GridCacheCommandHandler extends GridRestCommandHandlerAdapter {
 
         /** {@inheritDoc} */
         @Override public GridRestResponse call() throws Exception {
-            IgniteInternalCache<?, ?> prj = cache(g, cacheName)
-                .setSkipStore(cacheFlags.contains(SKIP_STORE));
+            IgniteInternalCache<?, ?> prj = cache(g, cacheName);
+
+            if (cacheFlags.contains(SKIP_STORE))
+                prj = prj.withSkipStore();
 
             if (cacheFlags.contains(KEEP_BINARIES))
                 prj = prj.keepBinary();
@@ -1103,8 +1108,8 @@ public class GridCacheCommandHandler extends GridRestCommandHandlerAdapter {
         /** {@inheritDoc} */
         @Override public Collection<GridCacheSqlMetadata> execute() {
             try {
-               if (future == null) {
-                    if (!ignite.cluster().active())
+                if (future == null) {
+                    if (!ignite.cluster().state().active())
                         return Collections.emptyList();
 
                     IgniteInternalCache<?, ?> cache = null;

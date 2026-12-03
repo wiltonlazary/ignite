@@ -23,6 +23,9 @@ import java.sql.DriverManager;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.concurrent.Callable;
 import javax.cache.configuration.Factory;
 import javax.net.ssl.SSLContext;
@@ -30,10 +33,10 @@ import javax.net.ssl.SSLSocketFactory;
 import org.apache.ignite.IgniteException;
 import org.apache.ignite.configuration.ClientConnectorConfiguration;
 import org.apache.ignite.configuration.IgniteConfiguration;
-import org.apache.ignite.internal.binary.BinaryMarshaller;
 import org.apache.ignite.internal.util.typedef.internal.U;
 import org.apache.ignite.ssl.SslContextFactory;
 import org.apache.ignite.testframework.GridTestUtils;
+import org.junit.Assume;
 import org.junit.Test;
 
 /**
@@ -84,8 +87,6 @@ public class JdbcThinConnectionSSLTest extends JdbcThinAbstractSelfTest {
     @SuppressWarnings("deprecation")
     @Override protected IgniteConfiguration getConfiguration(String igniteInstanceName) throws Exception {
         IgniteConfiguration cfg = super.getConfiguration(igniteInstanceName);
-
-        cfg.setMarshaller(new BinaryMarshaller());
 
         cfg.setClientConnectorConfiguration(
             new ClientConnectorConfiguration()
@@ -332,21 +333,23 @@ public class JdbcThinConnectionSSLTest extends JdbcThinAbstractSelfTest {
      * @throws Exception If failed.
      *
      * Note: Disabled cipher suite can be enabled via Java Security property "jdk.tls.disabledAlgorithms" or in
-     * &lt;JRE_8_HOME&gt;/lib/security/java.security file.
-     *
-     * Note: java.security file location may be changed for Java 9+ version
+     * &lt;JAVA_HOME&gt;/conf/security/java.security file.
      */
     @Test
     public void testDisabledCustomCipher() throws Exception {
+        String disabledSuite = disabledByDefaultCipherSuites().iterator().next();
+
+        System.out.println("Run test with cipher suite: " + disabledSuite);
+
         setSslCtxFactoryToCli = true;
-        supportedCiphers = new String[] {"TLS_RSA_WITH_NULL_SHA256" /* Disabled by default */};
+        supportedCiphers = new String[] {disabledSuite /* Disabled by default */};
         sslCtxFactory = getTestSslContextFactory();
 
         startGrids(1);
         try {
             // Explicit supported ciphers.
             try (Connection conn = DriverManager.getConnection("jdbc:ignite:thin://127.0.0.1/?sslMode=require" +
-                "&sslCipherSuites=TLS_RSA_WITH_NULL_SHA256" +
+                "&sslCipherSuites=" + disabledSuite +
                 "&sslTrustAll=true" +
                 "&sslClientCertificateKeyStoreUrl=" + CLI_KEY_STORE_PATH +
                 "&sslClientCertificateKeyStorePassword=123456" +
@@ -354,10 +357,48 @@ public class JdbcThinConnectionSSLTest extends JdbcThinAbstractSelfTest {
                 "&sslTrustCertificateKeyStorePassword=123456")) {
                 checkConnection(conn);
             }
+        }
+        finally {
+            stopAllGrids();
+        }
+    }
 
-            // Default ciphers.
+    /**
+     * @throws Exception If failed.
+     *
+     * Note: Disabled cipher suite can be enabled via Java Security property "jdk.tls.disabledAlgorithms" or in
+     * &lt;JAVA_HOME&gt;/conf/security/java.security file.
+     */
+    @Test
+    public void testCompletelyDisabledCustomCipher() throws Exception {
+        setSslCtxFactoryToCli = true;
+        sslCtxFactory = getTestSslContextFactory();
+
+        startGrids(1);
+        try {
+            //completely disabled jdk 17+
+
+            //DES (56-bit):
+            //TLS_RSA_WITH_DES_CBC_SHA, TLS_DHE_RSA_WITH_DES_CBC_SHA,
+            //    TLS_DHE_DSS_WITH_DES_CBC_SHA, TLS_ECDHE_ECDSA_WITH_DES_CBC_SHA,
+            //    TLS_ECDHE_RSA_WITH_DES_CBC_SHA, TLS_ECDHE_PSK_WITH_DES_CBC_SHA,
+            //    TLS_ECDH_ECDSA_WITH_DES_CBC_SHA, TLS_ECDH_RSA_WITH_DES_CBC_SHA,
+            //    TLS_ECDH_anon_WITH_DES_CBC_SHA
+
+            //3DES/DESede:
+            //TLS_RSA_WITH_3DES_EDE_CBC_SHA, TLS_DHE_RSA_WITH_3DES_EDE_CBC_SHA,
+            //    TLS_DHE_DSS_WITH_3DES_EDE_CBC_SHA,
+            //    TLS_ECDHE_ECDSA_WITH_3DES_EDE_CBC_SHA, TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA,
+            //    TLS_ECDHE_PSK_WITH_3DES_EDE_CBC_SHA, TLS_ECDH_ECDSA_WITH_3DES_EDE_CBC_SHA,
+            //    TLS_ECDH_RSA_WITH_3DES_EDE_CBC_SHA, TLS_ECDH_anon_WITH_3DES_EDE_CBC_SHA
+
+            String completelyDisabledSuite = "TLS_RSA_WITH_DES_CBC_SHA";
+
+            assertFalse(Set.of(factory("TLS").getSupportedCipherSuites()).contains(completelyDisabledSuite));
+
             GridTestUtils.assertThrows(log, () -> {
                 return DriverManager.getConnection("jdbc:ignite:thin://127.0.0.1/?sslMode=require" +
+                    "&sslCipherSuites=" + completelyDisabledSuite +
                     "&sslClientCertificateKeyStoreUrl=" + CLI_KEY_STORE_PATH +
                     "&sslClientCertificateKeyStorePassword=123456" +
                     "&sslTrustCertificateKeyStoreUrl=" + TRUST_KEY_STORE_PATH +
@@ -373,16 +414,16 @@ public class JdbcThinConnectionSSLTest extends JdbcThinAbstractSelfTest {
      * @throws Exception If failed.
      *
      * Note: Disabled cipher suite can be enabled via Java Security property "jdk.tls.disabledAlgorithms" or in
-     * &lt;JRE_8_HOME&gt;/lib/security/java.security file.
-     *
-     * Note: java.security file location may be changed for Java 9+ version
+     * &lt;JAVA_HOME&gt;/conf/security/java.security file.
      */
     @Test
     public void testUnsupportedCustomCipher() throws Exception {
+        String disabledSuite = disabledByDefaultCipherSuites().iterator().next();
+
         setSslCtxFactoryToCli = true;
         supportedCiphers = new String[] {
-            "TLS_RSA_WITH_NULL_SHA256" /* Disabled by default */,
-            "TLS_ECDH_anon_WITH_3DES_EDE_CBC_SHA" /* With disabled protocol*/};
+            disabledSuite /* Supported by JDK */,
+            "TLS_ECDH_anon_WITH_3DES_EDE_CBC_SHA" /* Anonymous cipher is disabled by default */};
         sslCtxFactory = getTestSslContextFactory();
 
         startGrids(1);
@@ -400,7 +441,7 @@ public class JdbcThinConnectionSSLTest extends JdbcThinAbstractSelfTest {
 
             // Supported cipher.
             try (Connection conn = DriverManager.getConnection("jdbc:ignite:thin://127.0.0.1/?sslMode=require" +
-                "&sslCipherSuites=TLS_RSA_WITH_NULL_SHA256" +
+                "&sslCipherSuites=" + disabledSuite +
                 "&sslTrustAll=true" +
                 "&sslClientCertificateKeyStoreUrl=" + CLI_KEY_STORE_PATH +
                 "&sslClientCertificateKeyStorePassword=123456" +
@@ -410,6 +451,7 @@ public class JdbcThinConnectionSSLTest extends JdbcThinAbstractSelfTest {
             }
 
             // Default ciphers.
+            // Behavior can be different for local and TC runs due to different: java.security settings
             GridTestUtils.assertThrows(log, () -> {
                 return DriverManager.getConnection("jdbc:ignite:thin://127.0.0.1/?sslMode=require" +
                     "&sslClientCertificateKeyStoreUrl=" + CLI_KEY_STORE_PATH +
@@ -417,7 +459,6 @@ public class JdbcThinConnectionSSLTest extends JdbcThinAbstractSelfTest {
                     "&sslTrustCertificateKeyStoreUrl=" + TRUST_KEY_STORE_PATH +
                     "&sslTrustCertificateKeyStorePassword=123456");
             }, SQLException.class, "Failed to SSL connect to server");
-
         }
         finally {
             stopAllGrids();
@@ -654,7 +695,7 @@ public class JdbcThinConnectionSSLTest extends JdbcThinAbstractSelfTest {
 
                     return null;
                 }
-            }, SQLException.class, "Unsupported keystore algorithm: INVALID");
+            }, SQLException.class, "Unsupported key algorithm: INVALID");
         }
         finally {
             stopAllGrids();
@@ -729,5 +770,35 @@ public class JdbcThinConnectionSSLTest extends JdbcThinAbstractSelfTest {
         @Override public SSLSocketFactory create() {
             return getTestSslContextFactory().create().getSocketFactory();
         }
+    }
+
+    /** */
+    private SSLSocketFactory factory(String protocol) throws Exception {
+        SSLContext ctx = SSLContext.getInstance(protocol);
+        ctx.init(null, null, null);
+
+        return ctx.getSocketFactory();
+    }
+
+    /**
+     * @return Cipher suites supported by the JDK, but not enabled by default for the default protocol of the JDBC
+     *      client.
+     * @throws Exception If failed.
+     */
+    private Set<String> disabledByDefaultCipherSuites() throws Exception {
+        SSLSocketFactory factory = factory(SslContextFactory.DFLT_SSL_PROTOCOL);
+
+        Set<String> supportedCiphersSuites = new HashSet<>(Arrays.stream(factory.getSupportedCipherSuites()).toList());
+
+        // Filter supported, but NOT in the default active list.
+        supportedCiphersSuites.removeAll(Set.of(factory.getDefaultCipherSuites()));
+
+        // Keep only the suites the RSA server key can use: this drops the TLS 1.3, ECDSA and anonymous suites
+        // at once, and the ECDH_RSA suites, which need an EC public key in the server certificate.
+        supportedCiphersSuites.removeIf(s -> !s.contains("_RSA_WITH_") || s.contains("ECDH_RSA"));
+
+        Assume.assumeTrue("No cipher suite disabled by default found", !supportedCiphersSuites.isEmpty());
+
+        return supportedCiphersSuites;
     }
 }

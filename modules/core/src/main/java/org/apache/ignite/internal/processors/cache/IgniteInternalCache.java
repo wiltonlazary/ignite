@@ -33,6 +33,7 @@ import org.apache.ignite.IgniteCheckedException;
 import org.apache.ignite.IgniteDataStreamer;
 import org.apache.ignite.cache.CacheAtomicityMode;
 import org.apache.ignite.cache.CacheEntry;
+import org.apache.ignite.cache.CacheInterceptor;
 import org.apache.ignite.cache.CacheMetrics;
 import org.apache.ignite.cache.CacheMode;
 import org.apache.ignite.cache.CachePeekMode;
@@ -49,7 +50,6 @@ import org.apache.ignite.internal.processors.cache.dr.GridCacheDrInfo;
 import org.apache.ignite.internal.processors.cache.version.GridCacheVersion;
 import org.apache.ignite.lang.IgniteBiInClosure;
 import org.apache.ignite.lang.IgniteBiPredicate;
-import org.apache.ignite.mxbean.CacheMetricsMXBean;
 import org.apache.ignite.transactions.Transaction;
 import org.apache.ignite.transactions.TransactionConcurrency;
 import org.apache.ignite.transactions.TransactionIsolation;
@@ -180,7 +180,7 @@ import org.jetbrains.annotations.Nullable;
  * that class definitions are present in the classpath). By default, cache works with deserialized form
  * (example shows the case when {@link Integer} is used as a key for a binary object):
  * <pre>
- * IgniteInternalCache<Integer, Value> prj = Ignition.grid().cache(null);
+ * IgniteInternalCache&lt;Integer, Value&gt; prj = Ignition.grid().cache(null);
  *
  * // Value will be serialized and stored in cache in binary format.
  * prj.put(1, new Value());
@@ -193,7 +193,7 @@ import org.jetbrains.annotations.Nullable;
  * needed for performance reasons. To work with binary format directly you should create special projection
  * using {@link #keepBinary()} method:
  * <pre>
- * IgniteInternalCache<Integer, GridBinaryObject> prj = Ignition.grid().cache(null).keepBinary();
+ * IgniteInternalCache&lt;Integer, GridBinaryObject&gt; prj = Ignition.grid().cache(null).keepBinary();
  *
  * // Value is not deserialized and returned in binary format.
  * GridBinaryObject po = prj.get(1);
@@ -223,10 +223,15 @@ public interface IgniteInternalCache<K, V> extends Iterable<Cache.Entry<K, V>> {
     public boolean skipStore();
 
     /**
-     * @param skipStore Skip store flag.
      * @return New internal cache instance based on this one, but with skip store flag enabled.
      */
-    public IgniteInternalCache<K, V> setSkipStore(boolean skipStore);
+    public IgniteInternalCache<K, V> withSkipStore();
+
+    /** @return New internal cache instance based on this one, but with skip read-through cache store flag enabled. */
+    public IgniteInternalCache<K, V> withSkipReadThrough();
+
+    /** @return New internal cache instance based on this one, but with application attributes. */
+    public IgniteInternalCache<K, V> withApplicationAttributes(Map<String, String> attrs);
 
     /**
      * Creates projection that will operate with binary objects.
@@ -253,7 +258,7 @@ public interface IgniteInternalCache<K, V> extends Iterable<Cache.Entry<K, V>> {
      * (which will be stored in binary format), you should acquire following projection
      * to avoid deserialization:
      * <pre>
-     * IgniteInternalCache<Integer, GridBinaryObject> prj = cache.keepBinary();
+     * IgniteInternalCache&lt;Integer, GridBinaryObject&gt; prj = cache.keepBinary();
      *
      * // Value is not deserialized and returned in binary format.
      * GridBinaryObject po = prj.get(1);
@@ -1325,9 +1330,11 @@ public interface IgniteInternalCache<K, V> extends Iterable<Cache.Entry<K, V>> {
      * which will acquire explicit locks for relevant cache operations.
      *
      * @param keys Keys to unlock.
+     * @return {@code True} if all the keys were locked by the current thread, {@code false} if the lock on any of
+     *      the keys isn't held by the current thread (for example, it has been released externally).
      * @throws IgniteCheckedException If unlock execution resulted in error.
      */
-    public void unlockAll(@Nullable Collection<? extends K> keys) throws IgniteCheckedException;
+    public boolean unlockAll(@Nullable Collection<? extends K> keys) throws IgniteCheckedException;
 
     /**
      * Checks if any node owns a lock for this key.
@@ -1339,6 +1346,65 @@ public interface IgniteInternalCache<K, V> extends Iterable<Cache.Entry<K, V>> {
      * @return {@code True} if lock is owned by some node.
      */
     public boolean isLocked(K key);
+
+    /**
+     * Acquires a transactional lock for the cached object represented by the given entry if the current cached version
+     * matches the entry version. This method works only in a {@link TransactionConcurrency#PESSIMISTIC} transaction.
+     *
+     * @param entry Entry whose key, value and version should be used.
+     * @param waitTimeout Timeout in milliseconds to wait for lock to be acquired
+     *      ({@code 0} to use the transaction timeout, {@code -1} for immediate failure if
+     *      lock cannot be acquired immediately).
+     * @return {@code True} if lock was acquired with the same entry version.
+     * @throws IgniteCheckedException If lock acquisition resulted in an error.
+     * @throws NullPointerException If entry is {@code null}.
+     */
+    public boolean lockTxEntry(CacheEntry<K, V> entry, long waitTimeout) throws IgniteCheckedException;
+
+    /**
+     * Acquires transactional locks for the cached objects represented by the given entries if all current cached
+     * versions match the corresponding entry versions. This method works only in a
+     * {@link TransactionConcurrency#PESSIMISTIC} transaction.
+     *
+     * @param entries Entries whose keys, values and versions should be used.
+     * @param waitTimeout Timeout in milliseconds to wait for locks to be acquired
+     *      ({@code 0} to use the transaction timeout, {@code -1} for immediate failure if
+     *      locks cannot be acquired immediately).
+     * @return {@code True} if all locks were acquired with the same entry versions.
+     * @throws IgniteCheckedException If lock acquisition resulted in an error.
+     * @throws NullPointerException If entries is {@code null}.
+     */
+    public boolean lockTxEntries(Collection<CacheEntry<K, V>> entries, long waitTimeout) throws IgniteCheckedException;
+
+    /**
+     * Asynchronously acquires a transactional lock for the cached object represented by the given entry if the current
+     * cached version matches the entry version. This method works only in a
+     * {@link TransactionConcurrency#PESSIMISTIC} transaction.
+     *
+     * @param entry Entry whose key, value and version should be used.
+     * @param waitTimeout Timeout in milliseconds to wait for lock to be acquired
+     *      ({@code 0} to use the transaction timeout, {@code -1} for immediate failure if
+     *      lock cannot be acquired immediately).
+     * @return Future that resolves to {@code true} if the lock was acquired and the versions matched, or to
+     *      {@code false} otherwise.
+     * @throws NullPointerException If entry is {@code null}.
+     */
+    public IgniteInternalFuture<Boolean> lockTxEntryAsync(CacheEntry<K, V> entry, long waitTimeout);
+
+    /**
+     * Asynchronously acquires transactional locks for the cached objects represented by the given entries if all
+     * current cached versions match the corresponding entry versions. This method works only in a
+     * {@link TransactionConcurrency#PESSIMISTIC} transaction.
+     *
+     * @param entries Entries whose keys, values and versions should be used.
+     * @param waitTimeout Timeout in milliseconds to wait for locks to be acquired
+     *      ({@code 0} to use the transaction timeout, {@code -1} for immediate failure if
+     *      locks cannot be acquired immediately).
+     * @return Future that resolves to {@code true} if all locks were acquired and all versions matched, or to
+     *      {@code false} otherwise.
+     * @throws NullPointerException If entries is {@code null}.
+     */
+    public IgniteInternalFuture<Boolean> lockTxEntriesAsync(Collection<CacheEntry<K, V>> entries, long waitTimeout);
 
     /**
      * Checks if current thread owns a lock on this key.
@@ -1447,8 +1513,7 @@ public interface IgniteInternalCache<K, V> extends Iterable<Cache.Entry<K, V>> {
     public int nearSize();
 
     /**
-     * Gets the number of all primary entries cached on this node. For {@link CacheMode#LOCAL} non-distributed
-     * cache mode, this method is identical to {@link #size()}.
+     * Gets the number of all primary entries cached on this node.
      * <p>
      * For {@link CacheMode#PARTITIONED} and {@link CacheMode#REPLICATED} modes, this method will
      * return number of primary entries cached on this node (excluding any backups). The complexity of
@@ -1461,8 +1526,7 @@ public interface IgniteInternalCache<K, V> extends Iterable<Cache.Entry<K, V>> {
     public int primarySize();
 
     /**
-     * Gets the number of all primary entries cached on this node as a long value. For {@link CacheMode#LOCAL}
-     * non-distributed cache mode, this method is identical to {@link #size()}.
+     * Gets the number of all primary entries cached on this node as a long value.
      * <p>
      * For {@link CacheMode#PARTITIONED} and {@link CacheMode#REPLICATED} modes, this method will
      * return number of primary entries cached on this node (excluding any backups). The complexity of
@@ -1510,20 +1574,6 @@ public interface IgniteInternalCache<K, V> extends Iterable<Cache.Entry<K, V>> {
      * @return Cache metrics.
      */
     public CacheMetrics localMetrics();
-
-    /**
-     * Gets whole cluster metrics (statistics) for this cache.
-     *
-     * @return Cache metrics.
-     */
-    public CacheMetricsMXBean clusterMxBean();
-
-    /**
-     * Gets local metrics (statistics) for this cache.
-     *
-     * @return Cache metrics.
-     */
-    public CacheMetricsMXBean localMxBean();
 
     /**
      * Gets number of cache entries stored in off-heap memory.
@@ -1654,14 +1704,14 @@ public interface IgniteInternalCache<K, V> extends Iterable<Cache.Entry<K, V>> {
     public IgniteInternalCache<K, V> withExpiryPolicy(ExpiryPolicy plc);
 
     /**
+     * @return Cache with handle binary values during {@link CacheInterceptor} execution flag.
+     */
+    public IgniteInternalCache<K, V> withKeepBinaryInInterceptor();
+
+    /**
      * @return Cache with no-retries behavior enabled.
      */
     public IgniteInternalCache<K, V> withNoRetries();
-
-    /**
-     * @return New projection based on this one, but with atomic cache operations allowed to be used.
-     */
-    public <K1, V1> IgniteInternalCache<K1, V1> withAllowAtomicOpsInTx();
 
     /**
      * @param key Key.

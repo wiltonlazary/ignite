@@ -35,7 +35,10 @@ import org.apache.ignite.cluster.ClusterMetrics;
 import org.apache.ignite.cluster.ClusterNode;
 import org.apache.ignite.internal.ClusterMetricsSnapshot;
 import org.apache.ignite.internal.IgniteNodeAttributes;
+import org.apache.ignite.internal.Marshalled;
+import org.apache.ignite.internal.Order;
 import org.apache.ignite.internal.managers.discovery.IgniteClusterNode;
+import org.apache.ignite.internal.processors.rollingupgrade.feature.IgniteNodeFeatureSet;
 import org.apache.ignite.internal.util.lang.GridMetadataAwareAdapter;
 import org.apache.ignite.internal.util.tostring.GridToStringExclude;
 import org.apache.ignite.internal.util.tostring.GridToStringInclude;
@@ -44,12 +47,14 @@ import org.apache.ignite.internal.util.typedef.internal.S;
 import org.apache.ignite.internal.util.typedef.internal.U;
 import org.apache.ignite.lang.IgnitePredicate;
 import org.apache.ignite.lang.IgniteProductVersion;
+import org.apache.ignite.plugin.extensions.communication.Message;
+import org.apache.ignite.plugin.extensions.communication.RawField;
 import org.apache.ignite.spi.discovery.DiscoveryMetricsProvider;
 import org.apache.ignite.spi.discovery.tcp.TcpDiscoverySpi;
 import org.jetbrains.annotations.Nullable;
 
-import static org.apache.ignite.internal.IgniteNodeAttributes.ATTR_DAEMON;
 import static org.apache.ignite.internal.IgniteNodeAttributes.ATTR_NODE_CONSISTENT_ID;
+import static org.apache.ignite.internal.util.lang.ClusterNodeFunc.eqNodes;
 
 /**
  * Node for {@link TcpDiscoverySpi}.
@@ -58,58 +63,75 @@ import static org.apache.ignite.internal.IgniteNodeAttributes.ATTR_NODE_CONSISTE
  * <tt>public</tt> due to certain limitations of Java technology.
  */
 public class TcpDiscoveryNode extends GridMetadataAwareAdapter implements IgniteClusterNode,
-    Comparable<TcpDiscoveryNode>, Externalizable {
+    Comparable<TcpDiscoveryNode>, Externalizable, Message {
     /** */
     private static final long serialVersionUID = 0L;
 
+    /** */
+    @Nullable private transient List<RawField> rawFields;
+
     /** Node ID. */
-    private volatile UUID id;
+    @Order(0)
+    volatile UUID id;
 
     /** Consistent ID. */
     @GridToStringInclude
-    private Object consistentId;
+    @Marshalled("consistentIdBytes")
+    Object consistentId;
+
+    /** Serialized {@link #consistentId}. */
+    @Order(1)
+    byte[] consistentIdBytes;
 
     /** Node attributes. */
     @GridToStringExclude
-    private Map<String, Object> attrs;
+    @Marshalled("attrsBytes")
+    Map<String, Object> attrs;
+
+    /** Serialized {@link #attrs}. */
+    @Order(2)
+    byte[] attrsBytes;
 
     /** Internal discovery addresses as strings. */
     @GridToStringInclude
-    private Collection<String> addrs;
+    @Order(3)
+    Collection<String> addrs;
 
     /** Internal discovery host names as strings. */
-    private Collection<String> hostNames;
+    @Order(4)
+    Collection<String> hostNames;
 
     /** */
     @GridToStringInclude
-    private Collection<InetSocketAddress> sockAddrs;
+    private volatile Collection<InetSocketAddress> sockAddrs;
 
     /** */
     @GridToStringInclude
-    private int discPort;
+    @Order(5)
+    int discPort;
 
     /** Node metrics. */
     @GridToStringExclude
-    private volatile ClusterMetrics metrics;
+    @Order(6)
+    volatile ClusterMetricsSnapshot clusterMetricsSnapshot;
 
     /** Node cache metrics. */
     @GridToStringExclude
-    private volatile Map<Integer, CacheMetrics> cacheMetrics;
+    private volatile Map<Integer, CacheMetrics> cacheMetricsSnapshot;
 
     /** Node order in the topology. */
-    private volatile long order;
+    @Order(7)
+    volatile long order;
 
     /** Node order in the topology (internal). */
-    private volatile long intOrder;
+    @Order(8)
+    volatile long intOrder;
 
     /** The most recent time when metrics update message was received from the node. */
     @GridToStringExclude
     private volatile long lastUpdateTimeNanos = System.nanoTime();
 
     /** The most recent time when node exchanged a message with a remote node. */
-    private volatile long lastExchangeTime = U.currentTimeMillis();
-
-    /** Same as {@link #lastExchangeTime} but as returned by {@link System#nanoTime()} */
     @GridToStringExclude
     private volatile long lastExchangeTimeNanos = System.nanoTime();
 
@@ -125,7 +147,8 @@ public class TcpDiscoveryNode extends GridMetadataAwareAdapter implements Ignite
     private boolean loc;
 
     /** Version. */
-    private IgniteProductVersion ver;
+    @Order(9)
+    IgniteProductVersion ver;
 
     /** Alive check time (used by clients). */
     @GridToStringExclude
@@ -133,7 +156,13 @@ public class TcpDiscoveryNode extends GridMetadataAwareAdapter implements Ignite
 
     /** Client router node ID. */
     @GridToStringExclude
-    private UUID clientRouterNodeId;
+    @Order(10)
+    UUID clientRouterNodeId;
+
+    /** Node features. */
+    @GridToStringExclude
+    @Order(11)
+    IgniteNodeFeatureSet features;
 
     /** */
     @GridToStringExclude
@@ -146,14 +175,6 @@ public class TcpDiscoveryNode extends GridMetadataAwareAdapter implements Ignite
     /** Cache client flag. */
     @GridToStringExclude
     private transient boolean cacheCli;
-
-    /** Daemon node initialization flag. */
-    @GridToStringExclude
-    private transient volatile boolean daemonInit;
-
-    /** Daemon node flag. */
-    @GridToStringExclude
-    private transient boolean daemon;
 
     /**
      * Public default no-arg constructor for {@link Externalizable} interface.
@@ -172,6 +193,7 @@ public class TcpDiscoveryNode extends GridMetadataAwareAdapter implements Ignite
      * @param metricsProvider Metrics provider.
      * @param ver Version.
      * @param consistentId Node consistent ID.
+     * @param features Node features.
      */
     public TcpDiscoveryNode(UUID id,
         Collection<String> addrs,
@@ -179,11 +201,13 @@ public class TcpDiscoveryNode extends GridMetadataAwareAdapter implements Ignite
         int discPort,
         DiscoveryMetricsProvider metricsProvider,
         IgniteProductVersion ver,
-        Serializable consistentId)
-    {
+        Serializable consistentId,
+        IgniteNodeFeatureSet features
+    ) {
         assert id != null;
         assert metricsProvider != null;
         assert ver != null;
+        assert features != null;
 
         this.id = id;
 
@@ -196,11 +220,10 @@ public class TcpDiscoveryNode extends GridMetadataAwareAdapter implements Ignite
         this.discPort = discPort;
         this.metricsProvider = metricsProvider;
         this.ver = ver;
+        this.features = features;
 
         this.consistentId = consistentId != null ? consistentId : U.consistentId(sortedAddrs, discPort);
 
-        metrics = metricsProvider.metrics();
-        cacheMetrics = metricsProvider.cacheMetrics();
         sockAddrs = U.toSocketAddresses(this, discPort);
     }
 
@@ -269,6 +292,10 @@ public class TcpDiscoveryNode extends GridMetadataAwareAdapter implements Ignite
      */
     public void setAttributes(Map<String, Object> attrs) {
         this.attrs = U.sealMap(attrs);
+
+        // Invalidate the @Marshalled cache: attrs are mutated after the first marshal (auth adds the security
+        // subject on join), and a stale attrsBytes would propagate the pre-auth attributes.
+        attrsBytes = null;
     }
 
     /**
@@ -282,40 +309,31 @@ public class TcpDiscoveryNode extends GridMetadataAwareAdapter implements Ignite
 
     /** {@inheritDoc} */
     @Override public ClusterMetrics metrics() {
-        if (metricsProvider != null) {
-            ClusterMetrics metrics0 = metricsProvider.metrics();
+        assert clusterMetricsSnapshot != null || metricsProvider != null;
 
-            metrics = metrics0;
-
-            return metrics0;
-        }
-
-        return metrics;
+        return metricsProvider == null ? clusterMetricsSnapshot : metricsProvider.metrics();
     }
 
     /** {@inheritDoc} */
     @Override public void setMetrics(ClusterMetrics metrics) {
         assert metrics != null;
 
-        this.metrics = metrics;
+        this.clusterMetricsSnapshot = ClusterMetricsSnapshot.of(metrics);
     }
 
     /** {@inheritDoc} */
     @Override public Map<Integer, CacheMetrics> cacheMetrics() {
         if (metricsProvider != null) {
-            Map<Integer, CacheMetrics> cacheMetrics0 = metricsProvider.cacheMetrics();
-
-            cacheMetrics = cacheMetrics0;
-
-            return cacheMetrics0;
+            // TODO : Revise in https://issues.apache.org/jira/browse/IGNITE-28965
+            cacheMetricsSnapshot = metricsProvider.cacheMetrics();
         }
 
-        return cacheMetrics;
+        return cacheMetricsSnapshot;
     }
 
     /** {@inheritDoc} */
     @Override public void setCacheMetrics(Map<Integer, CacheMetrics> cacheMetrics) {
-        this.cacheMetrics = cacheMetrics != null ? cacheMetrics : Collections.<Integer, CacheMetrics>emptyMap();
+        this.cacheMetricsSnapshot = cacheMetrics != null ? cacheMetrics : Collections.emptyMap();
     }
 
     /**
@@ -355,6 +373,11 @@ public class TcpDiscoveryNode extends GridMetadataAwareAdapter implements Ignite
         return ver;
     }
 
+    /** {@inheritDoc} */
+    @Override public IgniteNodeFeatureSet features() {
+        return features;
+    }
+
     /**
      * @param ver Version.
      */
@@ -382,17 +405,6 @@ public class TcpDiscoveryNode extends GridMetadataAwareAdapter implements Ignite
     }
 
     /** {@inheritDoc} */
-    @Override public boolean isDaemon() {
-        if (!daemonInit) {
-            daemon = "true".equalsIgnoreCase((String)attribute(ATTR_DAEMON));
-
-            daemonInit = true;
-        }
-
-        return daemon;
-    }
-
-    /** {@inheritDoc} */
     @Override public Collection<String> hostNames() {
         return hostNames;
     }
@@ -408,6 +420,9 @@ public class TcpDiscoveryNode extends GridMetadataAwareAdapter implements Ignite
      * @return Addresses that could be used by discovery.
      */
     public Collection<InetSocketAddress> socketAddresses() {
+        if (this.sockAddrs == null)
+            sockAddrs = U.toSocketAddresses(this, discPort);
+
         return sockAddrs;
     }
 
@@ -455,11 +470,9 @@ public class TcpDiscoveryNode extends GridMetadataAwareAdapter implements Ignite
     /**
      * Sets the last time a node exchanged a message with a remote node.
      *
-     * @param lastExchangeTime Time in milliseconds.
      * @param lastExchangeTimeNanos Time in nanoseconds.
      */
-    public void lastExchangeTime(long lastExchangeTime, long lastExchangeTimeNanos) {
-        this.lastExchangeTime = lastExchangeTime;
+    public void lastExchangeTime(long lastExchangeTimeNanos) {
         this.lastExchangeTimeNanos = lastExchangeTimeNanos;
     }
 
@@ -484,7 +497,7 @@ public class TcpDiscoveryNode extends GridMetadataAwareAdapter implements Ignite
     /** {@inheritDoc} */
     @Override public boolean isClient() {
         if (!cacheCliInit) {
-            Boolean clientModeAttr = ((ClusterNode) this).attribute(IgniteNodeAttributes.ATTR_CLIENT_MODE);
+            Boolean clientModeAttr = (Boolean)attrs.get(IgniteNodeAttributes.ATTR_CLIENT_MODE);
 
             cacheCli = clientModeAttr != null && clientModeAttr;
 
@@ -550,13 +563,30 @@ public class TcpDiscoveryNode extends GridMetadataAwareAdapter implements Ignite
      */
     public TcpDiscoveryNode clientReconnectNode(Map<String, Object> nodeAttrs) {
         TcpDiscoveryNode node = new TcpDiscoveryNode(
-            id, addrs, hostNames, discPort, metricsProvider, ver, null
+            id,
+            addrs,
+            hostNames,
+            discPort,
+            metricsProvider,
+            ver,
+            null,
+            features
         );
 
         node.attrs = Collections.unmodifiableMap(new HashMap<>(nodeAttrs));
         node.clientRouterNodeId = clientRouterNodeId;
 
         return node;
+    }
+
+    /** {@inheritDoc} */
+    @Nullable @Override public List<RawField> rawFields() {
+        return rawFields;
+    }
+
+    /** {@inheritDoc} */
+    @Override public void rawFields(@Nullable List<RawField> rawFields) {
+        this.rawFields = rawFields;
     }
 
     /** {@inheritDoc} */
@@ -586,7 +616,7 @@ public class TcpDiscoveryNode extends GridMetadataAwareAdapter implements Ignite
         // Cluster metrics
         byte[] mtr = null;
 
-        ClusterMetrics metrics = this.metrics;
+        var metrics = this.clusterMetricsSnapshot;
 
         if (metrics != null)
             mtr = ClusterMetricsSnapshot.serialize(metrics);
@@ -611,15 +641,13 @@ public class TcpDiscoveryNode extends GridMetadataAwareAdapter implements Ignite
         hostNames = U.readCollection(in);
         discPort = in.readInt();
 
-        sockAddrs = U.toSocketAddresses(this, discPort);
-
         Object consistentIdAttr = attrs.get(ATTR_NODE_CONSISTENT_ID);
 
         // Cluster metrics
         byte[] mtr = U.readByteArray(in);
 
         if (mtr != null)
-            metrics = ClusterMetricsSnapshot.deserialize(mtr, 0);
+            clusterMetricsSnapshot = ClusterMetricsSnapshot.deserialize(mtr, 0);
 
         // Legacy: Cache metrics
         int size = in.readInt();
@@ -647,12 +675,12 @@ public class TcpDiscoveryNode extends GridMetadataAwareAdapter implements Ignite
 
     /** {@inheritDoc} */
     @Override public boolean equals(Object o) {
-        return F.eqNodes(this, o);
+        return eqNodes(this, o);
     }
 
     /** {@inheritDoc} */
     @Override public String toString() {
-        return S.toString(TcpDiscoveryNode.class, this, "isClient", isClient());
+        return S.toString(TcpDiscoveryNode.class, this, "isClient", isClient(), "dataCenterId", dataCenterId());
     }
 
     /**
@@ -660,16 +688,13 @@ public class TcpDiscoveryNode extends GridMetadataAwareAdapter implements Ignite
      * Only purpose of this constructor is creating node which contains necessary data to store on disc only
      * @param node to copy data from
      */
-    public TcpDiscoveryNode(
-        ClusterNode node
-    ) {
+    public TcpDiscoveryNode(ClusterNode node) {
         this.id = node.id();
         this.consistentId = node.consistentId();
         this.addrs = node.addresses();
         this.hostNames = node.hostNames();
         this.order = node.order();
         this.ver = node.version();
-        this.daemon = node.isDaemon();
         this.clientRouterNodeId = node.isClient() ? node.id() : null;
 
         attrs = Collections.singletonMap(ATTR_NODE_CONSISTENT_ID, consistentId);

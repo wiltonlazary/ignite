@@ -28,6 +28,8 @@ For this reason, some metrics are disabled by default.
 Cache metrics show statistics on the amount of data stored in caches, the total number and frequency of cache operations, etc. as well as some cache configuration properties for information purposes.
 
 To enable cache metrics, use one of the methods described below for each cache you want to monitor.
+Cache metrics can also be enabled or disabled at runtime, without restarting the nodes, via
+`IgniteCluster.enableStatistics(...)` or the link:tools/control-script#manage-cache-metrics-collection[control script].
 
 [tabs]
 --
@@ -49,32 +51,12 @@ include::{dotnetFile}[tag=cache-metrics,indent=0]
 tab:C++[unsupported]
 --
 
-For each cache on a node, Ignite creates two JMX Beans: one with cache information specific to the node, and one with global (cluster-wide) information about the cache.
-
-*Local cache information MBean:*::
-+
-....
-group=<Cache_Name>,name="org.apache.ignite.internal.processors.cache.CacheLocalMetricsMXBeanImpl"
-....
-
-
-*Global cache information MBean:*::
-+
-----
-group=<Cache_Name>,name="org.apache.ignite.internal.processors.cache.CacheClusterMetricsMXBeanImpl"
-----
-
-//See link:monitoring-metrics/monitoring-with-jconsole[Monitoring with JConsole] for the information on how to access JMX beans.
-
-
 == Enabling Data Region Metrics
 Data region metrics expose information about data regions, including memory and storage size of the region.
-Enable data region metrics for every region you want to collect the metrics for.
-
-Data region metrics can be enabled in two ways:
-
-* in the link:memory-configuration/data-regions[configuration of the region]
-* via JMX Beans
+Enable data region metrics in the link:memory-configuration/data-regions[configuration of the region] for every region
+you want to collect the metrics for.
+The setting is read at node startup and cannot be changed at runtime.
+Some metrics, such as `TotalAllocatedSize`, are collected regardless of it.
 
 The following example illustrates how to enable metrics for the default data region and one custom data region.
 
@@ -98,16 +80,11 @@ include::{dotnetFile}[tags=data-region-metrics,indent=0]
 tab:C++[unsupported]
 --
 
-Data region metrics can be enabled/disabled at runtime via the following JMX Bean:
-
-*Data Region MBean*::
-+
-----
-org.apache:group=DataRegionMetrics,name=<Data Region Name>
-----
-
 == Enabling Persistence-related Metrics
-Persistence-related metrics can be enabled/disabled in the data storage configuration:
+The `io.datastorage` register (WAL, checkpoint and storage size metrics) is collected only when persistence metrics are
+enabled in the data storage configuration; otherwise its metrics report zero, except `LastArchivedSegment`, which
+reports `-1`.
+The property is deprecated but still required; it is read at node startup and cannot be changed at runtime.
 
 [tabs]
 --
@@ -128,22 +105,3 @@ include::{dotnetFile}[tags=data-storage-metrics,indent=0]
 ----
 tab:C++[unsupported]
 --
-
-
-You can enable "Persistent Store" metrics at runtime via the following MXBean:
-
-*Persistent Store MBean*::
-+
---
-----
-org.apache:group="Persistent Store",name=DataStorageMetrics
-----
-[cols="1,4",opts="header"]
-|===
-| Operation | Description
-| EnableMetrics | Enable persistent data storage metrics.
-|===
---
-
-
-

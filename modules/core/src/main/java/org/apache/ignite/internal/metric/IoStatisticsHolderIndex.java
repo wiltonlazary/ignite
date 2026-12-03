@@ -20,7 +20,7 @@ package org.apache.ignite.internal.metric;
 
 import org.apache.ignite.internal.processors.cache.persistence.tree.io.PageIO;
 import org.apache.ignite.internal.processors.metric.GridMetricManager;
-import org.apache.ignite.internal.processors.metric.MetricRegistry;
+import org.apache.ignite.internal.processors.metric.MetricRegistryImpl;
 import org.apache.ignite.internal.processors.metric.impl.LongAdderMetric;
 import org.apache.ignite.internal.util.typedef.internal.S;
 import org.apache.ignite.internal.util.typedef.internal.U;
@@ -84,16 +84,16 @@ public class IoStatisticsHolderIndex implements IoStatisticsHolder {
         this.grpName = grpName;
         this.idxName = idxName;
 
-        MetricRegistry mreg = mmgr.registry(metricRegistryName());
+        MetricRegistryImpl mreg = mmgr.registry(metricRegistryName());
 
-        mreg.longMetric("startTime", null).value(U.currentTimeMillis());
-        mreg.objectMetric("name", String.class, null).value(grpName);
-        mreg.objectMetric("indexName", String.class, null).value(idxName);
+        mreg.longMetric("startTime", "Statistics collection start time, in milliseconds.").value(U.currentTimeMillis());
+        mreg.objectMetric("name", String.class, "Cache or cache group name.").value(grpName);
+        mreg.objectMetric("indexName", String.class, "Index name.").value(idxName);
 
-        logicalReadLeafCtr = mreg.longAdderMetric(LOGICAL_READS_LEAF, null);
-        logicalReadInnerCtr = mreg.longAdderMetric(LOGICAL_READS_INNER, null);
-        physicalReadLeafCtr = mreg.longAdderMetric(PHYSICAL_READS_LEAF, null);
-        physicalReadInnerCtr = mreg.longAdderMetric(PHYSICAL_READS_INNER, null);
+        logicalReadLeafCtr = mreg.longAdderMetric(LOGICAL_READS_LEAF, "Number of logical reads for leaf tree node.");
+        logicalReadInnerCtr = mreg.longAdderMetric(LOGICAL_READS_INNER, "Number of logical reads for inner tree node.");
+        physicalReadLeafCtr = mreg.longAdderMetric(PHYSICAL_READS_LEAF, "Number of physical reads for leaf tree node.");
+        physicalReadInnerCtr = mreg.longAdderMetric(PHYSICAL_READS_INNER, "Number of physical reads for inner tree node.");
     }
 
     /** {@inheritDoc} */
@@ -139,6 +139,16 @@ public class IoStatisticsHolderIndex implements IoStatisticsHolder {
 
                 break;
         }
+    }
+
+    /** {@inheritDoc} */
+    @Override public void trackPageInsertData(long bytes) {
+        // No-op.
+    }
+
+    /** {@inheritDoc} */
+    @Override public void trackPageRemoveData(long bytes) {
+        // No-op.
     }
 
     /** {@inheritDoc} */

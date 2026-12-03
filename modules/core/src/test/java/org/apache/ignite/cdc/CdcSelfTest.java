@@ -17,20 +17,29 @@
 
 package org.apache.ignite.cdc;
 
+import java.io.File;
 import java.io.Serializable;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.EnumSet;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
-import java.util.UUID;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
+import java.util.stream.Collectors;
 import org.apache.ignite.Ignite;
 import org.apache.ignite.IgniteCache;
-import org.apache.ignite.cache.CacheAtomicityMode;
+import org.apache.ignite.IgniteCheckedException;
+import org.apache.ignite.binary.BinaryType;
 import org.apache.ignite.configuration.CacheConfiguration;
 import org.apache.ignite.configuration.DataRegionConfiguration;
 import org.apache.ignite.configuration.DataStorageConfiguration;
@@ -39,10 +48,26 @@ import org.apache.ignite.configuration.WALMode;
 import org.apache.ignite.internal.IgniteEx;
 import org.apache.ignite.internal.IgniteInternalFuture;
 import org.apache.ignite.internal.cdc.CdcMain;
+import org.apache.ignite.internal.management.cdc.CdcDeleteLostSegmentsTask;
+import org.apache.ignite.internal.pagemem.FullPageId;
+import org.apache.ignite.internal.pagemem.wal.IgniteWriteAheadLogManager;
+import org.apache.ignite.internal.pagemem.wal.WALIterator;
+import org.apache.ignite.internal.pagemem.wal.record.DataRecord;
+import org.apache.ignite.internal.pagemem.wal.record.PageSnapshot;
+import org.apache.ignite.internal.pagemem.wal.record.WALRecord;
+import org.apache.ignite.internal.processors.cache.persistence.wal.FileWriteAheadLogManager;
+import org.apache.ignite.internal.processors.cache.persistence.wal.reader.IgniteWalIteratorFactory;
+import org.apache.ignite.internal.processors.cache.persistence.wal.reader.IgniteWalIteratorFactory.IteratorParametersBuilder;
+import org.apache.ignite.internal.processors.configuration.distributed.DistributedChangeableProperty;
+import org.apache.ignite.internal.processors.platform.cache.expiry.PlatformExpiryPolicy;
 import org.apache.ignite.internal.util.lang.GridAbsPredicate;
+import org.apache.ignite.internal.util.lang.RunnableX;
 import org.apache.ignite.internal.util.typedef.F;
-import org.apache.ignite.spi.metric.MetricExporterSpi;
-import org.apache.ignite.spi.metric.jmx.JmxMetricExporterSpi;
+import org.apache.ignite.internal.util.typedef.internal.CU;
+import org.apache.ignite.internal.util.typedef.internal.U;
+import org.apache.ignite.internal.visor.VisorTaskArgument;
+import org.apache.ignite.metric.MetricRegistry;
+import org.apache.ignite.spi.metric.HistogramMetric;
 import org.apache.ignite.testframework.junits.WithSystemProperty;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -50,12 +75,20 @@ import org.junit.runners.Parameterized;
 
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static org.apache.ignite.IgniteSystemProperties.IGNITE_DATA_STORAGE_FOLDER_BY_CONSISTENT_ID;
+import static org.apache.ignite.cache.CacheAtomicityMode.TRANSACTIONAL;
 import static org.apache.ignite.cdc.AbstractCdcTest.ChangeEventType.DELETE;
 import static org.apache.ignite.cdc.AbstractCdcTest.ChangeEventType.UPDATE;
 import static org.apache.ignite.cluster.ClusterState.ACTIVE;
+import static org.apache.ignite.configuration.DataStorageConfiguration.DFLT_CDC_WAL_DIRECTORY_MAX_SIZE;
+import static org.apache.ignite.configuration.DataStorageConfiguration.DFLT_PAGE_SIZE;
+import static org.apache.ignite.configuration.DataStorageConfiguration.DFLT_WAL_ARCHIVE_PATH;
+import static org.apache.ignite.internal.cdc.CdcMain.SEGMENT_CONSUMING_TIME;
 import static org.apache.ignite.internal.processors.cache.GridCacheUtils.cacheId;
+import static org.apache.ignite.testframework.GridTestUtils.assertThrows;
+import static org.apache.ignite.testframework.GridTestUtils.getFieldValue;
 import static org.apache.ignite.testframework.GridTestUtils.runAsync;
 import static org.apache.ignite.testframework.GridTestUtils.waitForCondition;
+import static org.junit.Assume.assumeTrue;
 
 /** */
 @RunWith(Parameterized.class)
@@ -64,7 +97,16 @@ public class CdcSelfTest extends AbstractCdcTest {
     public static final String TX_CACHE_NAME = "tx-cache";
 
     /** */
-    public static final int WAL_ARCHIVE_TIMEOUT = 5_000;
+    public static final long CREATE_TTL = 500_000L;
+
+    /** */
+    public static final long UPDATE_TTL = 60_000L;
+
+    /** */
+    private static final String CUSTOM_CACHE_DATA_ROOT = "storage";
+
+    /** */
+    private String storagePath;
 
     /** */
     @Parameterized.Parameter
@@ -76,70 +118,166 @@ public class CdcSelfTest extends AbstractCdcTest {
 
     /** */
     @Parameterized.Parameter(2)
-    public Supplier<MetricExporterSpi> metricExporter;
+    public boolean persistenceEnabled;
 
     /** */
-    @Parameterized.Parameters(name = "specificConsistentId={0}, walMode={1}, metricExporter={2}")
+    private long cdcWalDirMaxSize = DFLT_CDC_WAL_DIRECTORY_MAX_SIZE;
+
+    /** */
+    @Parameterized.Parameters(name = "consistentId={0}, wal={1}, persistence={2}")
     public static Collection<?> parameters() {
         List<Object[]> params = new ArrayList<>();
 
         for (WALMode mode : EnumSet.of(WALMode.FSYNC, WALMode.LOG_ONLY, WALMode.BACKGROUND))
-            for (boolean specificConsistentId : new boolean[] {false, true}) {
-                Supplier<MetricExporterSpi> jmx = JmxMetricExporterSpi::new;
-
-                params.add(new Object[] {specificConsistentId, mode, null});
-                params.add(new Object[] {specificConsistentId, mode, jmx});
-            }
+            for (boolean specificConsistentId : new boolean[] {false, true})
+                for (boolean persistenceEnabled : new boolean[] {true, false})
+                    params.add(new Object[] {specificConsistentId, mode, persistenceEnabled});
 
         return params;
     }
-
-    /** Consistent id. */
-    private UUID consistentId = UUID.randomUUID();
 
     /** {@inheritDoc} */
     @Override protected IgniteConfiguration getConfiguration(String igniteInstanceName) throws Exception {
         IgniteConfiguration cfg = super.getConfiguration(igniteInstanceName);
 
         if (specificConsistentId)
-            cfg.setConsistentId(consistentId);
+            cfg.setConsistentId(igniteInstanceName);
 
         cfg.setDataStorageConfiguration(new DataStorageConfiguration()
-            .setCdcEnabled(true)
+             // Check custom storage dir for some cases.
+            .setStoragePath(storagePath)
             .setWalMode(walMode)
             .setWalForceArchiveTimeout(WAL_ARCHIVE_TIMEOUT)
-            .setDefaultDataRegionConfiguration(new DataRegionConfiguration().setPersistenceEnabled(true)));
+            .setDefaultDataRegionConfiguration(new DataRegionConfiguration()
+                .setPersistenceEnabled(persistenceEnabled)
+                .setCdcEnabled(true))
+            .setWalArchivePath(DFLT_WAL_ARCHIVE_PATH + "/" + U.maskForFileName(igniteInstanceName))
+            .setCdcWalDirectoryMaxSize(cdcWalDirMaxSize));
 
         cfg.setCacheConfiguration(
-            new CacheConfiguration<>(TX_CACHE_NAME).setAtomicityMode(CacheAtomicityMode.TRANSACTIONAL)
+            new CacheConfiguration<>(TX_CACHE_NAME)
+                .setAtomicityMode(TRANSACTIONAL)
+                .setBackups(1)
         );
 
         return cfg;
     }
 
+    /** {@inheritDoc} */
+    @Override protected void beforeTest() throws Exception {
+        super.beforeTest();
+
+        U.delete(new File(U.defaultWorkDirectory(), CUSTOM_CACHE_DATA_ROOT));
+
+        storagePath = ThreadLocalRandom.current().nextBoolean() ? CUSTOM_CACHE_DATA_ROOT : null;
+    }
+
     /** Simplest CDC test. */
     @Test
-    public void testReadAllKeys() throws Exception {
+    public void testReadAllKeysCommitAll() throws Exception {
         // Read all records from iterator.
         readAll(new UserCdcConsumer(), true);
+    }
 
+    /** Simplest CDC test but read one event at a time to check correct iterator work. */
+    @Test
+    public void testReadAllKeysWithoutCommit() throws Exception {
         // Read one record per call.
         readAll(new UserCdcConsumer() {
             @Override public boolean onEvents(Iterator<CdcEvent> evts) {
-                super.onEvents(Collections.singleton(evts.next()).iterator());
+                if (evts.hasNext())
+                    super.onEvents(Collections.singleton(evts.next()).iterator());
 
                 return false;
             }
         }, false);
+    }
 
+    /** Simplest CDC test but commit every event to check correct state restore. */
+    @Test
+    public void testReadAllKeysCommitEachEvent() throws Exception {
         // Read one record per call and commit.
         readAll(new UserCdcConsumer() {
             @Override public boolean onEvents(Iterator<CdcEvent> evts) {
-                super.onEvents(Collections.singleton(evts.next()).iterator());
+                if (evts.hasNext())
+                    super.onEvents(Collections.singleton(evts.next()).iterator());
 
                 return true;
             }
         }, true);
+    }
+
+    /** */
+    @Test
+    public void testReadExpireTime() throws Exception {
+        IgniteConfiguration cfg = getConfiguration("ignite-0");
+
+        Ignite ign = startGrid(cfg);
+
+        ign.cluster().state(ACTIVE);
+
+        IgniteCache<Integer, User> cache = ign.getOrCreateCache(DEFAULT_CACHE_NAME);
+
+        IgniteCache<Integer, User> withExpiry =
+            cache.withExpiryPolicy(new PlatformExpiryPolicy(CREATE_TTL, UPDATE_TTL, 0L));
+
+        for (int i = 0; i < KEYS_CNT; i++) {
+            if (i % 2 == 0) {
+                withExpiry.put(i, createUser(i)); // Create.
+                withExpiry.put(i, createUser(i)); // Update.
+            }
+            else {
+                cache.put(i, createUser(i)); // Create.
+                cache.put(i, createUser(i)); // Update.
+            }
+        }
+
+        removeData(cache, 0, KEYS_CNT);
+
+        Set<Integer> seen = new HashSet<>();
+
+        UserCdcConsumer cnsmr = new UserCdcConsumer() {
+            /** {@inheritDoc} */
+            @Override public void checkEvent(CdcEvent evt) {
+                super.checkEvent(evt);
+
+                Integer key = (Integer)evt.key();
+
+                if (evt.value() == null || key % 2 != 0) {
+                    assertEquals("Expire time must not be set [key=" + key + ']', CU.EXPIRE_TIME_ETERNAL, evt.expireTime());
+
+                    return;
+                }
+
+                assertTrue(
+                    "Expire must be set [key=" + key + ']',
+                    evt.expireTime() != CU.EXPIRE_TIME_ETERNAL
+                );
+
+                long ttl = evt.expireTime() - System.currentTimeMillis();
+
+                assertTrue("Expire for operation", ttl <= (seen.contains(key) ? UPDATE_TTL : CREATE_TTL));
+
+                seen.add(key);
+            }
+        };
+
+        CdcMain cdcMain = createCdc(cnsmr, cfg);
+
+        IgniteInternalFuture<?> cdcFut = runAsync(cdcMain);
+
+        waitForSize(KEYS_CNT * 2, DEFAULT_CACHE_NAME, UPDATE, cnsmr);
+        waitForSize(KEYS_CNT, DEFAULT_CACHE_NAME, DELETE, cnsmr);
+
+        cdcFut.cancel();
+
+        assertTrue(cnsmr.stopped());
+
+        assertEquals(KEYS_CNT / 2, seen.size());
+
+        stopAllGrids();
+
+        cleanPersistenceDir();
     }
 
     /** */
@@ -174,6 +312,13 @@ public class CdcSelfTest extends AbstractCdcTest {
 
         checkMetrics(cdcMain, offsetCommit ? KEYS_CNT : ((KEYS_CNT + 3) * 2 + KEYS_CNT));
 
+        // Metric check awaits the CDC consumer to finish.
+        long[] segmentConsumingTime = ((MetricRegistry)getFieldValue(cdcMain, "mreg"))
+            .<HistogramMetric>findMetric(SEGMENT_CONSUMING_TIME).value();
+
+        assertFalse(F.isEmpty(segmentConsumingTime));
+        assertTrue(Arrays.stream(segmentConsumingTime).sum() > 0);
+
         rmvFut.cancel();
 
         assertTrue(cnsmr.stopped());
@@ -185,10 +330,208 @@ public class CdcSelfTest extends AbstractCdcTest {
 
     /** */
     @Test
-    public void testReadBeforeGracefulShutdown() throws Exception {
+    public void testReadOneByOneForBackup() throws Exception {
+        assumeTrue("CDC with 2 local nodes can't determine correct PDS directory without specificConsistentId.",
+            specificConsistentId);
+
+        IgniteEx ign = startGrids(2);
+
+        ign.cluster().state(ACTIVE);
+
+        IgniteCache<Integer, Integer> txCache = ign.cache(TX_CACHE_NAME);
+
+        awaitPartitionMapExchange();
+
+        int keysCnt = 3;
+
+        Map<Integer, Integer> batch = primaryKeys(txCache, keysCnt).stream()
+            .collect(Collectors.toMap(key -> key, val -> val, (a, b) -> a, TreeMap::new));
+
+        // Put data in batch because it will be logged in form of `DataRecord(List<DataEntry)` on backup node.
+        txCache.putAll(batch);
+
+        // Check `DataRecord(List<DataEntry>)` logged.
+        File archive = grid(1).context().pdsFolderResolver().fileTree().walArchive();
+
+        IteratorParametersBuilder param = new IteratorParametersBuilder().filesOrDirs(archive)
+            .filter((type, pointer) -> type == WALRecord.RecordType.DATA_RECORD_V2);
+
+        assertTrue("DataRecord(List<DataEntry>) should be logged.", waitForCondition(() -> {
+            try (WALIterator iter = new IgniteWalIteratorFactory(log).iterator(param)) {
+                while (iter.hasNext()) {
+                    DataRecord rec = (DataRecord)iter.next().get2();
+
+                    if (rec.entryCount() > 1)
+                        return true;
+                }
+            }
+            catch (IgniteCheckedException e) {
+                throw U.convertException(e);
+            }
+
+            return false;
+        }, getTestTimeout()));
+
+        for (int i = 0; i < 2; i++) {
+            IgniteEx grid = grid(i);
+
+            Set<Integer> data = new HashSet<>();
+
+            AtomicBoolean firstEvt = new AtomicBoolean(true);
+
+            CdcConsumer cnsmr = new CdcConsumer() {
+                @Override public boolean onEvents(Iterator<CdcEvent> evts) {
+                    if (!evts.hasNext())
+                        return true;
+
+                    if (!firstEvt.get())
+                        throw new RuntimeException("Expected fail.");
+
+                    data.add((Integer)evts.next().key());
+
+                    firstEvt.set(false);
+
+                    if (data.size() == keysCnt)
+                        throw new RuntimeException("Expected fail.");
+
+                    return true;
+                }
+
+                @Override public void onTypes(Iterator<BinaryType> types) {
+                    types.forEachRemaining(t -> assertNotNull(t));
+                }
+
+                @Override public void onMappings(Iterator<TypeMapping> mappings) {
+                    mappings.forEachRemaining(m -> assertNotNull(m));
+                }
+
+                @Override public void onCacheChange(Iterator<CdcCacheEvent> cacheEvents) {
+                    cacheEvents.forEachRemaining(ce -> assertNotNull(ce));
+                }
+
+                /** {@inheritDoc} */
+                @Override public void onCacheDestroy(Iterator<Integer> caches) {
+                    caches.forEachRemaining(ce -> assertNotNull(ce));
+                }
+
+                @Override public void stop() {
+                    // No-op.
+                }
+
+                @Override public void start(MetricRegistry mreg) {
+                    // No-op.
+                }
+            };
+
+            for (int j = 0; j < keysCnt; j++) {
+                CdcMain cdc = createCdc(cnsmr, getConfiguration(grid.name()));
+
+                IgniteInternalFuture<?> fut = runAsync(cdc);
+
+                // Restart CDC after read and commit single key.
+                assertTrue(waitForCondition(fut::isDone, getTestTimeout()));
+                assertEquals(j + 1, data.size());
+
+                firstEvt.set(true);
+            }
+
+            assertTrue(F.eqNotOrdered(batch.keySet(), data));
+        }
+    }
+
+    /** Test check that state restored correctly and next event read by CDC on each restart. */
+    @Test
+    public void testReadFromNextEntry() throws Exception {
         IgniteConfiguration cfg = getConfiguration("ignite-0");
 
-        Ignite ign = startGrid(cfg);
+        IgniteEx ign = startGrid(cfg);
+
+        ign.cluster().state(ACTIVE);
+
+        IgniteCache<Integer, User> cache = ign.getOrCreateCache(DEFAULT_CACHE_NAME);
+
+        int keysCnt = 10;
+
+        addData(cache, 0, keysCnt / 2);
+
+        long segIdx = ign.context().cache().context().wal(true).lastArchivedSegment();
+
+        waitForCondition(() -> ign.context().cache().context().wal(true).lastArchivedSegment() > segIdx, getTestTimeout());
+
+        addData(cache, keysCnt / 2, keysCnt);
+
+        AtomicInteger expKey = new AtomicInteger();
+        int lastKey = 0;
+
+        while (expKey.get() != keysCnt) {
+            String errMsg = "Expected fail";
+
+            IgniteInternalFuture<?> fut = runAsync(createCdc(new CdcConsumer() {
+                boolean oneConsumed;
+
+                @Override public boolean onEvents(Iterator<CdcEvent> evts) {
+                    if (!evts.hasNext())
+                        return true;
+
+                    // Fail application after one event read AND state committed.
+                    if (oneConsumed)
+                        throw new RuntimeException(errMsg);
+
+                    CdcEvent evt = evts.next();
+
+                    assertEquals(expKey.get(), evt.key());
+
+                    expKey.incrementAndGet();
+
+                    // Fail application if all expected data read e.g. next event doesn't exist.
+                    if (expKey.get() == keysCnt)
+                        throw new RuntimeException(errMsg);
+
+                    oneConsumed = true;
+
+                    return true;
+                }
+
+                @Override public void onTypes(Iterator<BinaryType> types) {
+                    types.forEachRemaining(t -> assertNotNull(t));
+                }
+
+                @Override public void onMappings(Iterator<TypeMapping> mappings) {
+                    mappings.forEachRemaining(m -> assertNotNull(m));
+                }
+
+                @Override public void onCacheChange(Iterator<CdcCacheEvent> cacheEvents) {
+                    cacheEvents.forEachRemaining(ce -> assertNotNull(ce));
+                }
+
+                @Override public void onCacheDestroy(Iterator<Integer> caches) {
+                    caches.forEachRemaining(ce -> assertNotNull(ce));
+                }
+
+                @Override public void stop() {
+                    // No-op.
+                }
+
+                @Override public void start(MetricRegistry mreg) {
+                    // No-op.
+                }
+            }, cfg));
+
+            assertTrue(waitForCondition(fut::isDone, getTestTimeout()));
+
+            if (!errMsg.equals(fut.error().getMessage()))
+                throw new RuntimeException(fut.error());
+
+            assertEquals(1, expKey.get() - lastKey);
+
+            lastKey = expKey.get();
+        }
+    }
+
+    /** */
+    @Test
+    public void testReadBeforeGracefulShutdown() throws Exception {
+        Ignite ign = startGrid(getConfiguration("ignite-0"));
 
         ign.cluster().state(ACTIVE);
 
@@ -210,7 +553,7 @@ public class CdcSelfTest extends AbstractCdcTest {
             }
         };
 
-        CdcMain cdc = createCdc(cnsmr, cfg);
+        CdcMain cdc = createCdc(cnsmr, getConfiguration(ign.name()));
 
         runAsync(cdc);
 
@@ -246,9 +589,6 @@ public class CdcSelfTest extends AbstractCdcTest {
     public void testMultiNodeConsumption() throws Exception {
         IgniteEx ign1 = startGrid(0);
 
-        if (specificConsistentId)
-            consistentId = UUID.randomUUID();
-
         IgniteEx ign2 = startGrid(1);
 
         ign1.cluster().state(ACTIVE);
@@ -272,8 +612,8 @@ public class CdcSelfTest extends AbstractCdcTest {
         UserCdcConsumer cnsmr1 = new UserCdcConsumer();
         UserCdcConsumer cnsmr2 = new UserCdcConsumer();
 
-        IgniteConfiguration cfg1 = ign1.configuration();
-        IgniteConfiguration cfg2 = ign2.configuration();
+        IgniteConfiguration cfg1 = getConfiguration(ign1.name());
+        IgniteConfiguration cfg2 = getConfiguration(ign2.name());
 
         // Always run CDC with consistent id to ensure instance read data for specific node.
         if (!specificConsistentId) {
@@ -289,14 +629,15 @@ public class CdcSelfTest extends AbstractCdcTest {
         CdcMain cdc1 = createCdc(cnsmr1, cfg1, latch, sizePredicate1);
         CdcMain cdc2 = createCdc(cnsmr2, cfg2, latch, sizePredicate2);
 
-        IgniteInternalFuture<?> fut1 = runAsync(cdc1);
-        IgniteInternalFuture<?> fut2 = runAsync(cdc2);
+        IgniteInternalFuture<?> fut1 = runCdcAsync(cdc1, latch);
+        IgniteInternalFuture<?> fut2 = runCdcAsync(cdc2, latch);
 
         addDataFut.get(getTestTimeout());
 
         runAsync(() -> addData(cache, KEYS_CNT, KEYS_CNT * 2)).get(getTestTimeout());
 
-        // Wait while predicate will become true and state saved on the disk for both cdc.
+        // Wait while predicate will become true and state saved on the disk for both cdc or
+        // while CdcMain futures completes when assertions fail in UserCdcConsumer methods.
         assertTrue(latch.await(getTestTimeout(), MILLISECONDS));
 
         checkMetrics(cdc1, keysCnt[0]);
@@ -339,8 +680,8 @@ public class CdcSelfTest extends AbstractCdcTest {
         UserCdcConsumer cnsmr1 = new UserCdcConsumer();
         UserCdcConsumer cnsmr2 = new UserCdcConsumer();
 
-        IgniteInternalFuture<?> fut1 = runAsync(createCdc(cnsmr1, ign.configuration()));
-        IgniteInternalFuture<?> fut2 = runAsync(createCdc(cnsmr2, ign.configuration()));
+        IgniteInternalFuture<?> fut1 = runAsync(createCdc(cnsmr1, getConfiguration(ign.name())));
+        IgniteInternalFuture<?> fut2 = runAsync(createCdc(cnsmr2, getConfiguration(ign.name())));
 
         assertTrue(waitForCondition(() -> fut1.isDone() || fut2.isDone(), getTestTimeout()));
 
@@ -361,24 +702,41 @@ public class CdcSelfTest extends AbstractCdcTest {
     /** */
     @Test
     public void testReReadWhenStateWasNotStored() throws Exception {
-        IgniteConfiguration cfg = getConfiguration("ignite-0");
+        Supplier<IgniteEx> restart = () -> {
+            stopAllGrids(false);
 
-        IgniteEx ign = startGrid(cfg);
+            try {
+                IgniteEx ign = startGrid(getConfiguration("ignite-0"));
 
-        ign.cluster().state(ACTIVE);
+                ign.cluster().state(ACTIVE);
+
+                return ign;
+            }
+            catch (Exception e) {
+                throw new RuntimeException(e);
+            }
+        };
+
+        IgniteEx ign = restart.get();
 
         IgniteCache<Integer, User> cache = ign.getOrCreateCache(DEFAULT_CACHE_NAME);
 
-        addData(cache, 0, KEYS_CNT);
+        addData(cache, 0, KEYS_CNT / 2);
+
+        ign = restart.get();
+
+        cache = ign.getOrCreateCache(DEFAULT_CACHE_NAME);
+
+        addData(cache, KEYS_CNT / 2, KEYS_CNT);
+
+        UserCdcConsumer cnsmr = new UserCdcConsumer() {
+            @Override protected boolean commit() {
+                return false;
+            }
+        };
 
         for (int i = 0; i < 3; i++) {
-            UserCdcConsumer cnsmr = new UserCdcConsumer() {
-                @Override protected boolean commit() {
-                    return false;
-                }
-            };
-
-            CdcMain cdc = createCdc(cnsmr, cfg);
+            CdcMain cdc = createCdc(cnsmr, getConfiguration(ign.name()));
 
             IgniteInternalFuture<?> fut = runAsync(cdc);
 
@@ -389,6 +747,8 @@ public class CdcSelfTest extends AbstractCdcTest {
             fut.cancel();
 
             assertTrue(cnsmr.stopped());
+
+            cnsmr.data.clear();
         }
 
         AtomicBoolean consumeHalf = new AtomicBoolean(true);
@@ -396,7 +756,7 @@ public class CdcSelfTest extends AbstractCdcTest {
 
         int half = KEYS_CNT / 2;
 
-        UserCdcConsumer cnsmr = new UserCdcConsumer() {
+        cnsmr = new UserCdcConsumer() {
             @Override public boolean onEvents(Iterator<CdcEvent> evts) {
                 if (consumeHalf.get() && F.size(data(UPDATE, cacheId(DEFAULT_CACHE_NAME))) == half) {
                     // This means that state committed as a result of the previous call.
@@ -424,7 +784,7 @@ public class CdcSelfTest extends AbstractCdcTest {
             }
         };
 
-        CdcMain cdc = createCdc(cnsmr, cfg);
+        CdcMain cdc = createCdc(cnsmr, getConfiguration(ign.name()));
 
         IgniteInternalFuture<?> fut = runAsync(cdc);
 
@@ -442,7 +802,7 @@ public class CdcSelfTest extends AbstractCdcTest {
 
         consumeHalf.set(false);
 
-        cdc = createCdc(cnsmr, cfg);
+        cdc = createCdc(cnsmr, getConfiguration(ign.name()));
 
         fut = runAsync(cdc);
 
@@ -456,12 +816,103 @@ public class CdcSelfTest extends AbstractCdcTest {
         assertTrue(cnsmr.stopped());
     }
 
-    /** {@inheritDoc} */
-    @Override public MetricExporterSpi[] metricExporters() {
-        if (metricExporter == null)
-            return null;
+    /** */
+    @Test
+    public void testDisable() throws Exception {
+        IgniteEx ign = startGrid(0);
 
-        return new MetricExporterSpi[] {metricExporter.get()};
+        ign.cluster().state(ACTIVE);
+
+        IgniteCache<Integer, User> cache = ign.getOrCreateCache(DEFAULT_CACHE_NAME);
+
+        addData(cache, 0, 1);
+
+        File walCdcDir = ign.context().pdsFolderResolver().fileTree().walCdc();
+
+        assertTrue(waitForCondition(() -> 1 == walCdcDir.list().length, 2 * WAL_ARCHIVE_TIMEOUT));
+
+        DistributedChangeableProperty<Serializable> disabled = ign.context().distributedConfiguration()
+            .property(FileWriteAheadLogManager.CDC_DISABLED);
+
+        disabled.propagate(true);
+
+        addData(cache, 0, 1);
+
+        Thread.sleep(2 * WAL_ARCHIVE_TIMEOUT);
+
+        assertEquals(1, walCdcDir.list().length);
+
+        disabled.propagate(false);
+
+        addData(cache, 0, 1);
+
+        assertTrue(waitForCondition(() -> 2 == walCdcDir.list().length, 2 * WAL_ARCHIVE_TIMEOUT));
+    }
+
+    /** */
+    @Test
+    public void testCdcDirectoryMaxSize() throws Exception {
+        cdcWalDirMaxSize = 10 * U.MB;
+        int segmentSize = (int)(cdcWalDirMaxSize / 2);
+
+        IgniteEx ign = startGrid(0);
+
+        ign.cluster().state(ACTIVE);
+
+        IgniteCache<Integer, User> cache = ign.getOrCreateCache(DEFAULT_CACHE_NAME);
+        IgniteWriteAheadLogManager wal = ign.context().cache().context().wal(true);
+        File walCdcDir = ign.context().pdsFolderResolver().fileTree().walCdc();
+
+        RunnableX writeSgmnt = () -> {
+            int sgmnts = wal.walArchiveSegments();
+            int dataSize = (int)(segmentSize * 0.8);
+
+            for (int i = 0; i < dataSize / DFLT_PAGE_SIZE; i++)
+                wal.log(new PageSnapshot(new FullPageId(-1, -1), new byte[DFLT_PAGE_SIZE], 1));
+
+            addData(cache, 0, 1);
+
+            waitForCondition(() -> wal.walArchiveSegments() > sgmnts, 2 * WAL_ARCHIVE_TIMEOUT);
+        };
+
+        // Write to the WAL to exceed the configured max size.
+        writeSgmnt.run();
+        writeSgmnt.run();
+
+        // The segment link creation should be skipped.
+        writeSgmnt.run();
+
+        assertTrue(cdcWalDirMaxSize >= Arrays.stream(walCdcDir.listFiles()).mapToLong(File::length).sum());
+
+        UserCdcConsumer cnsmr = new UserCdcConsumer();
+
+        CdcMain cdc = createCdc(cnsmr, getConfiguration(ign.name()));
+
+        IgniteInternalFuture<?> fut = runAsync(cdc);
+
+        waitForSize(2, DEFAULT_CACHE_NAME, UPDATE, cnsmr);
+
+        assertFalse(fut.isDone());
+
+        // Write next segment after skipped.
+        writeSgmnt.run();
+
+        assertThrows(log, () -> fut.get(getTestTimeout()), IgniteCheckedException.class,
+            "Found missed segments. Some events are missed.");
+
+        ign.compute().execute(CdcDeleteLostSegmentsTask.class, new VisorTaskArgument<>(ign.localNode().id(), false));
+
+        cnsmr.data.clear();
+
+        cdc = createCdc(cnsmr, getConfiguration(ign.name()));
+
+        IgniteInternalFuture<?> f = runAsync(cdc);
+
+        waitForSize(1, DEFAULT_CACHE_NAME, UPDATE, cnsmr);
+
+        assertFalse(f.isDone());
+
+        f.cancel();
     }
 
     /** */

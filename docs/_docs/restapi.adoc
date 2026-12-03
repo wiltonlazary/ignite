@@ -22,8 +22,8 @@ Internally, Ignite uses Jetty to provide HTTP server features. See <<Configurati
 
 == Getting Started
 
-To enable HTTP connectivity, make sure that the `ignite-rest-http` module is enabled.
-If you use the binary distribution, copy the `ignite-rest-http` module from `IGNITE_HOME/libs/optional/` to the `IGNITE_HOME/libs` folder.
+To enable HTTP connectivity, make sure that the `ignite-rest-http` and `ignite-json` modules are enabled.
+If you use the binary distribution, copy the `ignite-rest-http` and `ignite-json` modules from `IGNITE_HOME/libs/optional/` to the `IGNITE_HOME/libs` folder.
 See link:setup#enabling-modules[Enabling modules] for details.
 
 Explicit configuration is not required; the connector starts up automatically and listens on port `8080`. You can check if it works with curl:
@@ -95,10 +95,83 @@ The following table describes the properties of `ConnectorConfiguration` that ar
 
 Path to this configuration should be set to `ConnectorConfiguration.setJettyPath(String)` as explained above.
 
+NOTE: Ignite uses Jetty 12. Custom Jetty XML configurations created for earlier Jetty versions must use an unnamed
+`<Arg>` element for the server thread pool and must not define the legacy `HandlerCollection` and
+`ContextHandlerCollection`. The following configuration uses the current syntax.
+
 [source,xml]
 ----
 include::code-snippets/xml/jetty.xml[tags=, indent=0]
 ----
+
+=== HTTPS
+
+Configure the HTTPS connector, its SSL context factory, and its key and trust stores in the Jetty XML file set by `setJettyPath(String)`.
+Both the standard Jetty factory and custom subclasses of `SslContextFactory.Server` work.
+Do not call `start()` on the factory in the file: Jetty starts it with the server, and Ignite must read its settings before that.
+If the factory has already started, the node does not start, and the error asks to remove the call.
+
+After you replace the stores, run the link:tools/control-script#reloading-tls-certificates[`--ssl reload` command].
+The node also reloads the stores automatically before its certificates expire, as described in link:security/ssl-tls#automatic-certificate-reload[Automatic Certificate Reload].
+By default, automatic reload of the Jetty factory is enabled and becomes due 7 days before the earliest certificate expiry in its private key chains.
+To change these settings for a factory, configure it with your own subclass of `SslContextFactory.Server` that implements `org.apache.ignite.ssl.AutoReloadSslFactory`, the interface that Ignite SSL context factories implement too.
+The interface has getters for two properties: `autoReloadEnabled` and `autoReloadBeforeExpiryMs`, the lead time in milliseconds, which must be positive.
+Add a setter for each property that the Jetty XML file sets:
+
+[source,java]
+----
+public class MySslContextFactory extends SslContextFactory.Server implements AutoReloadSslFactory {
+    private boolean autoReloadEnabled = true;
+
+    private long autoReloadBeforeExpiryMs = DFLT_AUTO_RELOAD_BEFORE_EXPIRY_MS;
+
+    @Override public boolean isAutoReloadEnabled() {
+        return autoReloadEnabled;
+    }
+
+    public void setAutoReloadEnabled(boolean autoReloadEnabled) {
+        this.autoReloadEnabled = autoReloadEnabled;
+    }
+
+    @Override public long getAutoReloadBeforeExpiryMs() {
+        return autoReloadBeforeExpiryMs;
+    }
+
+    public void setAutoReloadBeforeExpiryMs(long autoReloadBeforeExpiryMs) {
+        if (autoReloadBeforeExpiryMs <= 0)
+            throw new IllegalArgumentException("autoReloadBeforeExpiryMs must be positive: " + autoReloadBeforeExpiryMs);
+
+        this.autoReloadBeforeExpiryMs = autoReloadBeforeExpiryMs;
+    }
+}
+----
+
+Then set the properties on the factory in the Jetty XML file:
+
+[source,xml]
+----
+<Arg name="sslContextFactory">
+    <New class="com.example.MySslContextFactory">
+        <Set name="keyStorePath">/opt/ignite/config/https.jks</Set>
+        <Set name="keyStorePassword">changeit</Set>
+        <Set name="autoReloadEnabled">false</Set>
+    </New>
+</Arg>
+----
+
+These settings apply only to this factory: other transports keep their own automatic reload settings.
+Changing them requires a node restart.
+The reload command reloads the factory either way.
+
+Each reload asks the Jetty factory to load its stores again.
+New connections use the replacement certificates; established connections stay open.
+If loading fails, the endpoint keeps its current keys and trust settings, and new connections keep working with them.
+Correct the stores and run the command again.
+A failed reload by Jetty's own `KeyStoreScanner` leaves the endpoint without keys.
+Correct the stores, then run the command or, if automatic reload is enabled, wait for its next check, as described in link:security/ssl-tls#when-automatic-reload-runs[When Automatic Reload Runs].
+
+Keep the stores in the sources that the factory loads: the store paths in the Jetty XML file, or the `loadKeyStore(Resource)` and `loadTrustStore(Resource)` methods of a custom subclass.
+A store that your code sets on the running factory, for example with `setKeyStore(KeyStore)`, does not survive a failed reload: the next reload loads the stores configured in the Jetty XML file instead.
 
 === Security
 
@@ -141,17 +214,7 @@ In the above connection string, replace `[host]`, `[port]`, and `[sessionToken]`
 [WARNING]
 ====
 Either user credentials or a session token is required when authentication is enabled on the server.
-Failure to provide either a `sessionToken` or `user` & `password` parameters in the REST connection string results in an error:
-
-[source, json]
-----
-{
-    "successStatus":2,
-    "sessionToken":null,
-    "error":"Failed to handle request - session token not found or invalid",
-    "response":null
-}
-----
+Failure to provide either a `sessionToken` or `user` & `password` parameters in the REST connection string results in an error.
 ====
 
 
@@ -160,17 +223,7 @@ Failure to provide either a `sessionToken` or `user` & `password` parameters in 
 [discrete]
 === Session Token Expiration
 
-A session token is valid only for 30 seconds. Using an expired session token results in an error, like the one below:
-
-[source, json]
-----
-{
-    "successStatus":1,
-    "error":"Failed to handle request - unknown session token (maybe expired session) [sesTok=12FFFD4827D149068E9FFF59700E5FDA]",
-    "sessionToken":null,
-    "response":null
-}
-----
+A session token is valid only for 30 seconds. Using an expired session token results in an error.
 
 To set a custom expire time, set the system variable: `IGNITE_REST_SESSION_TIMEOUT` (in seconds).
 
@@ -219,21 +272,21 @@ of the argument. The REST API supports both <<Java Types>> and <<Custom Types>>.
 |`date`
 |`java.sql.Date`
 
-The date value should be in the format as specified in the `valueOf(String)` method in the link:https://docs.oracle.com/javase/8/docs/api/java/sql/Date.html#valueOf-java.lang.String-[Java documentation ,window=_blank]
+The date value should be in the format as specified in the `valueOf(String)` method in the link:https://docs.oracle.com/en/java/javase/11/docs/api/java.sql/java/sql/Date.html#valueOf(java.lang.String)[Java documentation ,window=_blank]
 
 Example: 2018-01-01
 
 |`time`
 |`java.sql.Time`
 
-The time value should be in the format as specified in the `valueOf(String)` method in the link:https://docs.oracle.com/javase/8/docs/api/java/sql/Date.html#valueOf-java.lang.String-[Java documentation ,window=_blank]
+The time value should be in the format as specified in the `valueOf(String)` method in the link:https://docs.oracle.com/en/java/javase/11/docs/api/java.sql/java/sql/Date.html#valueOf(java.lang.String)[Java documentation ,window=_blank]
 
 Example: 01:01:01
 
 |`timestamp`
 |`java.sql.Timestamp`
 
-The timestamp value should be in the format as specified in the `valueOf(String)` method in the link:https://docs.oracle.com/javase/8/docs/api/java/sql/Date.html#valueOf-java.lang.String-[Java documentation ,window=_blank]
+The timestamp value should be in the format as specified in the `valueOf(String)` method in the link:https://docs.oracle.com/en/java/javase/11/docs/api/java.sql/java/sql/Date.html#valueOf(java.lang.String)[Java documentation ,window=_blank]
 
 Example: 2018-02-18%2001:01:01
 
@@ -293,9 +346,9 @@ link:/docs/data-modeling/data-modeling#binary-object-format[binary object] forma
 * If the `Person` class is not available on the server’s classpath, but there is a `QueryEntity` object that defines
 the `Person`, then the JSON object is resolved to a binary object of that `Person` type:
 +
-[%header, cols="2"]
+[%header, cols="1"]
 |===
-|Query entity|Binary Object (Person)
+|Query entity
 a|
 [source,xml]
 ----
@@ -313,6 +366,11 @@ a|
 </property>
 </bean>
 ----
+|===
++
+[%header, cols="1"]
+|===
+|Binary Object (Person)
 a|
 [source,javascript]
 ----
@@ -509,7 +567,7 @@ Adds and gets current value of given atomic long.
 +
 [source,shell]
 ----
-http://host:port/ignite?cmd=incr&cacheName={cacheName}&key={incrKey}&init={initialValue}&delta={delta}
+http://host:port/ignite?cmd=incr&key={incrKey}&init={initialValue}&delta={delta}
 ----
 +
 [{request_table_props}]
@@ -520,12 +578,6 @@ http://host:port/ignite?cmd=incr&cacheName={cacheName}&key={incrKey}&init={initi
 |Description
 |Example
 
-
-|`cacheName`
-| string
-| Yes
-| Cache name. If not provided, default cache is used.
-| partitionedCache
 
 |`key`
 | string
@@ -568,7 +620,7 @@ Subtracts and gets current value of given atomic long.
 +
 [source,shell]
 ----
-http://host:port/ignite?cmd=decr&cacheName={cacheName}&key={key}&init={init_value}&delta={delta}
+http://host:port/ignite?cmd=decr&key={key}&init={init_value}&delta={delta}
 ----
 +
 [{request_table_props}]
@@ -579,11 +631,6 @@ http://host:port/ignite?cmd=decr&cacheName={cacheName}&key={key}&init={init_valu
 |Description
 |Example
 
-|`cacheName`
-| string
-|Yes
-|Cache name. If not provided, the default cache ("default") is used.
-|partitionedCache
 
 |`key`
 |string
@@ -826,7 +873,7 @@ Stores a given key-value pair in a cache only if the previous value is equal to 
 +
 [source,shell]
 ----
-https://[host]:[port]/ignite?cmd=authenticate&ignite.login=[user]&ignite.password=[password]
+http://host:port/ignite?cmd=cas&key=casKey&val=newValue&val2=expectedValue&cacheName={cacheName}&destId={nodeId}
 ----
 +
 [{request_table_props}]
@@ -2443,10 +2490,8 @@ http://host:port/ignite?cmd=top&attr=true&mtr=true&id=c981d2a1-878b-4c67-96f6-70
 |`caches`
 | boolean
 | Yes
-| When set to `true` the cache information returned by top will include: `name`, `mode`, and `SQL Schema`.
- When set to `false` the top command does not return any cache information.
- Default value is `true`.
- true
+| When set to `true` the cache information returned by top will include: `name`, `mode`, and `SQL Schema`. When set to `false` the top command does not return any cache information. Default value is `true`.
+| true
 |=======
 
 *Response:*::
@@ -2951,3 +2996,26 @@ The command returns 'true' if the query was closed successfully.
 ----
 
 
+=== Probe
+
+Returns whether Ignite kernal as started.
+
+
+*Request:*::
++
+[source,shell]
+----
+http://host:port/ignite?cmd=probe
+----
+
+*Response:*::
+Returns HTTP Status code 200 if kernal has started, and 503 otherwise
++
+[source,json]
+----
+{
+  "error": "",
+  "response": "grid has started",
+  "successStatus": 0
+}
+----

@@ -99,18 +99,18 @@ public class IgniteCacheExpiryStoreLoadSelfTest extends GridCacheAbstractSelfTes
      */
     private void checkLoad(boolean async) throws Exception {
         IgniteCache<String, Integer> cache = jcache(0)
-           .withExpiryPolicy(new CreatedExpiryPolicy(new Duration(MILLISECONDS, TIME_TO_LIVE)));
+            .withExpiryPolicy(new CreatedExpiryPolicy(new Duration(MILLISECONDS, TIME_TO_LIVE)));
 
-         List<Integer> keys = new ArrayList<>();
+        List<Integer> keys = new ArrayList<>();
 
         keys.add(primaryKey(jcache(0)));
         keys.add(primaryKey(jcache(1)));
         keys.add(primaryKey(jcache(2)));
 
         if (async)
-            cache.loadCacheAsync(null, keys.toArray(new Integer[3])).get();
+            cache.loadCacheAsync(null, keys.toArray()).get();
         else
-            cache.loadCache(null, keys.toArray(new Integer[3]));
+            cache.loadCache(null, keys.toArray());
 
         assertEquals(3, cache.size(CachePeekMode.PRIMARY));
 
@@ -146,9 +146,9 @@ public class IgniteCacheExpiryStoreLoadSelfTest extends GridCacheAbstractSelfTes
         List<Integer> keys = primaryKeys(cache, 3);
 
         if (async)
-            cache.localLoadCacheAsync(null, keys.toArray(new Integer[3])).get();
+            cache.localLoadCacheAsync(null, keys.toArray()).get();
         else
-            cache.localLoadCache(null, keys.toArray(new Integer[3]));
+            cache.localLoadCache(null, keys.toArray());
 
         assertEquals(3, cache.localSize());
 

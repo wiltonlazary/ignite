@@ -17,37 +17,27 @@
 
 package org.apache.ignite.internal.processors.cache.distributed.near;
 
-import java.io.Externalizable;
-import java.nio.ByteBuffer;
 import java.util.Collection;
 import org.apache.ignite.cache.CacheWriteSynchronizationMode;
+import org.apache.ignite.internal.Order;
 import org.apache.ignite.internal.processors.affinity.AffinityTopologyVersion;
 import org.apache.ignite.internal.processors.cache.distributed.GridDistributedTxFinishRequest;
-import org.apache.ignite.internal.processors.cache.mvcc.MvccSnapshot;
 import org.apache.ignite.internal.processors.cache.version.GridCacheVersion;
 import org.apache.ignite.internal.util.tostring.GridToStringBuilder;
 import org.apache.ignite.internal.util.typedef.internal.U;
 import org.apache.ignite.lang.IgniteUuid;
-import org.apache.ignite.plugin.extensions.communication.MessageReader;
-import org.apache.ignite.plugin.extensions.communication.MessageWriter;
 import org.jetbrains.annotations.NotNull;
-import org.jetbrains.annotations.Nullable;
 
 /**
  * Near transaction finish request.
  */
 public class GridNearTxFinishRequest extends GridDistributedTxFinishRequest {
-    /** */
-    private static final long serialVersionUID = 0L;
-
     /** Mini future ID. */
-    private int miniId;
-
-    /** */
-    private MvccSnapshot mvccSnapshot;
+    @Order(0)
+    int miniId;
 
     /**
-     * Empty constructor required for {@link Externalizable}.
+     * Empty constructor.
      */
     public GridNearTxFinishRequest() {
         // No-op.
@@ -56,10 +46,8 @@ public class GridNearTxFinishRequest extends GridDistributedTxFinishRequest {
     /**
      * @param futId Future ID.
      * @param xidVer Transaction ID.
-     * @param threadId Thread ID.
      * @param commit Commit flag.
      * @param invalidate Invalidate flag.
-     * @param sys System flag.
      * @param plc IO policy.
      * @param syncMode Write synchronization mode.
      * @param explicitLock Explicit lock flag.
@@ -68,17 +56,12 @@ public class GridNearTxFinishRequest extends GridDistributedTxFinishRequest {
      * @param baseVer Base version.
      * @param committedVers Committed versions.
      * @param rolledbackVers Rolled back versions.
-     * @param txSize Expected transaction size.
-     * @param taskNameHash Task name hash.
-     * @param addDepInfo Deployment info flag.
      */
     public GridNearTxFinishRequest(
         IgniteUuid futId,
         GridCacheVersion xidVer,
-        long threadId,
         boolean commit,
         boolean invalidate,
-        boolean sys,
         byte plc,
         CacheWriteSynchronizationMode syncMode,
         boolean explicitLock,
@@ -86,41 +69,23 @@ public class GridNearTxFinishRequest extends GridDistributedTxFinishRequest {
         @NotNull AffinityTopologyVersion topVer,
         GridCacheVersion baseVer,
         Collection<GridCacheVersion> committedVers,
-        Collection<GridCacheVersion> rolledbackVers,
-        int txSize,
-        int taskNameHash,
-        MvccSnapshot mvccSnapshot,
-        boolean addDepInfo) {
+        Collection<GridCacheVersion> rolledbackVers) {
         super(
             xidVer,
             futId,
             topVer,
             null,
-            threadId,
             commit,
             invalidate,
-            sys,
             plc,
             syncMode,
             baseVer,
             committedVers,
-            rolledbackVers,
-            taskNameHash,
-            txSize,
-            addDepInfo
+            rolledbackVers
         );
 
         explicitLock(explicitLock);
         storeEnabled(storeEnabled);
-
-        this.mvccSnapshot = mvccSnapshot;
-    }
-
-    /**
-     * @return Mvcc info.
-     */
-    @Nullable public MvccSnapshot mvccSnapshot() {
-        return mvccSnapshot;
     }
 
     /**
@@ -161,88 +126,15 @@ public class GridNearTxFinishRequest extends GridDistributedTxFinishRequest {
     /**
      * @param miniId Mini future ID.
      */
-    public void miniId(int miniId) {
+    public void updateMiniId(int miniId) {
         assert miniId > 0;
 
         this.miniId = miniId;
     }
 
-    /** {@inheritDoc} */
-    @Override public boolean writeTo(ByteBuffer buf, MessageWriter writer) {
-        writer.setBuffer(buf);
-
-        if (!super.writeTo(buf, writer))
-            return false;
-
-        if (!writer.isHeaderWritten()) {
-            if (!writer.writeHeader(directType(), fieldsCount()))
-                return false;
-
-            writer.onHeaderWritten();
-        }
-
-        switch (writer.state()) {
-            case 21:
-                if (!writer.writeInt("miniId", miniId))
-                    return false;
-
-                writer.incrementState();
-
-            case 22:
-                if (!writer.writeMessage("mvccSnapshot", mvccSnapshot))
-                    return false;
-
-                writer.incrementState();
-
-        }
-
-        return true;
-    }
 
     /** {@inheritDoc} */
-    @Override public boolean readFrom(ByteBuffer buf, MessageReader reader) {
-        reader.setBuffer(buf);
-
-        if (!reader.beforeMessageRead())
-            return false;
-
-        if (!super.readFrom(buf, reader))
-            return false;
-
-        switch (reader.state()) {
-            case 21:
-                miniId = reader.readInt("miniId");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 22:
-                mvccSnapshot = reader.readMessage("mvccSnapshot");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-        }
-
-        return reader.afterMessageRead(GridNearTxFinishRequest.class);
-    }
-
-    /** {@inheritDoc} */
-    @Override public short directType() {
-        return 53;
-    }
-
-    /** {@inheritDoc} */
-    @Override public byte fieldsCount() {
-        return 23;
-    }
-
-    /** {@inheritDoc} */
-    @Override public int partition() {
+    @Override public int stripeIdx() {
         return U.safeAbs(version().hashCode());
     }
 

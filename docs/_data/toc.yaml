@@ -33,7 +33,7 @@
     - title: REST API
       url: quick-start/restapi
 - title: Installation
-  url: installation
+  url: installation/installing-using-zip
   items:
   - title: Installing Using ZIP Archive
     url: installation/installing-using-zip
@@ -51,12 +51,16 @@
         url: installation/kubernetes/gke-deployment
   - title: VMWare
     url: installation/vmware-installation
+  - title: Version Upgrade
+    url: installation/upgrades
 - title: Setting Up
   items:
     - title: Understanding Configuration
       url: understanding-configuration
     - title: Setting Up
       url: setup
+    - title: Server Node File System Layout
+      url: server-node-file-system-layout
     - title: Configuring Logging
       url: logging
     - title: Resources Injection
@@ -75,6 +79,8 @@
       url: clustering/discovery-in-the-cloud
     - title: Network Configuration
       url: clustering/network-configuration
+    - title: Multi Data Center Deployment
+      url: clustering/multi-data-center
     - title: Connecting Client Nodes 
       url: clustering/connect-client-nodes
     - title: Baseline Topology
@@ -147,6 +153,8 @@
       url: persistence/disk-compression
     - title: Tuning Persistence
       url: persistence/persistence-tuning
+    - title: Change Data Capture
+      url: persistence/change-data-capture
 - title: Cluster Snapshots
   url: snapshots/snapshots
 - title: Configuring Caches
@@ -177,16 +185,18 @@
       url: key-value-api/basic-cache-operations
     - title: Working with Binary Objects
       url: key-value-api/binary-objects
-    - title: Using Scan Queries
-      url: key-value-api/using-scan-queries
+    - title: Using Cache Queries
+      url: key-value-api/using-cache-queries
     - title: Read Repair
-      url: read-repair
+      url: key-value-api/read-repair
 - title: Performing Transactions
   url: key-value-api/transactions
 - title: Working with SQL
   items:
     - title: Introduction
       url: SQL/sql-introduction
+    - title: SQL Engines
+      url: SQL/sql-calcite
     - title: Understanding Schemas
       url: SQL/schemas
     - title: Defining Indexes
@@ -215,10 +225,10 @@
           url: SQL/ODBC/data-types
         - title: Error Codes
           url: SQL/ODBC/error-codes
-    - title: Multiversion Concurrency Control
-      url: transactions/mvcc
+    - title: SQL Statistics
+      url: SQL/sql-statistics
 - title: SQL Reference
-  url: sql-reference/sql-reference-overview
+  url: sql-reference/index
   items:
     - title: SQL Conformance
       url: sql-reference/sql-conformance
@@ -226,12 +236,14 @@
       url: sql-reference/ddl
     - title: Data Manipulation Language (DML)
       url: sql-reference/dml
-    - title: Transactions
-      url: sql-reference/transactions
+    - title: Transaction-aware Queries
+      url: SQL/sql-calcite#transaction-aware-queries
     - title: Operational Commands
       url: sql-reference/operational-commands
     - title: Aggregate functions
       url: sql-reference/aggregate-functions
+    - title: Window Functions
+      url: sql-reference/window-functions
     - title: Numeric Functions
       url: sql-reference/numeric-functions
     - title: String Functions
@@ -242,6 +254,8 @@
       url: sql-reference/system-functions
     - title: Data Types
       url: sql-reference/data-types
+    - title: Optimizer Hints
+      url: sql-reference/hints
 - title: Distributed Computing
   items:
     - title: Distributed Computing API
@@ -333,7 +347,7 @@
         - title: Stacking
           url: machine-learning/ensemble-methods/stacking
         - title: Bagging
-          url: machine-learning/ensemble-methods/baggin
+          url: machine-learning/ensemble-methods/bagging
         - title: Random Forest
           url: machine-learning/ensemble-methods/random-forest
         - title: Gradient Boosting
@@ -362,14 +376,14 @@
       url: data-structures/atomic-types
     - title: CountDownLatch 
       url: data-structures/countdownlatch
-    - title: Atomic Sequence 
-      url: data-structures/atomic-sequence
     - title:  Semaphore 
       url: data-structures/semaphore
     - title: ID Generator
       url: data-structures/id-generator
 - title: Distributed Locks
   url: distributed-locks
+- title: Session Context
+  url: session-context
 - title: REST API
   url: restapi
 - title: .NET Specific
@@ -426,24 +440,20 @@
       url: monitoring-metrics/cluster-id
     - title: Cluster States
       url: monitoring-metrics/cluster-states
-    - title: Metrics
-      items: 
-        - title: Configuring Metrics
-          url: monitoring-metrics/configuring-metrics
-        - title: JMX Metrics
-          url: monitoring-metrics/metrics
-    - title: New Metrics System 
+    - title: Metrics System 
       items:
         - title: Introduction 
           url: monitoring-metrics/new-metrics-system
+        - title: Configuring Metrics
+          url: monitoring-metrics/configuring-metrics
         - title: Metrics
           url: monitoring-metrics/new-metrics
+        - title: Custom Metrics
+          url: monitoring-metrics/custom-metrics
     - title: System Views
       url: monitoring-metrics/system-views
     - title: Performance Statistics
       url: monitoring-metrics/performance-statistics
-    - title: Tracing
-      url: monitoring-metrics/tracing
 - title: Working with Events
   items:
     - title: Enabling and Listenting to Events
@@ -454,10 +464,10 @@
   items:
     - title: Control Script
       url: tools/control-script
-    - title: Visor CMD
-      url: tools/visor-cmd
     - title: GridGain Control Center
       url: tools/gg-control-center
+    - title: Platform V Grid Center
+      url: tools/grid-center
     - title: SQLLine
       url: tools/sqlline
     - title: Tableau
@@ -466,9 +476,13 @@
       url: tools/informatica
     - title: Pentaho
       url: tools/pentaho
+    - title: Index Reader
+      url: tools/index-reader
 - title: Security
-  url: security
-  items: 
+  url: security/index
+  items:
+    - title: Security Model
+      url: security/security-model
     - title: Authentication
       url: security/authentication
     - title: SSL/TLS 
@@ -509,8 +523,6 @@
           url: extensions-and-integrations/ignite-for-spark/spark-shell
         - title: Troubleshooting
           url: extensions-and-integrations/ignite-for-spark/troubleshooting
-    - title: Hibernate L2 Cache
-      url: extensions-and-integrations/hibernate-l2-cache
     - title: MyBatis L2 Cache
       url: extensions-and-integrations/mybatis-l2-cache
     - title: Streaming
@@ -545,10 +557,22 @@
           url: extensions-and-integrations/cassandra/usage-examples
         - title: DDL Generator
           url: extensions-and-integrations/cassandra/ddl-generator
+    - title: Change Data Capture
+      items:
+        - title: Overview
+          url: extensions-and-integrations/change-data-capture/overview
+        - title: Ignite to Ignite Replication
+          url: extensions-and-integrations/change-data-capture/ignite-to-ignite
+        - title: Ignite to Kafka Replication
+          url: extensions-and-integrations/change-data-capture/ignite-to-kafka
+        - title: Ignite to PostgreSQL Replication
+          url: extensions-and-integrations/change-data-capture/ignite-to-postgresql
     - title: PHP PDO
       url: extensions-and-integrations/php-pdo
     - title: Performance Statistics
       url: extensions-and-integrations/performance-statistics
+    - title: ZooKeeper IP Finder
+      url: extensions-and-integrations/zookeeper-ip-finder-ext
 - title: Plugins
   url: plugins
 - title: Performance and Troubleshooting

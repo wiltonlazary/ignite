@@ -17,17 +17,17 @@
 
 package org.apache.ignite.internal.processors.rest;
 
-import java.io.PrintWriter;
-import java.io.StringWriter;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.InvocationTargetException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.EnumMap;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
@@ -68,8 +68,8 @@ import org.apache.ignite.internal.processors.rest.request.GridRestNodeStateBefor
 import org.apache.ignite.internal.processors.rest.request.GridRestRequest;
 import org.apache.ignite.internal.processors.rest.request.GridRestTaskRequest;
 import org.apache.ignite.internal.processors.rest.request.RestQueryRequest;
-import org.apache.ignite.internal.processors.security.OperationSecurityContext;
 import org.apache.ignite.internal.processors.security.SecurityContext;
+import org.apache.ignite.internal.thread.context.Scope;
 import org.apache.ignite.internal.util.GridSpinReadWriteLock;
 import org.apache.ignite.internal.util.future.GridFinishedFuture;
 import org.apache.ignite.internal.util.typedef.C1;
@@ -81,7 +81,6 @@ import org.apache.ignite.internal.util.typedef.internal.SB;
 import org.apache.ignite.internal.util.typedef.internal.U;
 import org.apache.ignite.internal.util.worker.GridWorker;
 import org.apache.ignite.internal.util.worker.GridWorkerFuture;
-import org.apache.ignite.internal.visor.compute.VisorGatewayTask;
 import org.apache.ignite.internal.visor.util.VisorClusterGroupEmptyException;
 import org.apache.ignite.lang.IgniteBiTuple;
 import org.apache.ignite.lang.IgniteInClosure;
@@ -90,11 +89,14 @@ import org.apache.ignite.plugin.security.SecurityCredentials;
 import org.apache.ignite.plugin.security.SecurityException;
 import org.apache.ignite.plugin.security.SecurityPermission;
 import org.apache.ignite.thread.IgniteThread;
+import org.jetbrains.annotations.Nullable;
 
 import static org.apache.ignite.IgniteSystemProperties.IGNITE_REST_SECURITY_TOKEN_TIMEOUT;
 import static org.apache.ignite.IgniteSystemProperties.IGNITE_REST_SESSION_TIMEOUT;
 import static org.apache.ignite.IgniteSystemProperties.IGNITE_REST_START_ON_CLIENT;
 import static org.apache.ignite.internal.processors.rest.GridRestCommand.AUTHENTICATE;
+import static org.apache.ignite.internal.processors.rest.GridRestCommand.PROBE;
+import static org.apache.ignite.internal.processors.rest.GridRestCommand.VERSION;
 import static org.apache.ignite.internal.processors.rest.GridRestResponse.STATUS_AUTH_FAILED;
 import static org.apache.ignite.internal.processors.rest.GridRestResponse.STATUS_FAILED;
 import static org.apache.ignite.internal.processors.rest.GridRestResponse.STATUS_ILLEGAL_ARGUMENT;
@@ -109,6 +111,9 @@ public class GridRestProcessor extends GridProcessorAdapter implements IgniteRes
     private static final String HTTP_PROTO_CLS =
         "org.apache.ignite.internal.processors.rest.protocols.http.jetty.GridJettyRestProtocol";
 
+    /** Commands, that are not required to be authenticated. */
+    private static final Set<GridRestCommand> SKIP_AUTHENTICATION_COMMANDS = EnumSet.of(VERSION, PROBE);
+
     /** Delay between sessions timeout checks. */
     private static final int SES_TIMEOUT_CHECK_DELAY = 1_000;
 
@@ -117,9 +122,6 @@ public class GridRestProcessor extends GridProcessorAdapter implements IgniteRes
 
     /** The default interval used to invalidate sessions, in seconds. */
     public static final int DFLT_SES_TOKEN_INVALIDATE_INTERVAL = 5 * 60;
-
-    /** Index of task name wrapped by VisorGatewayTask */
-    private static final int WRAPPED_TASK_IDX = 1;
 
     /** Protocols. */
     private final Collection<GridRestProtocol> protos = new ArrayList<>();
@@ -233,6 +235,13 @@ public class GridRestProcessor extends GridProcessorAdapter implements IgniteRes
         }
     }
 
+    /** @return Security context for given session token, or {@code null} if none found. */
+    @Nullable public SecurityContext securityContext(UUID sesId) {
+        Session ses = sesId2Ses.get(sesId);
+
+        return ses == null ? null : ses.secCtx;
+    }
+
     /**
      * @param req Request.
      * @return Future.
@@ -254,6 +263,9 @@ public class GridRestProcessor extends GridProcessorAdapter implements IgniteRes
 
         if (log.isDebugEnabled())
             log.debug("Received request from client: " + req);
+
+        if (SKIP_AUTHENTICATION_COMMANDS.contains(req.command()))
+            return handleRequest0(req);
 
         if (securityEnabled) {
             Session ses;
@@ -283,7 +295,7 @@ public class GridRestProcessor extends GridProcessorAdapter implements IgniteRes
                 if (secCtx0 == null || ses.isTokenExpired(sesTokTtl))
                     ses.secCtx = secCtx0 = authenticate(req, ses);
 
-                try (OperationSecurityContext s = ctx.security().withContext(secCtx0)) {
+                try (Scope ignored = ctx.security().withContext(secCtx0)) {
                     authorize(req);
 
                     return handleRequest0(req);
@@ -313,11 +325,21 @@ public class GridRestProcessor extends GridProcessorAdapter implements IgniteRes
 
         GridRestCommandHandler hnd = handlers.get(req.command());
 
-        IgniteInternalFuture<GridRestResponse> res = hnd == null ? null : hnd.handleAsync(req);
+        final UUID secSubjId = securityEnabled ? ctx.security().securityContext().subject().id() : null;
 
-        if (res == null)
+        if (hnd == null) {
             return new GridFinishedFuture<>(
                 new IgniteCheckedException("Failed to find registered handler for command: " + req.command()));
+        }
+
+        IgniteInternalFuture<GridRestResponse> res;
+
+        try {
+            res = hnd.handleAsync(req);
+        }
+        catch (Exception e) {
+            res = new GridFinishedFuture<>(e);
+        }
 
         return res.chain(new C1<IgniteInternalFuture<GridRestResponse>, GridRestResponse>() {
             @Override public GridRestResponse apply(IgniteInternalFuture<GridRestResponse> f) {
@@ -331,7 +353,9 @@ public class GridRestProcessor extends GridProcessorAdapter implements IgniteRes
                 catch (Exception e) {
                     failed = true;
 
-                    if (X.hasCause(e, IllegalArgumentException.class)) {
+                    if (X.hasCause(e, SecurityException.class))
+                        res = new GridRestResponse(STATUS_SECURITY_CHECK_FAILED, e.getMessage());
+                    else if (X.hasCause(e, IllegalArgumentException.class)) {
                         IllegalArgumentException iae = X.cause(e, IllegalArgumentException.class);
 
                         res = new GridRestResponse(STATUS_ILLEGAL_ARGUMENT, iae.getMessage());
@@ -358,7 +382,7 @@ public class GridRestProcessor extends GridProcessorAdapter implements IgniteRes
                         sb.a(", err=")
                             .a(e.getMessage() != null ? e.getMessage() : e.getClass().getName())
                             .a(", trace=")
-                            .a(getErrorMessage(e))
+                            .a(X.getFullStackTrace(e))
                             .a(']');
 
                         res = new GridRestResponse(STATUS_FAILED, sb.toString());
@@ -367,29 +391,18 @@ public class GridRestProcessor extends GridProcessorAdapter implements IgniteRes
 
                 assert res != null;
 
-                if (securityEnabled && !failed)
-                    res.sessionTokenBytes(req.sessionToken());
+                if (securityEnabled) {
+                    if (!failed)
+                        res.sessionTokenBytes(req.sessionToken());
+
+                    res.setSecuritySubjectId(secSubjId);
+                }
 
                 interceptResponse(res, req);
 
                 return res;
             }
         });
-    }
-
-    /**
-     * @param th Th.
-     * @return Stack trace
-     */
-    private String getErrorMessage(Throwable th) {
-        if (th == null)
-            return "";
-
-        StringWriter writer = new StringWriter();
-
-        th.printStackTrace(new PrintWriter(writer));
-
-        return writer.toString();
     }
 
     /**
@@ -403,7 +416,7 @@ public class GridRestProcessor extends GridProcessorAdapter implements IgniteRes
 
         while (true) {
             if (F.isEmpty(sesTok) && clientId == null) {
-                // TODO: In IGNITE 3.0 we should check credentials only for AUTHENTICATE command.
+                // TODO: We should check credentials only for AUTHENTICATE command.
                 if (securityEnabled && req.command() != AUTHENTICATE && req.credentials() == null)
                     throw new IgniteAuthenticationException("Failed to handle request - session token not found or invalid");
 
@@ -887,16 +900,11 @@ public class GridRestProcessor extends GridProcessorAdapter implements IgniteRes
 
                 break;
 
-            case EXE:
             case RESULT:
                 perm = SecurityPermission.TASK_EXECUTE;
 
                 GridRestTaskRequest taskReq = (GridRestTaskRequest)req;
                 name = taskReq.taskName();
-
-                // We should extract task name wrapped by VisorGatewayTask.
-                if (VisorGatewayTask.class.getName().equals(name))
-                    name = (String)taskReq.params().get(WRAPPED_TASK_IDX);
 
                 break;
 
@@ -912,20 +920,15 @@ public class GridRestProcessor extends GridProcessorAdapter implements IgniteRes
 
                 break;
 
-            case CLUSTER_ACTIVE:
-            case CLUSTER_INACTIVE:
-            case CLUSTER_ACTIVATE:
-            case CLUSTER_DEACTIVATE:
             case BASELINE_SET:
             case BASELINE_ADD:
             case BASELINE_REMOVE:
-            case CLUSTER_SET_STATE:
                 perm = SecurityPermission.ADMIN_OPS;
 
                 break;
 
+            case EXE:
             case DATA_REGION_METRICS:
-            case DATA_STORAGE_METRICS:
             case CACHE_METRICS:
             case CACHE_SIZE:
             case CACHE_METADATA:
@@ -939,6 +942,11 @@ public class GridRestProcessor extends GridProcessorAdapter implements IgniteRes
             case NAME:
             case LOG:
             case CLUSTER_CURRENT_STATE:
+            case CLUSTER_ACTIVE:
+            case CLUSTER_INACTIVE:
+            case CLUSTER_ACTIVATE:
+            case CLUSTER_DEACTIVATE:
+            case CLUSTER_SET_STATE:
             case CLUSTER_NAME:
             case BASELINE_CURRENT_STATE:
             case CLUSTER_STATE:
@@ -946,6 +954,7 @@ public class GridRestProcessor extends GridProcessorAdapter implements IgniteRes
             case ADD_USER:
             case REMOVE_USER:
             case UPDATE_USER:
+            case PROBE:
                 break;
 
             default:
@@ -960,7 +969,7 @@ public class GridRestProcessor extends GridProcessorAdapter implements IgniteRes
      * @return Whether or not REST is enabled.
      */
     private boolean isRestEnabled() {
-        return !ctx.config().isDaemon() && ctx.config().getConnectorConfiguration() != null;
+        return ctx.config().getConnectorConfiguration() != null;
     }
 
     /**
@@ -1007,6 +1016,10 @@ public class GridRestProcessor extends GridProcessorAdapter implements IgniteRes
             if (log.isDebugEnabled())
                 log.debug("Failed to initialize HTTP REST protocol (consider adding ignite-rest-http " +
                     "module to classpath).");
+        }
+        catch (LinkageError e) {
+            U.warn(log, "Failed to initialize HTTP REST protocol (consider adding ignite-rest-http " +
+                "module and its dependencies to classpath).", e);
         }
         catch (NoSuchMethodException | InvocationTargetException | InstantiationException | IllegalAccessException e) {
             throw new IgniteCheckedException("Failed to initialize HTTP REST protocol.", e);
@@ -1098,16 +1111,6 @@ public class GridRestProcessor extends GridProcessorAdapter implements IgniteRes
          */
         static Session fromClientId(UUID clientId) {
             return new Session(clientId, UUID.randomUUID());
-        }
-
-        /**
-         * Static constructor.
-         *
-         * @param sesTokId Session token ID.
-         * @return New session instance with random client ID and given session ID.
-         */
-        static Session fromSessionToken(UUID sesTokId) {
-            return new Session(UUID.randomUUID(), sesTokId);
         }
 
         /**

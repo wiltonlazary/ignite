@@ -21,17 +21,23 @@ import java.util.Collections;
 import java.util.function.Function;
 import org.apache.ignite.binary.BinaryObjectBuilder;
 import org.apache.ignite.internal.IgniteEx;
-import org.junit.runners.Parameterized;
+import org.apache.ignite.internal.TestRecordingCommunicationSpi;
+import org.apache.ignite.internal.util.distributed.DistributedProcess;
+import org.apache.ignite.internal.util.distributed.SingleNodeMessage;
+import org.apache.ignite.lang.IgniteFuture;
 
 /**
  * Snapshot restore test base.
  */
 public abstract class IgniteClusterSnapshotRestoreBaseTest extends AbstractSnapshotSelfTest {
-    /** Parameters. Encrypted snapshots are not supported. */
-    @Parameterized.Parameters(name = "Encryption is disabled")
-    public static Iterable<Boolean> disabledEncryption() {
-        return Collections.singletonList(false);
-    }
+    /** Cache 1 name. */
+    protected static final String CACHE1 = "cache1";
+
+    /** Cache 2 name. */
+    protected static final String CACHE2 = "cache2";
+
+    /** Default shared cache group name. */
+    protected static final String SHARED_GRP = "shared";
 
     /**
      * @param nodesCnt Nodes count.
@@ -41,6 +47,29 @@ public abstract class IgniteClusterSnapshotRestoreBaseTest extends AbstractSnaps
      */
     protected IgniteEx startGridsWithSnapshot(int nodesCnt, int keysCnt) throws Exception {
         return startGridsWithSnapshot(nodesCnt, keysCnt, false);
+    }
+
+    /**
+     * @param spi Test communication spi.
+     * @param restorePhase The type of distributed process on which communication is blocked.
+     * @param grpName Cache group name.
+     * @return Snapshot restore future.
+     * @throws InterruptedException if interrupted.
+     */
+    protected IgniteFuture<Void> waitForBlockOnRestore(
+        TestRecordingCommunicationSpi spi,
+        DistributedProcess.DistributedProcessType restorePhase,
+        String grpName
+    ) throws InterruptedException {
+        spi.blockMessages((node, msg) ->
+            msg instanceof SingleNodeMessage && ((SingleNodeMessage<?>)msg).type() == restorePhase.ordinal());
+
+        IgniteFuture<Void> fut =
+            grid(0).snapshot().restoreSnapshot(SNAPSHOT_NAME, Collections.singleton(grpName));
+
+        spi.waitForBlocked();
+
+        return fut;
     }
 
     /** */

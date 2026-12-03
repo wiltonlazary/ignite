@@ -49,11 +49,10 @@ import org.apache.ignite.cluster.ClusterGroupEmptyException;
 import org.apache.ignite.cluster.ClusterNode;
 import org.apache.ignite.cluster.ClusterStartNodeResult;
 import org.apache.ignite.cluster.ClusterState;
-import org.apache.ignite.configuration.IgniteConfiguration;
 import org.apache.ignite.internal.GridKernalContext;
 import org.apache.ignite.internal.IgniteComponentType;
 import org.apache.ignite.internal.IgniteInternalFuture;
-import org.apache.ignite.internal.managers.discovery.DiscoCache;
+import org.apache.ignite.internal.processors.cache.CacheGroupDescriptor;
 import org.apache.ignite.internal.processors.cache.DynamicCacheDescriptor;
 import org.apache.ignite.internal.processors.cluster.BaselineTopology;
 import org.apache.ignite.internal.processors.cluster.baseline.autoadjust.BaselineAutoAdjustStatus;
@@ -69,30 +68,28 @@ import org.apache.ignite.internal.util.typedef.CI1;
 import org.apache.ignite.internal.util.typedef.F;
 import org.apache.ignite.internal.util.typedef.internal.A;
 import org.apache.ignite.internal.util.typedef.internal.CU;
-import org.apache.ignite.internal.util.typedef.internal.SB;
 import org.apache.ignite.internal.util.typedef.internal.U;
 import org.apache.ignite.lang.IgniteBiTuple;
 import org.apache.ignite.lang.IgniteFuture;
 import org.apache.ignite.lang.IgnitePredicate;
-import org.apache.ignite.lang.IgniteProductVersion;
 import org.jetbrains.annotations.Nullable;
 
 import static org.apache.ignite.cluster.ClusterState.ACTIVE;
 import static org.apache.ignite.cluster.ClusterState.INACTIVE;
 import static org.apache.ignite.internal.IgniteNodeAttributes.ATTR_IPS;
 import static org.apache.ignite.internal.IgniteNodeAttributes.ATTR_MACS;
+import static org.apache.ignite.internal.processors.task.TaskExecutionOptions.options;
 import static org.apache.ignite.internal.util.nodestart.IgniteNodeStartUtils.parseFile;
 import static org.apache.ignite.internal.util.nodestart.IgniteNodeStartUtils.specifications;
+import static org.apache.ignite.plugin.security.SecurityPermission.ADMIN_CLUSTER_NODE_START;
+import static org.apache.ignite.plugin.security.SecurityPermission.ADMIN_CLUSTER_NODE_STOP;
 
 /**
  *
  */
-public class IgniteClusterImpl extends ClusterGroupAdapter implements IgniteClusterEx, Externalizable {
+public class IgniteClusterImpl extends ClusterGroupAdapter implements IgniteClusterEx {
     /** */
     private static final long serialVersionUID = 0L;
-
-    /** */
-    private IgniteConfiguration cfg;
 
     /** Node local store. */
     @GridToStringExclude
@@ -100,9 +97,6 @@ public class IgniteClusterImpl extends ClusterGroupAdapter implements IgniteClus
 
     /** Client reconnect future. */
     private IgniteFuture<?> reconnecFut;
-
-    /** Minimal IgniteProductVersion supporting BaselineTopology */
-    private static final IgniteProductVersion MIN_BLT_SUPPORTING_VER = IgniteProductVersion.fromString("2.4.0");
 
     /** Unique ID of cluster. Generated on start, shared by all nodes. */
     private volatile UUID id;
@@ -116,6 +110,10 @@ public class IgniteClusterImpl extends ClusterGroupAdapter implements IgniteClus
     /** Property for update policy of shutdown. */
     private DistributedEnumProperty<ShutdownPolicy> shutdown = new DistributedEnumProperty<>(
         "shutdown.policy",
+        "Policy of shutdown. The policy specifies data safety guarantees on ordinary shutdown" +
+            " of one or more cluster nodes. IMMEDIATE - Stop immediately as soon as all components are ready." +
+            " GRACEFUL - Node will stop if and only if it does not store any unique partitions, that don't have " +
+            "another copies in the cluster.",
         (ordinal) -> ordinal == null ? null : ShutdownPolicy.fromOrdinal(ordinal),
         (policy) -> policy == null ? null : policy.index(),
         ShutdownPolicy.class
@@ -133,8 +131,6 @@ public class IgniteClusterImpl extends ClusterGroupAdapter implements IgniteClus
      */
     public IgniteClusterImpl(GridKernalContext ctx) {
         super(ctx, (IgnitePredicate<ClusterNode>)null);
-
-        cfg = ctx.config();
 
         nodeLoc = new ClusterNodeLocalMapImpl(ctx);
 
@@ -275,7 +271,12 @@ public class IgniteClusterImpl extends ClusterGroupAdapter implements IgniteClus
         guard();
 
         try {
-            compute().execute(IgniteKillTask.class, false);
+            ctx.security().authorize(ADMIN_CLUSTER_NODE_STOP);
+
+            ctx.task().execute(IgniteKillTask.class, false, options().withProjection(nodes())).get();
+        }
+        catch (IgniteCheckedException e) {
+            throw U.convertException(e);
         }
         finally {
             unguard();
@@ -287,7 +288,12 @@ public class IgniteClusterImpl extends ClusterGroupAdapter implements IgniteClus
         guard();
 
         try {
-            ctx.grid().compute(forNodeIds(ids)).execute(IgniteKillTask.class, false);
+            ctx.security().authorize(ADMIN_CLUSTER_NODE_STOP);
+
+            ctx.task().execute(IgniteKillTask.class, false, options().withProjection(forNodeIds(ids).nodes())).get();
+        }
+        catch (IgniteCheckedException e) {
+            throw U.convertException(e);
         }
         finally {
             unguard();
@@ -299,7 +305,12 @@ public class IgniteClusterImpl extends ClusterGroupAdapter implements IgniteClus
         guard();
 
         try {
-            compute().execute(IgniteKillTask.class, true);
+            ctx.security().authorize(ADMIN_CLUSTER_NODE_STOP);
+
+            ctx.task().execute(IgniteKillTask.class, true, options().withProjection(nodes())).get();
+        }
+        catch (IgniteCheckedException e) {
+            throw U.convertException(e);
         }
         finally {
             unguard();
@@ -311,7 +322,12 @@ public class IgniteClusterImpl extends ClusterGroupAdapter implements IgniteClus
         guard();
 
         try {
-            ctx.grid().compute(forNodeIds(ids)).execute(IgniteKillTask.class, true);
+            ctx.security().authorize(ADMIN_CLUSTER_NODE_STOP);
+
+            ctx.task().execute(IgniteKillTask.class, true, options().withProjection(forNodeIds(ids).nodes())).get();
+        }
+        catch (IgniteCheckedException e) {
+            throw U.convertException(e);
         }
         finally {
             unguard();
@@ -373,10 +389,15 @@ public class IgniteClusterImpl extends ClusterGroupAdapter implements IgniteClus
 
     /** {@inheritDoc} */
     @Override public void state(ClusterState newState) throws IgniteException {
+        state(newState, true);
+    }
+
+    /** {@inheritDoc} */
+    @Override public void state(ClusterState newState, boolean force) throws IgniteException {
         guard();
 
         try {
-            ctx.state().changeGlobalState(newState, true, serverNodes(), false).get();
+            ctx.state().changeGlobalState(newState, force, serverNodes(), false).get();
         }
         catch (IgniteCheckedException e) {
             throw U.convertException(e);
@@ -424,7 +445,7 @@ public class IgniteClusterImpl extends ClusterGroupAdapter implements IgniteClus
 
     /**
      * Sets baseline topology constructed from the cluster topology of the given version (the method succeeds only if
-     * the cluster topology has not changed). All client and daemon nodes will be filtered out of the resulting
+     * the cluster topology has not changed). All client nodes will be filtered out of the resulting
      * baseline.
      *
      * @param topVer Topology version to set.
@@ -434,37 +455,9 @@ public class IgniteClusterImpl extends ClusterGroupAdapter implements IgniteClus
     }
 
     /**
-     * Verifies all nodes in current cluster topology support BaselineTopology feature so compatibilityMode flag is
-     * enabled to reset.
-     *
-     * @param discoCache
-     */
-    private void verifyBaselineTopologySupport(DiscoCache discoCache) {
-        if (discoCache.minimumServerNodeVersion().compareTo(MIN_BLT_SUPPORTING_VER) < 0) {
-            SB sb = new SB("Cluster contains nodes that don't support BaselineTopology: [");
-
-            for (ClusterNode cn : discoCache.serverNodes()) {
-                if (cn.version().compareTo(MIN_BLT_SUPPORTING_VER) < 0)
-                    sb
-                        .a("[")
-                        .a(cn.consistentId())
-                        .a(":")
-                        .a(cn.version())
-                        .a("], ");
-            }
-
-            sb.d(sb.length() - 2, sb.length());
-
-            throw new IgniteException(sb.a("]").toString());
-        }
-    }
-
-    /**
      * Executes validation checks of cluster state and BaselineTopology before changing BaselineTopology to new one.
      */
     private void validateBeforeBaselineChange(Collection<? extends BaselineNode> baselineTop) {
-        verifyBaselineTopologySupport(ctx.discovery().discoCache());
-
         if (!ctx.state().clusterState().active())
             throw new IgniteException("Changing BaselineTopology on inactive cluster is not allowed.");
 
@@ -557,7 +550,7 @@ public class IgniteClusterImpl extends ClusterGroupAdapter implements IgniteClus
             Collection<BaselineNode> target = new ArrayList<>(top.size());
 
             for (ClusterNode node : top) {
-                if (!node.isClient() && !node.isDaemon())
+                if (!node.isClient())
                     target.add(node);
             }
 
@@ -639,29 +632,44 @@ public class IgniteClusterImpl extends ClusterGroupAdapter implements IgniteClus
     }
 
     /** {@inheritDoc} */
-    @Override public boolean enableWal(String cacheName) throws IgniteException {
-        return changeWalMode(cacheName, true);
+    @Override public boolean enableWal(String cacheOrGrpName) throws IgniteException {
+        return changeWalMode(cacheOrGrpName, true);
     }
 
     /** {@inheritDoc} */
-    @Override public boolean disableWal(String cacheName) throws IgniteException {
-        return changeWalMode(cacheName, false);
+    @Override public boolean disableWal(String cacheOrGrpName) throws IgniteException {
+        return changeWalMode(cacheOrGrpName, false);
     }
 
     /**
      * Change WAL mode.
      *
-     * @param cacheName Cache name.
+     * @param cacheOrGrpName Cache or cache group name.
      * @param enabled Enabled flag.
      * @return {@code True} if WAL mode was changed as a result of this call.
      */
-    private boolean changeWalMode(String cacheName, boolean enabled) {
-        A.notNull(cacheName, "cacheName");
+    private boolean changeWalMode(String cacheOrGrpName, boolean enabled) {
+        A.notNull(cacheOrGrpName, "cacheOrGrpName");
 
         guard();
 
         try {
-            return ctx.cache().context().walState().changeWalMode(Collections.singleton(cacheName), enabled).get();
+            Collection<String> cacheNames;
+
+            int cacheOrGrpId = CU.cacheId(cacheOrGrpName);
+            CacheGroupDescriptor grpDesc = ctx.cache().cacheGroupDescriptor(cacheOrGrpId);
+
+            if (grpDesc != null) {
+                Map<String, Integer> cachesInGrp = grpDesc.caches();
+                if (cachesInGrp.isEmpty())
+                    throw new IgniteException("Cache group '" + cacheOrGrpName + "' does not contain any caches.");
+                else
+                    cacheNames = cachesInGrp.keySet();
+            }
+            else
+                cacheNames = Collections.singleton(cacheOrGrpName);
+
+            return ctx.cache().context().walState().changeWalMode(cacheNames, enabled).get();
         }
         catch (IgniteCheckedException e) {
             throw U.convertException(e);
@@ -731,7 +739,8 @@ public class IgniteClusterImpl extends ClusterGroupAdapter implements IgniteClus
 
         if (!ctx.state().publicApiActiveState(true)) {
             throw new IgniteCheckedException(
-                "Can not change cluster tag on inactive cluster. To activate the cluster call Ignite.active(true)."
+                "Can not change cluster tag on inactive cluster. To activate the cluster call " +
+                    "Ignite.cluster().state(ClusterState.ACTIVE)."
             );
         }
 
@@ -868,6 +877,8 @@ public class IgniteClusterImpl extends ClusterGroupAdapter implements IgniteClus
         guard();
 
         try {
+            ctx.security().authorize(ADMIN_CLUSTER_NODE_START);
+
             IgniteSshHelper sshHelper = IgniteComponentType.SSH.create(false);
 
             Map<String, Collection<IgniteRemoteStartSpecification>> specsMap = specifications(hosts, dflts);
@@ -906,8 +917,10 @@ public class IgniteClusterImpl extends ClusterGroupAdapter implements IgniteClus
 
                 if (neighbors != null) {
                     if (restart && !neighbors.isEmpty()) {
+                        ctx.security().authorize(ADMIN_CLUSTER_NODE_STOP);
+
                         try {
-                            ctx.grid().compute(forNodes(neighbors)).execute(IgniteKillTask.class, false);
+                            ctx.task().execute(IgniteKillTask.class, false, options(forNodes(neighbors).nodes())).get();
                         }
                         catch (ClusterGroupEmptyException ignored) {
                             // No-op, nothing to restart.

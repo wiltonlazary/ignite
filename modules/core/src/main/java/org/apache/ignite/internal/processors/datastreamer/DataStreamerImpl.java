@@ -29,12 +29,12 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
+import java.util.Objects;
 import java.util.Queue;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.ConcurrentMap;
-import java.util.concurrent.DelayQueue;
 import java.util.concurrent.Delayed;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
@@ -53,7 +53,6 @@ import org.apache.ignite.IgniteDataStreamerTimeoutException;
 import org.apache.ignite.IgniteException;
 import org.apache.ignite.IgniteInterruptedException;
 import org.apache.ignite.IgniteLogger;
-import org.apache.ignite.cache.CacheMode;
 import org.apache.ignite.cluster.ClusterNode;
 import org.apache.ignite.cluster.ClusterTopologyException;
 import org.apache.ignite.configuration.CacheConfiguration;
@@ -67,7 +66,6 @@ import org.apache.ignite.internal.IgniteInterruptedCheckedException;
 import org.apache.ignite.internal.IgniteNodeAttributes;
 import org.apache.ignite.internal.cluster.ClusterTopologyCheckedException;
 import org.apache.ignite.internal.cluster.ClusterTopologyServerNotFoundException;
-import org.apache.ignite.internal.managers.communication.GridIoMessage;
 import org.apache.ignite.internal.managers.communication.GridMessageListener;
 import org.apache.ignite.internal.managers.deployment.GridDeployment;
 import org.apache.ignite.internal.managers.eventstorage.GridLocalEventListener;
@@ -113,6 +111,7 @@ import org.apache.ignite.internal.util.typedef.internal.GPC;
 import org.apache.ignite.internal.util.typedef.internal.LT;
 import org.apache.ignite.internal.util.typedef.internal.S;
 import org.apache.ignite.internal.util.typedef.internal.U;
+import org.apache.ignite.internal.util.worker.queue.IgniteDelayedObjectHandler;
 import org.apache.ignite.lang.IgniteClosure;
 import org.apache.ignite.lang.IgniteFuture;
 import org.apache.ignite.lang.IgniteInClosure;
@@ -125,12 +124,19 @@ import org.jetbrains.annotations.Nullable;
 import static org.apache.ignite.events.EventType.EVT_NODE_FAILED;
 import static org.apache.ignite.events.EventType.EVT_NODE_LEFT;
 import static org.apache.ignite.internal.GridTopic.TOPIC_DATASTREAM;
+import static org.apache.ignite.internal.StripedMessage.NO_STRIPE;
 
 /**
  * Data streamer implementation.
  */
 @SuppressWarnings("unchecked")
 public class DataStreamerImpl<K, V> implements IgniteDataStreamer<K, V>, Delayed {
+    /** */
+    public static final String WRN_INCONSISTENT_UPDATES = "The Data Streamer loads data with 'allowOverwrite' set " +
+        "to false. It doesn't guarantee data consistency until successfully finishes. Streamer cancelation or " +
+        "topology change can cause data inconsistency. Concurrently created snapshot may contain inconsistent " +
+        "data and might not be restored entirely.";
+
     /** Per thread buffer size. */
     private int bufLdrSzPerThread = DFLT_PER_THREAD_BUFFER_SIZE;
 
@@ -140,17 +146,14 @@ public class DataStreamerImpl<K, V> implements IgniteDataStreamer<K, V>, Delayed
      */
     private final Map<Long, ThreadBuffer> threadBufMap = new ConcurrentHashMap<>();
 
-    /** Isolated receiver. */
-    private static final StreamReceiver ISOLATED_UPDATER = new IsolatedUpdater();
+    /** Default, Isolated receiver. */
+    static final StreamReceiver ISOLATED_UPDATER = new IsolatedUpdater();
 
     /** Amount of permissions should be available to continue new data processing. */
     private static final int REMAP_SEMAPHORE_PERMISSIONS_COUNT = Integer.MAX_VALUE;
 
-    /** Cache receiver. */
-    private StreamReceiver<K, V> rcvr = ISOLATED_UPDATER;
-
-    /** */
-    private byte[] updaterBytes;
+    /** Message of the cache receiver; {@code null} until a receiver is set, the Isolated updater being used so far. */
+    private volatile @Nullable DataStreamerReceiverMessage rcvrMsg;
 
     /** IO policy resovler for data load request. */
     private IgniteClosure<ClusterNode, Byte> ioPlcRslvr;
@@ -199,8 +202,8 @@ public class DataStreamerImpl<K, V> implements IgniteDataStreamer<K, V>, Delayed
     /** Communication topic for responses. */
     private final Object topic;
 
-    /** */
-    private byte[] topicBytes;
+    /** Topic ID for responses. */
+    private final IgniteUuid topicId;
 
     /** {@code True} if data loader has been cancelled. */
     private volatile boolean cancelled;
@@ -265,7 +268,7 @@ public class DataStreamerImpl<K, V> implements IgniteDataStreamer<K, V>, Delayed
     private volatile long lastFlushTime = U.currentTimeMillis();
 
     /** */
-    private final DelayQueue<DataStreamerImpl<K, V>> flushQ;
+    private final IgniteDelayedObjectHandler<DataStreamerImpl<?, ?>> flusher;
 
     /** */
     private boolean skipStore;
@@ -288,15 +291,18 @@ public class DataStreamerImpl<K, V> implements IgniteDataStreamer<K, V>, Delayed
     /** */
     private final AtomicBoolean remapOwning = new AtomicBoolean();
 
+    /** Flag to warn into the log only once if streamer is inconsistent until successfully finished. */
+    private final AtomicBoolean inconsistencyWarned = new AtomicBoolean();
+
     /**
      * @param ctx Grid kernal context.
      * @param cacheName Cache name.
-     * @param flushQ Flush queue.
+     * @param flusher Data Streamer flusher.
      */
     public DataStreamerImpl(
         final GridKernalContext ctx,
         @Nullable final String cacheName,
-        DelayQueue<DataStreamerImpl<K, V>> flushQ
+        IgniteDelayedObjectHandler<DataStreamerImpl<?, ?>> flusher
     ) {
         assert ctx != null;
 
@@ -316,7 +322,7 @@ public class DataStreamerImpl<K, V> implements IgniteDataStreamer<K, V>, Delayed
         }
 
         this.cacheName = cacheName;
-        this.flushQ = flushQ;
+        this.flusher = flusher;
 
         discoLsnr = new GridLocalEventListener() {
             @Override public void onEvent(Event evt) {
@@ -343,8 +349,10 @@ public class DataStreamerImpl<K, V> implements IgniteDataStreamer<K, V>, Delayed
 
         ctx.event().addLocalEventListener(discoLsnr, EVT_NODE_FAILED, EVT_NODE_LEFT);
 
+        topicId = IgniteUuid.fromUuid(ctx.localNodeId());
+
         // Generate unique topic for this loader.
-        topic = TOPIC_DATASTREAM.topic(IgniteUuid.fromUuid(ctx.localNodeId()));
+        topic = TOPIC_DATASTREAM.topic(topicId);
 
         ctx.io().addMessageListener(topic, new GridMessageListener() {
             @Override public void onMessage(UUID nodeId, Object msg, byte plc) {
@@ -376,9 +384,6 @@ public class DataStreamerImpl<K, V> implements IgniteDataStreamer<K, V>, Delayed
 
         if (cache == null) { // Possible, cache is not configured on node.
             assert ccfg != null;
-
-            if (ccfg.getCacheMode() == CacheMode.LOCAL)
-                throw new CacheException("Impossible to load Local cache configured remotely.");
 
             ctx.grid().getOrCreateCache(ccfg);
         }
@@ -481,12 +486,29 @@ public class DataStreamerImpl<K, V> implements IgniteDataStreamer<K, V>, Delayed
     @Override public void receiver(StreamReceiver<K, V> rcvr) {
         A.notNull(rcvr, "rcvr");
 
-        this.rcvr = rcvr;
+        DataStreamerBuiltInUpdater builtIn = DataStreamerBuiltInUpdater.of(rcvr);
+
+        rcvrMsg = builtIn != null ? builtIn.message() : new DataStreamerReceiverMessage(rcvr);
+    }
+
+    /** @return Message of the receiver in use, one of the Isolated updater until a receiver is set. */
+    private DataStreamerReceiverMessage receiverMessage() {
+        DataStreamerReceiverMessage rcvrMsg0 = rcvrMsg;
+
+        return rcvrMsg0 != null ? rcvrMsg0 : DataStreamerBuiltInUpdater.ISOLATED.message();
+    }
+
+    /** @return Cache receiver, custom or built-in, the Isolated updater until one is set. */
+    @SuppressWarnings("unchecked")
+    private StreamReceiver<K, V> receiver() {
+        DataStreamerReceiverMessage rcvrMsg0 = rcvrMsg;
+
+        return (StreamReceiver<K, V>)(rcvrMsg0 == null ? ISOLATED_UPDATER : rcvrMsg0.receiver());
     }
 
     /** {@inheritDoc} */
     @Override public boolean allowOverwrite() {
-        return rcvr != ISOLATED_UPDATER;
+        return receiver() != ISOLATED_UPDATER;
     }
 
     /** {@inheritDoc} */
@@ -499,7 +521,7 @@ public class DataStreamerImpl<K, V> implements IgniteDataStreamer<K, V>, Delayed
         if (node == null)
             throw new CacheException("Failed to get node for cache: " + cacheName);
 
-        rcvr = allow ? DataStreamerCacheUpdaters.<K, V>individual() : ISOLATED_UPDATER;
+        receiver(allow ? DataStreamerCacheUpdaters.individual() : ISOLATED_UPDATER);
     }
 
     /** {@inheritDoc} */
@@ -577,9 +599,9 @@ public class DataStreamerImpl<K, V> implements IgniteDataStreamer<K, V>, Delayed
             this.autoFlushFreq = autoFlushFreq;
 
             if (autoFlushFreq != 0 && old == 0)
-                flushQ.add(this);
+                flusher.addToQueue(this);
             else if (autoFlushFreq == 0)
-                flushQ.remove(this);
+                flusher.removeQueuedElement(this);
         }
     }
 
@@ -646,6 +668,10 @@ public class DataStreamerImpl<K, V> implements IgniteDataStreamer<K, V>, Delayed
         Collection entriesList;
 
         lock(false);
+
+        // Without overwrite the Isolated updater is in use, and it is the one the warning is about.
+        if (!allowOverwrite() && inconsistencyWarned.compareAndSet(false, true))
+            log.warning(WRN_INCONSISTENT_UPDATES);
 
         try {
             long threadId = Thread.currentThread().getId();
@@ -809,7 +835,7 @@ public class DataStreamerImpl<K, V> implements IgniteDataStreamer<K, V>, Delayed
         final int remaps,
         ClusterNode remapNode,
         AffinityTopologyVersion remapTopVer
-        ) {
+    ) {
         try {
             assert entries != null;
 
@@ -845,25 +871,21 @@ public class DataStreamerImpl<K, V> implements IgniteDataStreamer<K, V>, Delayed
 
             AffinityTopologyVersion topVer;
 
-            if (!cctx.isLocal()) {
-                GridDhtPartitionsExchangeFuture exchFut = ctx.cache().context().exchange().lastTopologyFuture();
+            GridDhtPartitionsExchangeFuture exchFut = ctx.cache().context().exchange().lastTopologyFuture();
 
-                if (!exchFut.isDone()) {
-                    ExchangeActions acts = exchFut.exchangeActions();
+            if (!exchFut.isDone()) {
+                ExchangeActions acts = exchFut.exchangeActions();
 
-                    if (acts != null && acts.cacheStopped(CU.cacheId(cacheName)))
-                        throw new CacheStoppedException(cacheName);
-                }
-
-                // It is safe to block here even if the cache gate is acquired.
-                topVer = exchFut.get();
+                if (acts != null && acts.cacheStopped(CU.cacheId(cacheName)))
+                    throw new CacheStoppedException(cacheName);
             }
-            else
-                topVer = ctx.cache().context().exchange().readyAffinityVersion();
+
+            // It is safe to block here even if the cache gate is acquired.
+            topVer = exchFut.get();
 
             List<List<ClusterNode>> assignments = cctx.affinity().assignments(topVer);
 
-            if (!allowOverwrite() && !cctx.isLocal()) { // Cases where cctx required.
+            if (!allowOverwrite()) { // Cases where cctx required.
                 gate = cctx.gate();
 
                 gate.enter();
@@ -879,6 +901,8 @@ public class DataStreamerImpl<K, V> implements IgniteDataStreamer<K, V>, Delayed
                         assert key != null;
 
                         if (initPda) {
+                            StreamReceiver<K, V> rcvr = receiver();
+
                             if (cacheObjCtx.addDeploymentInfo())
                                 jobPda = new DataStreamerPda(key.value(cacheObjCtx, false),
                                     entry.getValue() != null ? entry.getValue().value(cacheObjCtx, false) : null,
@@ -892,7 +916,7 @@ public class DataStreamerImpl<K, V> implements IgniteDataStreamer<K, V>, Delayed
                         if (key.partition() == -1)
                             key.partition(cctx.affinity().partition(key, false));
 
-                        if (!allowOverwrite() && remapNode != null && F.eq(topVer, remapTopVer))
+                        if (!allowOverwrite() && remapNode != null && Objects.equals(topVer, remapTopVer))
                             nodes = Collections.singletonList(remapNode);
                         else
                             nodes = nodes(key, topVer, cctx);
@@ -1113,9 +1137,7 @@ public class DataStreamerImpl<K, V> implements IgniteDataStreamer<K, V>, Delayed
         List<ClusterNode> res = null;
 
         if (!allowOverwrite())
-            res = cctx.isLocal() ?
-                aff.mapKeyToPrimaryAndBackups(cacheName, key, topVer) :
-                cctx.topology().nodes(cctx.affinity().partition(key), topVer);
+            res = cctx.topology().nodes(cctx.affinity().partition(key), topVer);
         else {
             ClusterNode node = aff.mapKeyToNode(cacheName, key, topVer);
 
@@ -1806,7 +1828,7 @@ public class DataStreamerImpl<K, V> implements IgniteDataStreamer<K, V>, Delayed
             try {
                 GridCacheContext cctx = ctx.cache().internalCache(cacheName).context();
 
-                final boolean lockTop = !cctx.isLocal() && !allowOverwrite();
+                final boolean lockTop = !allowOverwrite();
 
                 GridDhtTopologyFuture topWaitFut = null;
 
@@ -1845,7 +1867,7 @@ public class DataStreamerImpl<K, V> implements IgniteDataStreamer<K, V>, Delayed
                                 false,
                                 skipStore,
                                 keepBinary,
-                                rcvr),
+                                receiver()),
                             plc);
 
                         locFuts.add(callFut);
@@ -1931,22 +1953,13 @@ public class DataStreamerImpl<K, V> implements IgniteDataStreamer<K, V>, Delayed
             else {
                 try {
                     for (DataStreamerEntry e : entries) {
-                        e.getKey().prepareMarshal(cacheObjCtx);
+                        e.getKey().marshal(cacheObjCtx);
 
                         CacheObject val = e.getValue();
 
                         if (val != null)
-                            val.prepareMarshal(cacheObjCtx);
+                            val.marshal(cacheObjCtx);
                     }
-
-                    if (updaterBytes == null) {
-                        assert rcvr != null;
-
-                        updaterBytes = U.marshal(ctx, rcvr);
-                    }
-
-                    if (topicBytes == null)
-                        topicBytes = U.marshal(ctx, topic);
                 }
                 catch (IgniteCheckedException e) {
                     U.error(log, "Failed to marshal.", e);
@@ -1989,24 +2002,22 @@ public class DataStreamerImpl<K, V> implements IgniteDataStreamer<K, V>, Delayed
                 if (topVer == null)
                     topVer = ctx.cache().context().exchange().readyAffinityVersion();
 
+                DataStreamerReceiverMessage rcvrMsg0 = receiverMessage();
+
                 DataStreamerRequest req = new DataStreamerRequest(
                     reqId,
-                    topicBytes,
+                    topicId,
                     cacheName,
-                    updaterBytes,
+                    rcvrMsg0,
                     entries,
                     true,
                     skipStore,
                     keepBinary,
-                    dep != null ? dep.deployMode() : null,
+                    dep,
                     dep != null ? jobPda0.deployClass().getName() : null,
-                    dep != null ? dep.userVersion() : null,
-                    dep != null ? dep.participants() : null,
-                    dep != null ? dep.classLoaderId() : null,
                     dep == null,
                     topVer,
-                    (rcvr == ISOLATED_UPDATER) ?
-                        partId : GridIoMessage.STRIPE_DISABLED_PART);
+                    rcvrMsg0.receiver() == ISOLATED_UPDATER ? partId : NO_STRIPE);
 
                 try {
                     ctx.io().sendToGridTopic(node, TOPIC_DATASTREAM, req, plc);
@@ -2088,33 +2099,17 @@ public class DataStreamerImpl<K, V> implements IgniteDataStreamer<K, V>, Delayed
                 return;
             }
 
-            Throwable err = null;
+            Throwable err = res.error();
 
-            byte[] errBytes = res.errorBytes();
+            if (err != null) {
+                final String msg = "DataStreamer request failed [node=" + nodeId + "]";
 
-            if (errBytes != null) {
-                try {
-                    GridPeerDeployAware jobPda0 = jobPda;
-
-                    final Throwable cause = U.unmarshal(
-                        ctx,
-                        errBytes,
-                        U.resolveClassLoader(jobPda0 != null ? jobPda0.classLoader() : null, ctx.config()));
-
-                    final String msg = "DataStreamer request failed [node=" + nodeId + "]";
-
-                    if (cause instanceof ClusterTopologyCheckedException)
-                        err = new ClusterTopologyCheckedException(msg, cause);
-                    else if (X.hasCause(cause, IgniteClusterReadOnlyException.class))
-                        err = new IgniteClusterReadOnlyException(msg, cause);
-                    else
-                        err = new IgniteCheckedException(msg, cause);
-                }
-                catch (IgniteCheckedException e) {
-                    f.onDone(null, new IgniteCheckedException("Failed to unmarshal response.", e));
-
-                    return;
-                }
+                if (err instanceof ClusterTopologyCheckedException)
+                    err = new ClusterTopologyCheckedException(msg, err);
+                else if (X.hasCause(err, IgniteClusterReadOnlyException.class))
+                    err = new IgniteClusterReadOnlyException(msg, err);
+                else
+                    err = new IgniteCheckedException(msg, err);
             }
 
             f.onDone(null, err);
@@ -2266,38 +2261,38 @@ public class DataStreamerImpl<K, V> implements IgniteDataStreamer<K, V>, Delayed
             Collection<Integer> ignoredParts = new HashSet<>();
 
             try {
+                snapshotWarning(cctx);
+
                 for (Entry<KeyCacheObject, CacheObject> e : entries) {
                     cctx.shared().database().checkpointReadLock();
 
                     try {
-                        e.getKey().finishUnmarshal(cctx.cacheObjectContext(), cctx.deploy().globalLoader());
+                        e.getKey().unmarshal(cctx.cacheObjectContext(), cctx.deploy().globalLoader());
 
-                        if (!cctx.isLocal()) {
-                            int p = cctx.affinity().partition(e.getKey());
+                        int p = cctx.affinity().partition(e.getKey());
 
-                            if (ignoredParts.contains(p))
+                        if (ignoredParts.contains(p))
+                            continue;
+
+                        if (!reservedParts.contains(p)) {
+                            GridDhtLocalPartition part = cctx.topology().localPartition(p, topVer, true);
+
+                            if (!part.reserve()) {
+                                ignoredParts.add(p);
+
                                 continue;
+                            }
+                            else {
+                                // We must not allow to read from RENTING partitions.
+                                if (part.state() == GridDhtPartitionState.RENTING) {
+                                    part.release();
 
-                            if (!reservedParts.contains(p)) {
-                                GridDhtLocalPartition part = cctx.topology().localPartition(p, topVer, true);
-
-                                if (!part.reserve()) {
                                     ignoredParts.add(p);
 
                                     continue;
                                 }
-                                else {
-                                    // We must not allow to read from RENTING partitions.
-                                    if (part.state() == GridDhtPartitionState.RENTING) {
-                                        part.release();
 
-                                        ignoredParts.add(p);
-
-                                        continue;
-                                    }
-
-                                    reservedParts.add(p);
-                                }
+                                reservedParts.add(p);
                             }
                         }
 
@@ -2376,6 +2371,16 @@ public class DataStreamerImpl<K, V> implements IgniteDataStreamer<K, V>, Delayed
                     throw new IgniteException("Failed to write preloaded entries into write-ahead log.", e);
                 }
             }
+        }
+
+        /**
+         * Sets the streamer warning flag to current snapshot process if it is active.
+         *
+         * @param cctx Cache context.
+         */
+        private static void snapshotWarning(GridCacheContext<?, ?> cctx) {
+            if (cctx.group().persistenceEnabled())
+                cctx.kernalContext().cache().context().snapshotMgr().streamerWarning();
         }
     }
 

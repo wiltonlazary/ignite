@@ -29,16 +29,14 @@ import java.net.InetSocketAddress;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.concurrent.Callable;
-import java.util.concurrent.ConcurrentMap;
-import org.apache.ignite.Ignite;
 import org.apache.ignite.IgniteCheckedException;
 import org.apache.ignite.compute.ComputeJobAdapter;
-import org.apache.ignite.compute.ComputeTask;
-import org.apache.ignite.configuration.IgniteConfiguration;
+import org.apache.ignite.internal.marshaller.ClassLoaderUtils;
 import org.apache.ignite.internal.util.typedef.internal.U;
 import org.apache.ignite.marshaller.GridMarshallerTestInheritedBean;
 import org.apache.ignite.marshaller.Marshaller;
 import org.apache.ignite.marshaller.MarshallerContextTestImpl;
+import org.apache.ignite.marshaller.Marshallers;
 import org.apache.ignite.spi.discovery.tcp.ipfinder.TcpDiscoveryIpFinder;
 import org.apache.ignite.spi.discovery.tcp.ipfinder.TcpDiscoveryIpFinderAdapter;
 import org.apache.ignite.spi.discovery.tcp.ipfinder.vm.TcpDiscoveryVmIpFinder;
@@ -55,9 +53,16 @@ public class OptimizedMarshallerTest extends GridCommonAbstractTest {
      * @return Marshaller.
      */
     private OptimizedMarshaller marshaller() {
-        U.clearClassCache();
+        return marshaller(true);
+    }
 
-        OptimizedMarshaller marsh = new OptimizedMarshaller();
+    /**
+     * @return Marshaller.
+     */
+    private OptimizedMarshaller marshaller(boolean requireSer) {
+        ClassLoaderUtils.clearClassCache();
+
+        OptimizedMarshaller marsh = requireSer ? Marshallers.optimizedForSerializable() : Marshallers.optimizedForAllClasses();
 
         marsh.setContext(new MarshallerContextTestImpl());
 
@@ -71,9 +76,7 @@ public class OptimizedMarshallerTest extends GridCommonAbstractTest {
      */
     @Test
     public void testNonSerializable() throws IgniteCheckedException {
-        OptimizedMarshaller marsh = marshaller();
-
-        marsh.setRequireSerializable(false);
+        OptimizedMarshaller marsh = marshaller(false);
 
         NonSerializable outObj = marsh.unmarshal(marsh.marshal(new NonSerializable(null)), null);
 
@@ -87,9 +90,7 @@ public class OptimizedMarshallerTest extends GridCommonAbstractTest {
      */
     @Test
     public void testNonSerializable1() throws IgniteCheckedException {
-        OptimizedMarshaller marsh = marshaller();
-
-        marsh.setRequireSerializable(false);
+        OptimizedMarshaller marsh = marshaller(false);
 
         byte[] bytes = marsh.marshal(new TcpDiscoveryVmIpFinder());
 
@@ -109,9 +110,7 @@ public class OptimizedMarshallerTest extends GridCommonAbstractTest {
      */
     @Test
     public void testNonSerializable2() throws IgniteCheckedException {
-        OptimizedMarshaller marsh = marshaller();
-
-        marsh.setRequireSerializable(false);
+        OptimizedMarshaller marsh = marshaller(false);
 
         TcpDiscoveryIpFinderAdapter ipFinder = new TcpDiscoveryIpFinderAdapter() {
             @Override public Collection<InetSocketAddress> getRegisteredAddresses() {
@@ -143,9 +142,7 @@ public class OptimizedMarshallerTest extends GridCommonAbstractTest {
      */
     @Test
     public void testNonSerializable3() throws IgniteCheckedException {
-        OptimizedMarshaller marsh = marshaller();
-
-        marsh.setRequireSerializable(false);
+        OptimizedMarshaller marsh = marshaller(false);
 
         byte[] bytes = marsh.marshal(new TestTcpDiscoveryIpFinderAdapter());
 
@@ -161,9 +158,7 @@ public class OptimizedMarshallerTest extends GridCommonAbstractTest {
      */
     @Test
     public void testNonSerializable4() throws IgniteCheckedException {
-        OptimizedMarshaller marsh = marshaller();
-
-        marsh.setRequireSerializable(false);
+        OptimizedMarshaller marsh = marshaller(false);
 
         byte[] bytes = marsh.marshal(new GridMarshallerTestInheritedBean());
 
@@ -240,14 +235,10 @@ public class OptimizedMarshallerTest extends GridCommonAbstractTest {
         assertNotNull(outObj1);
     }
 
-    /**
-     * Tests {@link OptimizedMarshaller#setRequireSerializable(boolean)}.
-     */
+    /** */
     @Test
     public void testRequireSerializable() {
         OptimizedMarshaller marsh = marshaller();
-
-        marsh.setRequireSerializable(true);
 
         try {
             marsh.marshal(new NonSerializable(null));
@@ -266,9 +257,7 @@ public class OptimizedMarshallerTest extends GridCommonAbstractTest {
      */
     @Test
     public void testProxy() throws IgniteCheckedException {
-        OptimizedMarshaller marsh = marshaller();
-
-        marsh.setRequireSerializable(false);
+        OptimizedMarshaller marsh = marshaller(false);
 
         SomeItf inItf = (SomeItf)Proxy.newProxyInstance(
             OptimizedMarshallerTest.class.getClassLoader(), new Class[] {SomeItf.class},
@@ -286,50 +275,6 @@ public class OptimizedMarshallerTest extends GridCommonAbstractTest {
         SomeItf outItf = marsh.unmarshal(marsh.marshal(inItf), null);
 
         assertEquals(outItf.checkAfterUnmarshalled(), 17);
-    }
-
-    /** {@inheritDoc} */
-    @Override protected IgniteConfiguration getConfiguration(String igniteInstanceName) throws Exception {
-        IgniteConfiguration configuration = super.getConfiguration(igniteInstanceName);
-        configuration.setMarshaller(marshaller());
-        return configuration;
-    }
-
-    /**
-     * @throws Exception If failed.
-     */
-    @Test
-    public void testDescriptorCache() throws Exception {
-        try {
-            Ignite ignite = startGridsMultiThreaded(2);
-
-            String taskClsName = "org.apache.ignite.tests.p2p.classic.SingleSplitTestTask";
-            String jobClsName = "org.apache.ignite.tests.p2p.classic.SingleSplitTestTask$SingleSplitTestJob";
-
-            ClassLoader ldr = getExternalClassLoader();
-
-            Class<? extends ComputeTask<?, ?>> taskCls = (Class<? extends ComputeTask<?, ?>>)ldr.loadClass(taskClsName);
-            Class<? extends ComputeTask<?, ?>> jobCls = (Class<? extends ComputeTask<?, ?>>)ldr.loadClass(jobClsName);
-
-            ignite.compute().localDeployTask(taskCls, ldr);
-
-            ignite.compute().execute(taskClsName, 2);
-
-            ConcurrentMap<Class<?>, OptimizedClassDescriptor> cache =
-                U.field(ignite.configuration().getMarshaller(), "clsMap");
-
-            assertTrue(cache.containsKey(jobCls));
-
-            ignite.compute().undeployTask(taskClsName);
-
-            // Wait for undeploy.
-            Thread.sleep(1000);
-
-            assertFalse(cache.containsKey(jobCls));
-        }
-        finally {
-            stopAllGrids();
-        }
     }
 
     /**

@@ -48,7 +48,6 @@ import org.apache.ignite.internal.processors.cache.transactions.IgniteTxEntry;
 import org.apache.ignite.internal.processors.cache.transactions.IgniteTxKey;
 import org.apache.ignite.internal.processors.cache.transactions.TxDeadlock;
 import org.apache.ignite.internal.processors.cache.version.GridCacheVersion;
-import org.apache.ignite.internal.processors.tracing.MTC;
 import org.apache.ignite.internal.transactions.IgniteTxRollbackCheckedException;
 import org.apache.ignite.internal.transactions.IgniteTxTimeoutCheckedException;
 import org.apache.ignite.internal.util.future.GridEmbeddedFuture;
@@ -68,8 +67,6 @@ import org.apache.ignite.transactions.TransactionTimeoutException;
 import org.jetbrains.annotations.Nullable;
 
 import static org.apache.ignite.internal.processors.cache.GridCacheOperation.TRANSFORM;
-import static org.apache.ignite.internal.processors.tracing.MTC.TraceSurroundings;
-import static org.apache.ignite.internal.processors.tracing.MTC.support;
 import static org.apache.ignite.transactions.TransactionState.PREPARED;
 import static org.apache.ignite.transactions.TransactionState.PREPARING;
 
@@ -102,7 +99,7 @@ public class GridNearOptimisticTxPrepareFuture extends GridNearOptimisticTxPrepa
         if (tx.remainingTime() == -1)
             return false;
 
-        if ((entry.context().isNear() || entry.context().isLocal()) &&
+        if (entry.context().isNear() &&
             owner != null && tx.hasWriteKey(entry.txKey())) {
             if (keyLockFut != null)
                 keyLockFut.onKeyLocked(entry.txKey());
@@ -119,7 +116,7 @@ public class GridNearOptimisticTxPrepareFuture extends GridNearOptimisticTxPrepa
 
         for (IgniteInternalFuture<?> fut : futures()) {
             if (isMini(fut)) {
-                MiniFuture f = (MiniFuture) fut;
+                MiniFuture f = (MiniFuture)fut;
 
                 if (f.node().id().equals(nodeId)) {
                     ClusterTopologyCheckedException e = new ClusterTopologyCheckedException("Remote node left grid: " +
@@ -142,26 +139,24 @@ public class GridNearOptimisticTxPrepareFuture extends GridNearOptimisticTxPrepa
      * @param discoThread {@code True} if executed from discovery thread.
      */
     private void onError(Throwable e, boolean discoThread) {
-        try (TraceSurroundings ignored = support(span)) {
-            if (e instanceof IgniteTxTimeoutCheckedException) {
-                onTimeout();
+        if (e instanceof IgniteTxTimeoutCheckedException) {
+            onTimeout();
+
+            return;
+        }
+
+        if (X.hasCause(e, ClusterTopologyCheckedException.class) || X.hasCause(e, ClusterTopologyException.class)) {
+            if (tx.onePhaseCommit()) {
+                tx.markForBackupCheck();
+
+                onComplete();
 
                 return;
             }
-
-            if (X.hasCause(e, ClusterTopologyCheckedException.class) || X.hasCause(e, ClusterTopologyException.class)) {
-                if (tx.onePhaseCommit()) {
-                    tx.markForBackupCheck();
-
-                    onComplete();
-
-                    return;
-                }
-            }
-
-            if (ERR_UPD.compareAndSet(this, null, e))
-                onComplete();
         }
+
+        if (ERR_UPD.compareAndSet(this, null, e))
+            onComplete();
     }
 
     /** {@inheritDoc} */
@@ -265,14 +260,12 @@ public class GridNearOptimisticTxPrepareFuture extends GridNearOptimisticTxPrepa
 
     /** {@inheritDoc} */
     @Override public boolean onDone(IgniteInternalTx t, Throwable err) {
-        try (TraceSurroundings ignored = MTC.support(span)) {
-            if (isDone())
-                return false;
+        if (isDone())
+            return false;
 
-            ERR_UPD.compareAndSet(this, null, err);
+        ERR_UPD.compareAndSet(this, null, err);
 
-            return onComplete();
-        }
+        return onComplete();
     }
 
     /**
@@ -313,7 +306,7 @@ public class GridNearOptimisticTxPrepareFuture extends GridNearOptimisticTxPrepa
      */
     @Override protected void prepare0(boolean remap, boolean topLocked) {
         try {
-            boolean txStateCheck = remap ? tx.state() == PREPARING : tx.state(PREPARING);
+            boolean txStateCheck = remap ? tx.state() == PREPARING || tx.state() == PREPARED : tx.state(PREPARING);
 
             if (!txStateCheck) {
                 if (tx.isRollbackOnly() || tx.setRollbackOnly()) {
@@ -436,7 +429,7 @@ public class GridNearOptimisticTxPrepareFuture extends GridNearOptimisticTxPrepa
 
                 ClusterNode primary = updated.primary();
 
-                assert !primary.isLocal() || !cctx.kernalContext().clientNode() || write.context().isLocal();
+                assert !primary.isLocal() || !cctx.kernalContext().clientNode();
 
                 // Minor optimization to not create MappingKey: on client node can not have mapping for local node.
                 Object key = cctx.kernalContext().clientNode() ? primary.id() :
@@ -495,7 +488,7 @@ public class GridNearOptimisticTxPrepareFuture extends GridNearOptimisticTxPrepa
     }
 
     /**
-     * Continues prepare after previous mapping successfully finished.
+     * Continues to prepare after previous mapping successfully finished.
      *
      * @param m Mapping.
      * @param mappings Queue of mappings.
@@ -514,29 +507,20 @@ public class GridNearOptimisticTxPrepareFuture extends GridNearOptimisticTxPrepa
             long timeout = tx.remainingTime();
 
             if (timeout != -1) {
-                GridNearTxPrepareRequest req = new GridNearTxPrepareRequest(
-                    futId,
-                    tx.topologyVersion(),
-                    tx,
-                    timeout,
+                GridNearTxPrepareRequest req = createNearPrepareRequest(
+                    txMapping.transactionNodes(),
+                    m,
                     null,
                     m.writes(),
-                    m.hasNearCacheEntries(),
-                    txMapping.transactionNodes(),
+                    timeout,
                     m.last(),
-                    tx.onePhaseCommit(),
-                    tx.needReturnValue() && tx.implicit(),
-                    tx.implicitSingle(),
-                    m.explicitLock(),
-                    tx.taskNameHash(),
                     m.clientFirst(),
-                    txMapping.transactionNodes().size() == 1,
-                    tx.activeCachesDeploymentEnabled(),
-                    tx.txState().recovery());
+                    txMapping.transactionNodes().size() == 1
+                );
 
                 for (IgniteTxEntry txEntry : m.entries()) {
                     if (txEntry.op() == TRANSFORM)
-                        req.addDhtVersion(txEntry.txKey(), null);
+                        req.addDhtVersionKey(txEntry.txKey());
                 }
 
                 // Must lock near entries separately.
@@ -564,7 +548,7 @@ public class GridNearOptimisticTxPrepareFuture extends GridNearOptimisticTxPrepa
                         m.hasNearCacheEntries() ? cctx.tm().txHandler().prepareNearTxLocal(tx, req)
                         : cctx.tm().txHandler().prepareColocatedTx(tx, req);
 
-                    prepFut.listen(new CI1<IgniteInternalFuture<GridNearTxPrepareResponse>>() {
+                    prepFut.listen(new CI1<>() {
                         @Override public void apply(IgniteInternalFuture<GridNearTxPrepareResponse> prepFut) {
                             try {
                                 fut.onResult(prepFut.get());
@@ -577,7 +561,7 @@ public class GridNearOptimisticTxPrepareFuture extends GridNearOptimisticTxPrepa
                 }
                 else {
                     try {
-                        cctx.io().send(n, req, tx.ioPolicy());
+                        cctx.tm().sendTransactionMessage(n, req, tx, tx.ioPolicy());
 
                         if (msgLog.isDebugEnabled()) {
                             msgLog.debug("Near optimistic prepare fut, sent request [txId=" + tx.nearXidVersion() +
@@ -633,9 +617,7 @@ public class GridNearOptimisticTxPrepareFuture extends GridNearOptimisticTxPrepa
         if (cached0.isDht())
             nodes = cacheCtx.topology().nodes(cached0.partition(), topVer);
         else
-            nodes = cacheCtx.isLocal() ?
-                cacheCtx.affinity().nodesByKey(entry.key(), topVer) :
-                cacheCtx.topology().nodes(cacheCtx.affinity().partition(entry.key()), topVer);
+            nodes = cacheCtx.topology().nodes(cacheCtx.affinity().partition(entry.key()), topVer);
 
         if (F.isEmpty(nodes)) {
             ClusterTopologyServerNotFoundException e = new ClusterTopologyServerNotFoundException("Failed to map " +
@@ -662,12 +644,10 @@ public class GridNearOptimisticTxPrepareFuture extends GridNearOptimisticTxPrepa
         // Must re-initialize cached entry while holding topology lock.
         if (cacheCtx.isNear())
             entry.cached(cacheCtx.nearTx().entryExx(entry.key(), topVer));
-        else if (!cacheCtx.isLocal())
-            entry.cached(cacheCtx.colocated().entryExx(entry.key(), topVer, true));
         else
-            entry.cached(cacheCtx.local().entryEx(entry.key(), topVer));
+            entry.cached(cacheCtx.colocated().entryExx(entry.key(), topVer, true));
 
-        if (cacheCtx.isNear() || cacheCtx.isLocal()) {
+        if (cacheCtx.isNear()) {
             if (entry.explicitVersion() == null && !remap) {
                 if (keyLockFut == null) {
                     keyLockFut = new KeyLockFuture();
@@ -720,67 +700,65 @@ public class GridNearOptimisticTxPrepareFuture extends GridNearOptimisticTxPrepa
      *
      */
     private void onTimeout() {
-        try (TraceSurroundings ignored = MTC.support(span)) {
-            if (cctx.tm().deadlockDetectionEnabled()) {
-                Set<IgniteTxKey> keys = null;
+        if (cctx.tm().deadlockDetectionEnabled()) {
+            Set<IgniteTxKey> keys = null;
 
-                if (keyLockFut != null)
-                    keys = new HashSet<>(keyLockFut.lockKeys);
-                else {
-                    compoundsReadLock();
+            if (keyLockFut != null)
+                keys = new HashSet<>(keyLockFut.lockKeys);
+            else {
+                compoundsReadLock();
 
-                    try {
-                        int size = futuresCountNoLock();
+                try {
+                    int size = futuresCountNoLock();
 
-                        for (int i = 0; i < size; i++) {
-                            IgniteInternalFuture fut = future(i);
+                    for (int i = 0; i < size; i++) {
+                        IgniteInternalFuture fut = future(i);
 
-                            if (isMini(fut) && !fut.isDone()) {
-                                MiniFuture miniFut = (MiniFuture)fut;
+                        if (isMini(fut) && !fut.isDone()) {
+                            MiniFuture miniFut = (MiniFuture)fut;
 
-                                Collection<IgniteTxEntry> entries = miniFut.mapping().entries();
+                            Collection<IgniteTxEntry> entries = miniFut.mapping().entries();
 
-                                keys = U.newHashSet(entries.size());
+                            keys = U.newHashSet(entries.size());
 
-                                for (IgniteTxEntry entry : entries)
-                                    keys.add(entry.txKey());
+                            for (IgniteTxEntry entry : entries)
+                                keys.add(entry.txKey());
 
-                                break;
-                            }
+                            break;
                         }
-                    }
-                    finally {
-                        compoundsReadUnlock();
                     }
                 }
+                finally {
+                    compoundsReadUnlock();
+                }
+            }
 
-                add(new GridEmbeddedFuture<>(new IgniteBiClosure<TxDeadlock, Exception, Object>() {
-                    @Override public GridNearTxPrepareResponse apply(TxDeadlock deadlock, Exception e) {
-                        if (e != null)
-                            U.warn(log, "Failed to detect deadlock.", e);
-                        else {
-                            e = new IgniteTxTimeoutCheckedException("Failed to acquire lock within provided timeout for " +
-                                "transaction [timeout=" + tx.timeout() + ", tx=" + CU.txString(tx) + ']',
-                                deadlock != null ? new TransactionDeadlockException(deadlock.toString(cctx)) : null);
+            add(new GridEmbeddedFuture<>(new IgniteBiClosure<TxDeadlock, Exception, Object>() {
+                @Override public GridNearTxPrepareResponse apply(TxDeadlock deadlock, Exception e) {
+                    if (e != null)
+                        U.warn(log, "Failed to detect deadlock.", e);
+                    else {
+                        e = new IgniteTxTimeoutCheckedException("Failed to acquire lock within provided timeout for " +
+                            "transaction [timeout=" + tx.timeout() + ", tx=" + CU.txString(tx) + ']',
+                            deadlock != null ? new TransactionDeadlockException(deadlock.toString(cctx)) : null);
 
-                            if (!ERR_UPD.compareAndSet(GridNearOptimisticTxPrepareFuture.this, null, e)
-                                && err instanceof IgniteTxTimeoutCheckedException) {
-                                err = e;
-                            }
+                        if (!ERR_UPD.compareAndSet(GridNearOptimisticTxPrepareFuture.this, null, e)
+                            && err instanceof IgniteTxTimeoutCheckedException) {
+                            err = e;
                         }
-
-                        onDone(null, e);
-
-                        return null;
                     }
-                }, cctx.tm().detectDeadlock(tx, keys)));
-            }
-            else {
-                ERR_UPD.compareAndSet(this, null, new IgniteTxTimeoutCheckedException("Failed to acquire lock " +
-                    "within provided timeout for transaction [timeout=" + tx.timeout() + ", tx=" + tx + ']'));
 
-                onComplete();
-            }
+                    onDone(null, e);
+
+                    return null;
+                }
+            }, cctx.tm().detectDeadlock(tx, keys)));
+        }
+        else {
+            ERR_UPD.compareAndSet(this, null, new IgniteTxTimeoutCheckedException("Failed to acquire lock " +
+                "within provided timeout for transaction [timeout=" + tx.timeout() + ", tx=" + tx + ']'));
+
+            onComplete();
         }
     }
 
@@ -971,7 +949,8 @@ public class GridNearOptimisticTxPrepareFuture extends GridNearOptimisticTxPrepa
                 return;
 
             if (RCV_RES_UPD.compareAndSet(this, 0, 1)) {
-                if (parent.tx.remainingTime() == -1 || res.error() instanceof IgniteTxTimeoutCheckedException) {
+                if ((parent.tx.state() != PREPARED && parent.tx.remainingTime() == -1)
+                    || res.error() instanceof IgniteTxTimeoutCheckedException) {
                     parent.onTimeout();
 
                     return;
@@ -1024,7 +1003,7 @@ public class GridNearOptimisticTxPrepareFuture extends GridNearOptimisticTxPrepa
 
             parent.prepareOnTopology(true, new Runnable() {
                 @Override public void run() {
-                    onDone((GridNearTxPrepareResponse) null);
+                    onDone((GridNearTxPrepareResponse)null);
                 }
             });
         }
@@ -1057,7 +1036,7 @@ public class GridNearOptimisticTxPrepareFuture extends GridNearOptimisticTxPrepa
         /** {@inheritDoc} */
         @SuppressWarnings("EqualsWhichDoesntCheckParameterClass")
         @Override public boolean equals(Object o) {
-            MappingKey that = (MappingKey) o;
+            MappingKey that = (MappingKey)o;
 
             return nearEntries == that.nearEntries && nodeId.equals(that.nodeId);
         }

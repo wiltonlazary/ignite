@@ -19,23 +19,26 @@ package org.apache.ignite.internal.processors.cache;
 
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import org.apache.ignite.IgniteSystemProperties;
 import org.apache.ignite.cache.CacheMetrics;
-import org.apache.ignite.cache.CachePeekMode;
+import org.apache.ignite.cluster.ClusterNode;
 import org.apache.ignite.configuration.CacheConfiguration;
 import org.apache.ignite.internal.IgniteInternalFuture;
+import org.apache.ignite.internal.processors.affinity.AffinityAssignment;
 import org.apache.ignite.internal.processors.affinity.AffinityTopologyVersion;
 import org.apache.ignite.internal.processors.cache.distributed.dht.GridDhtTopologyFuture;
 import org.apache.ignite.internal.processors.cache.distributed.dht.topology.GridDhtLocalPartition;
 import org.apache.ignite.internal.processors.cache.distributed.dht.topology.GridDhtPartitionState;
 import org.apache.ignite.internal.processors.cache.store.GridCacheWriteBehindStore;
-import org.apache.ignite.internal.processors.metric.MetricRegistry;
+import org.apache.ignite.internal.processors.cluster.BaselineTopology;
+import org.apache.ignite.internal.processors.metric.MetricRegistryImpl;
 import org.apache.ignite.internal.processors.metric.impl.AtomicLongMetric;
 import org.apache.ignite.internal.processors.metric.impl.HistogramMetricImpl;
 import org.apache.ignite.internal.processors.metric.impl.HitRateMetric;
+import org.apache.ignite.internal.processors.metric.impl.IntMetricImpl;
 import org.apache.ignite.internal.processors.metric.impl.LongAdderMetric;
-import org.apache.ignite.internal.processors.metric.impl.LongGauge;
 import org.apache.ignite.internal.processors.metric.impl.MetricUtils;
 import org.apache.ignite.internal.util.collection.ImmutableIntSet;
 import org.apache.ignite.internal.util.collection.IntSet;
@@ -57,10 +60,6 @@ public class CacheMetricsImpl implements CacheMetrics {
     /** Rebalance rate interval. */
     private static final int REBALANCE_RATE_INTERVAL = IgniteSystemProperties.getInteger(
         IgniteSystemProperties.IGNITE_REBALANCE_STATISTICS_TIME_INTERVAL, 60000);
-
-    /** Onheap peek modes. */
-    private static final CachePeekMode[] ONHEAP_PEEK_MODES = new CachePeekMode[] {
-        CachePeekMode.ONHEAP, CachePeekMode.PRIMARY, CachePeekMode.BACKUP, CachePeekMode.NEAR};
 
     /** */
     private static final long NANOS_IN_MICROSECOND = 1000L;
@@ -198,11 +197,17 @@ public class CacheMetricsImpl implements CacheMetrics {
     /** PutAll time. */
     private final HistogramMetricImpl putAllTime;
 
+    /** PutAllConflict time. */
+    private final HistogramMetricImpl putAllConflictTime;
+
     /** Remove time. */
     private final HistogramMetricImpl rmvTime;
 
     /** RemoveAll time. */
     private final HistogramMetricImpl rmvAllTime;
+
+    /** RemoveAllConflict time. */
+    private final HistogramMetricImpl rmvAllConflictTime;
 
     /** Commit time. */
     private final HistogramMetricImpl commitTime;
@@ -227,23 +232,35 @@ public class CacheMetricsImpl implements CacheMetrics {
     private volatile Supplier<List<Map.Entry</* Colliding keys. */ GridCacheMapEntry, /* Collisions queue size. */ Integer>>>
         txKeyCollisionInfo;
 
-    /** Offheap entries count. */
-    private final LongGauge offHeapEntriesCnt;
-
-    /** Offheap primary entries count. */
-    private final LongGauge offHeapPrimaryEntriesCnt;
-
-    /** Offheap backup entries count. */
-    private final LongGauge offHeapBackupEntriesCnt;
-
-    /** Onheap entries count. */
-    private final LongGauge heapEntriesCnt;
-
-    /** Cache size. */
-    private final LongGauge cacheSize;
-
     /** Number of keys processed during index rebuilding. */
     private final LongAdderMetric idxRebuildKeyProcessed;
+
+    /** The number of local node partitions that remain to be processed to complete indexing. */
+    private final IntMetricImpl idxBuildPartitionsLeftCnt;
+
+    /** Cache metric registry. */
+    private final MetricRegistryImpl mreg;
+
+    /** Conflict resolver accepted entries count. */
+    private LongAdderMetric rslvrAcceptedCnt;
+
+    /** Conflict resolver rejected entries count. */
+    private LongAdderMetric rslvrRejectedCnt;
+
+    /** Conflict resolver merged entries count. */
+    private LongAdderMetric rslvrMergedCnt;
+
+    /** Conflict resolver failed resolutions count. */
+    private LongAdderMetric rslvrFailedCnt;
+
+    /** Affinity configuration MDC safe metric. */
+    private volatile Boolean affCfgMdcSafe;
+
+    /** Current partition distribution MDC safe metric. */
+    private volatile Boolean mdcSafePartDistrib;
+
+    /** Last affinity version when MdcSafe Partition Distribution metric was recalculated. */
+    private final AtomicReference<AffinityTopologyVersion> mdcSafeMetricLastVer = new AtomicReference<>();
 
     /**
      * Creates cache metrics.
@@ -273,7 +290,7 @@ public class CacheMetricsImpl implements CacheMetrics {
 
         delegate = null;
 
-        MetricRegistry mreg = cctx.kernalContext().metric().registry(cacheMetricsRegistryName(cctx.name(), isNear));
+        mreg = cctx.kernalContext().metric().registry(cacheMetricsRegistryName(cctx.name(), isNear));
 
         reads = mreg.longMetric("CacheGets",
             "The total number of gets to the cache.");
@@ -288,13 +305,13 @@ public class CacheMetricsImpl implements CacheMetrics {
             "The total number of cache invocations, caused no updates.");
 
         entryProcessorInvokeTimeNanos = mreg.longMetric("EntryProcessorInvokeTimeNanos",
-            "The total time of cache invocations, in nanoseconds.");
+            "The total time of cache invocations for which this node is the initiator, in nanoseconds.");
 
         entryProcessorMinInvocationTime = mreg.longMetric("EntryProcessorMinInvocationTime",
-            "So far, the minimum time to execute cache invokes.");
+            "So far, the minimum time to execute cache invokes for which this node is the initiator, in nanoseconds.");
 
         entryProcessorMaxInvocationTime = mreg.longMetric("EntryProcessorMaxInvocationTime",
-            "So far, the maximum time to execute cache invokes.");
+            "So far, the maximum time to execute cache invokes for which this node is the initiator, in nanoseconds.");
 
         entryProcessorHits = mreg.longMetric("EntryProcessorHits",
             "The total number of invocations on keys, which exist in cache.");
@@ -323,13 +340,13 @@ public class CacheMetricsImpl implements CacheMetrics {
         rmCnt = mreg.longMetric("CacheRemovals", "The total number of removals from the cache.");
 
         putTimeTotal = mreg.longMetric("PutTimeTotal",
-            "The total time of cache puts, in nanoseconds.");
+            "The total time of cache puts for which this node is the initiator, in nanoseconds.");
 
         getTimeTotal = mreg.longMetric("GetTimeTotal",
-            "The total time of cache gets, in nanoseconds.");
+            "The total time of cache gets for which this node is the initiator, in nanoseconds.");
 
         rmvTimeTotal = mreg.longMetric("RemoveTimeTotal",
-            "The total time of cache removal, in nanoseconds.");
+            "The total time of cache removal for which this node is the initiator, in nanoseconds.");
 
         commitTimeTotal = mreg.longMetric("CommitTimeTotal",
             "The total time of commit, in nanoseconds.");
@@ -388,17 +405,29 @@ public class CacheMetricsImpl implements CacheMetrics {
         mreg.register("IsIndexRebuildInProgress", this::isIndexRebuildInProgress,
             "True if index rebuild is in progress.");
 
-        getTime = mreg.histogram("GetTime", HISTOGRAM_BUCKETS, "Get time in nanoseconds.");
+        getTime = mreg.histogram("GetTime", HISTOGRAM_BUCKETS,
+            "Get time for which this node is the initiator, in nanoseconds.");
 
-        getAllTime = mreg.histogram("GetAllTime", HISTOGRAM_BUCKETS, "GetAll time in nanoseconds.");
+        getAllTime = mreg.histogram("GetAllTime", HISTOGRAM_BUCKETS,
+            "GetAll time for which this node is the initiator, in nanoseconds.");
 
-        putTime = mreg.histogram("PutTime", HISTOGRAM_BUCKETS, "Put time in nanoseconds.");
+        putTime = mreg.histogram("PutTime", HISTOGRAM_BUCKETS,
+            "Put time for which this node is the initiator, in nanoseconds.");
 
-        putAllTime = mreg.histogram("PutAllTime", HISTOGRAM_BUCKETS, "PutAll time in nanoseconds.");
+        putAllTime = mreg.histogram("PutAllTime", HISTOGRAM_BUCKETS,
+            "PutAll time for which this node is the initiator, in nanoseconds.");
 
-        rmvTime = mreg.histogram("RemoveTime", HISTOGRAM_BUCKETS, "Remove time in nanoseconds.");
+        putAllConflictTime = mreg.histogram("PutAllConflictTime", HISTOGRAM_BUCKETS,
+            "PutAllConflict time for which this node is the initiator, in nanoseconds.");
 
-        rmvAllTime = mreg.histogram("RemoveAllTime", HISTOGRAM_BUCKETS, "RemoveAll time in nanoseconds.");
+        rmvTime = mreg.histogram("RemoveTime", HISTOGRAM_BUCKETS,
+            "Remove time for which this node is the initiator, in nanoseconds.");
+
+        rmvAllTime = mreg.histogram("RemoveAllTime", HISTOGRAM_BUCKETS,
+            "RemoveAll time for which this node is the initiator, in nanoseconds.");
+
+        rmvAllConflictTime = mreg.histogram("RemoveAllConflictTime", HISTOGRAM_BUCKETS,
+            "RemoveAllConflict time for which this node is the initiator, in nanoseconds.");
 
         commitTime = mreg.histogram("CommitTime", HISTOGRAM_BUCKETS, "Commit time in nanoseconds.");
 
@@ -408,23 +437,22 @@ public class CacheMetricsImpl implements CacheMetrics {
             "Show keys and collisions queue size. Due transactional payload some keys become hot. Metric shows " +
             "corresponding keys.");
 
-        offHeapEntriesCnt = mreg.register("OffHeapEntriesCount",
-            () -> getEntriesStat().offHeapEntriesCount(), "Offheap entries count.");
+        mreg.register("OffHeapEntriesCount", this::getOffHeapEntriesCount, "Offheap entries count.");
 
-        offHeapPrimaryEntriesCnt = mreg.register("OffHeapPrimaryEntriesCount",
-            () -> getEntriesStat().offHeapPrimaryEntriesCount(), "Offheap primary entries count.");
+        mreg.register("OffHeapPrimaryEntriesCount", this::getOffHeapPrimaryEntriesCount, "Offheap primary entries count.");
 
-        offHeapBackupEntriesCnt = mreg.register("OffHeapBackupEntriesCount",
-            () -> getEntriesStat().offHeapBackupEntriesCount(), "Offheap backup entries count.");
+        mreg.register("OffHeapBackupEntriesCount", this::getOffHeapBackupEntriesCount, "Offheap backup entries count.");
 
-        heapEntriesCnt = mreg.register("HeapEntriesCount",
-            () -> getEntriesStat().heapEntriesCount(), "Onheap entries count.");
+        mreg.register("HeapEntriesCount", this::getHeapEntriesCount, "Onheap entries count.");
 
-        cacheSize = mreg.register("CacheSize",
-            () -> getEntriesStat().cacheSize(), "Local cache size.");
+        mreg.register("CacheSize", this::getCacheSize,
+            "Local cache size, the number of primary copies of entries on the node.");
 
         idxRebuildKeyProcessed = mreg.longAdderMetric("IndexRebuildKeyProcessed",
             "Number of keys processed during the index rebuilding.");
+
+        idxBuildPartitionsLeftCnt = mreg.intMetric("IndexBuildPartitionsLeftCount",
+            "The number of local node partitions that remain to be processed to complete indexing.");
     }
 
     /**
@@ -495,22 +523,22 @@ public class CacheMetricsImpl implements CacheMetrics {
 
     /** {@inheritDoc} */
     @Override public long getOffHeapEntriesCount() {
-        return offHeapEntriesCnt.value();
+        return getEntriesStat().offHeapEntriesCount();
     }
 
     /** {@inheritDoc} */
     @Override public long getHeapEntriesCount() {
-        return heapEntriesCnt.value();
+        return getEntriesStat().heapEntriesCount();
     }
 
     /** {@inheritDoc} */
     @Override public long getOffHeapPrimaryEntriesCount() {
-        return offHeapPrimaryEntriesCnt.value();
+        return getEntriesStat().offHeapPrimaryEntriesCount();
     }
 
     /** {@inheritDoc} */
     @Override public long getOffHeapBackupEntriesCount() {
-        return offHeapBackupEntriesCnt.value();
+        return getEntriesStat().offHeapBackupEntriesCount();
     }
 
     /** {@inheritDoc} */
@@ -527,7 +555,7 @@ public class CacheMetricsImpl implements CacheMetrics {
 
     /** {@inheritDoc} */
     @Override public long getCacheSize() {
-        return cacheSize.value();
+        return getEntriesStat().cacheSize();
     }
 
     /** {@inheritDoc} */
@@ -732,8 +760,10 @@ public class CacheMetricsImpl implements CacheMetrics {
         getAllTime.reset();
         putTime.reset();
         putAllTime.reset();
+        putAllConflictTime.reset();
         rmvTime.reset();
         rmvAllTime.reset();
+        rmvAllConflictTime.reset();
         commitTime.reset();
         rollbackTime.reset();
 
@@ -745,6 +775,18 @@ public class CacheMetricsImpl implements CacheMetrics {
         txKeyCollisionInfo = null;
 
         idxRebuildKeyProcessed.reset();
+
+        if (rslvrAcceptedCnt != null)
+            rslvrAcceptedCnt.reset();
+
+        if (rslvrRejectedCnt != null)
+            rslvrRejectedCnt.reset();
+
+        if (rslvrMergedCnt != null)
+            rslvrMergedCnt.reset();
+
+        if (rslvrFailedCnt != null)
+            rslvrFailedCnt.reset();
     }
 
     /** {@inheritDoc} */
@@ -1194,6 +1236,18 @@ public class CacheMetricsImpl implements CacheMetrics {
     }
 
     /**
+     * Increments the putAllConflict time accumulator.
+     *
+     * @param duration the time taken in nanoseconds.
+     */
+    public void addPutAllConflictTimeNanos(long duration) {
+        putAllConflictTime.value(duration);
+
+        if (delegate != null)
+            delegate.addPutAllConflictTimeNanos(duration);
+    }
+
+    /**
      * Increments the remove time accumulator.
      *
      * @param duration the time taken in nanoseconds.
@@ -1219,6 +1273,18 @@ public class CacheMetricsImpl implements CacheMetrics {
 
         if (delegate != null)
             delegate.addRemoveAllTimeNanos(duration);
+    }
+
+    /**
+     * Increments the removeAllConflict time accumulator.
+     *
+     * @param duration the time taken in nanoseconds.
+     */
+    public void addRemoveAllConflictTimeNanos(long duration) {
+        rmvAllConflictTime.value(duration);
+
+        if (delegate != null)
+            delegate.addRemoveAllConflictTimeNanos(duration);
     }
 
     /**
@@ -1282,9 +1348,6 @@ public class CacheMetricsImpl implements CacheMetrics {
      * @return Valid ot not.
      */
     private boolean isValidForOperation(boolean read) {
-        if (cctx.isLocal())
-            return true;
-
         try {
             GridDhtTopologyFuture fut = cctx.shared().exchange().lastFinishedFuture();
 
@@ -1334,9 +1397,6 @@ public class CacheMetricsImpl implements CacheMetrics {
         long offHeapPrimaryEntriesCnt = 0L;
         long offHeapBackupEntriesCnt = 0L;
         long heapEntriesCnt = 0L;
-        int size = 0;
-        long sizeLong = 0L;
-        boolean isEmpty;
 
         try {
             AffinityTopologyVersion topVer = cctx.affinity().affinityTopologyVersion();
@@ -1346,57 +1406,44 @@ public class CacheMetricsImpl implements CacheMetrics {
 
             final GridCacheAdapter<?, ?> cache = cctx.cache();
 
-            if (cache != null) {
-                offHeapEntriesCnt = cache.offHeapEntriesCount();
+            IntSet primaries = ImmutableIntSet.wrap(cctx.affinity().primaryPartitions(cctx.localNodeId(), topVer));
+            IntSet backups = ImmutableIntSet.wrap(cctx.affinity().backupPartitions(cctx.localNodeId(), topVer));
 
-                size = cache.localSize(null);
-                sizeLong = cache.localSizeLong(null);
-            }
+            if (cctx.isNear() && cache != null)
+                heapEntriesCnt = cache.nearSize();
 
-            if (cctx.isLocal()) {
-                if (cache != null) {
-                    offHeapPrimaryEntriesCnt = offHeapEntriesCnt;
+            for (GridDhtLocalPartition part : cctx.topology().currentLocalPartitions()) {
+                // Partitions count.
+                GridDhtPartitionState partState = part.state();
 
-                    heapEntriesCnt = cache.sizeLong();
-                }
-            }
-            else {
-                IntSet primaries = ImmutableIntSet.wrap(cctx.affinity().primaryPartitions(cctx.localNodeId(), topVer));
-                IntSet backups = ImmutableIntSet.wrap(cctx.affinity().backupPartitions(cctx.localNodeId(), topVer));
+                if (partState == GridDhtPartitionState.OWNING)
+                    owningPartCnt++;
 
-                if (cctx.isNear() && cache != null)
-                    heapEntriesCnt = cache.nearSize();
+                if (partState == GridDhtPartitionState.MOVING)
+                    movingPartCnt++;
 
-                for (GridDhtLocalPartition part : cctx.topology().currentLocalPartitions()) {
-                    // Partitions count.
-                    GridDhtPartitionState partState = part.state();
+                // Offheap entries count
+                if (cache == null)
+                    continue;
 
-                    if (partState == GridDhtPartitionState.OWNING)
-                        owningPartCnt++;
+                long offHeapCnt = part.dataStore().cacheSize(cctx.cacheId());
 
-                    if (partState == GridDhtPartitionState.MOVING)
-                        movingPartCnt++;
+                // All local partitions, not only primary and backup ones (e.g. renting too),
+                // the same as IgniteInternalCache#offHeapEntriesCount().
+                offHeapEntriesCnt += offHeapCnt;
 
-                    // Offheap entries count
-                    if (cache == null)
-                        continue;
+                if (primaries.contains(part.id()))
+                    offHeapPrimaryEntriesCnt += offHeapCnt;
+                else if (backups.contains(part.id()))
+                    offHeapBackupEntriesCnt += offHeapCnt;
 
-                    long cacheSize = part.dataStore().cacheSize(cctx.cacheId());
-
-                    if (primaries.contains(part.id()))
-                        offHeapPrimaryEntriesCnt += cacheSize;
-                    else if (backups.contains(part.id()))
-                        offHeapBackupEntriesCnt += cacheSize;
-
-                    heapEntriesCnt += part.publicSize(cctx.cacheId());
-                }
+                // Onheap entries count.
+                heapEntriesCnt += part.publicSize(cctx.cacheId());
             }
         }
         catch (Exception e) {
             return unknownEntriesStat();
         }
-
-        isEmpty = (offHeapEntriesCnt == 0);
 
         EntriesStatMetrics stat = new EntriesStatMetrics();
 
@@ -1404,10 +1451,11 @@ public class CacheMetricsImpl implements CacheMetrics {
         stat.offHeapPrimaryEntriesCount(offHeapPrimaryEntriesCnt);
         stat.offHeapBackupEntriesCount(offHeapBackupEntriesCnt);
         stat.heapEntriesCount(heapEntriesCnt);
-        stat.size(size);
-        stat.cacheSize(sizeLong);
-        stat.keySize(size);
-        stat.isEmpty(isEmpty);
+        // Local cache size counts primary copies of entries, see GridDistributedCacheAdapter#localSizeLong.
+        stat.size((int)offHeapPrimaryEntriesCnt);
+        stat.cacheSize(offHeapPrimaryEntriesCnt);
+        stat.keySize((int)offHeapPrimaryEntriesCnt);
+        stat.isEmpty(offHeapEntriesCnt == 0);
         stat.totalPartitionsCount(owningPartCnt + movingPartCnt);
         stat.rebalancingPartitionsCount(movingPartCnt);
 
@@ -1578,20 +1626,6 @@ public class CacheMetricsImpl implements CacheMetrics {
     }
 
     /**
-     * @return Total number of allocated pages.
-     */
-    public long getTotalAllocatedPages() {
-        return 0;
-    }
-
-    /**
-     * @return Total number of evicted pages.
-     */
-    public long getTotalEvictedPages() {
-        return 0;
-    }
-
-    /**
      * Off-heap read callback.
      *
      * @param hit Hit or miss flag.
@@ -1645,6 +1679,71 @@ public class CacheMetricsImpl implements CacheMetrics {
         return fut != null && !fut.isDone();
     }
 
+    /**
+     * Returns {@code true} if affinity configuration is aware of multiple data centers, and
+     * it is able to spread partitions' copies across data centers.
+     */
+    private boolean isAffinityCfgMdcSafe() {
+        return affCfgMdcSafe != null && affCfgMdcSafe;
+    }
+
+    /**
+     * Returns {@code true} if current cache partition distribution maintains guarantee 'at least one partition copy in each datacenter'.
+     */
+    private boolean isMdcSafePartitionDistribution() {
+        return updateMdcSafeDistributionMetricIfNeeded();
+    }
+
+    /**
+     * Updates calculated value of Partition Distribution MDC safe metric if affinity has changed
+     * since last affinity change.
+     *
+     * @return Updated value of Partition Distribution MDC safe metric or cached value if affinity has not changed.
+     */
+    private boolean updateMdcSafeDistributionMetricIfNeeded() {
+        GridCacheAffinityManager aff = cctx.affinity();
+
+        try {
+            AffinityTopologyVersion currVer = aff.affinityTopologyVersion();
+            AffinityTopologyVersion lastVer = mdcSafeMetricLastVer.get();
+
+            // Skip expensive recalculation if the aff topology has not changed.
+            if (!currVer.equals(lastVer)) {
+                if (mdcSafeMetricLastVer.compareAndSet(lastVer, currVer))
+                    mdcSafePartDistrib = recalculateMdcSafeMetric(aff.assignment(currVer));
+            }
+        }
+        catch (Exception ignored) {
+            // Affinity manager could throw an exception if aff not found for the cache.
+            // This should not break any code calling this method, so we just ignore it.
+        }
+
+        return mdcSafePartDistrib == null || mdcSafePartDistrib;
+    }
+
+    /**
+     * Recalcalculates Partition Distribution MDC safe metric based on provided assignment.
+     *
+     * @param assignment New assignment for the cache.
+     */
+    private Boolean recalculateMdcSafeMetric(AffinityAssignment assignment) {
+        BaselineTopology top = cctx.discovery().discoCache().state().baselineTopology();
+        if (top != null && top.numberOfDatacenters() > 1) {
+            int numberOfDataCenters = top.numberOfDatacenters();
+
+            for (List<ClusterNode> nodes : assignment.assignment()) {
+                int dcsCnt = (int)nodes.stream().map(ClusterNode::dataCenterId).distinct().count();
+
+                if (dcsCnt < numberOfDataCenters)
+                    return false;
+            }
+
+            return true;
+        }
+
+        return mdcSafePartDistrib;
+    }
+
     /** {@inheritDoc} */
     @Override public long getIndexRebuildKeysProcessed() {
         return idxRebuildKeyProcessed.value();
@@ -1662,6 +1761,75 @@ public class CacheMetricsImpl implements CacheMetrics {
      */
     public void addIndexRebuildKeyProcessed(long val) {
         idxRebuildKeyProcessed.add(val);
+    }
+
+    /** */
+    public void decrementIndexBuildPartitionsLeftCount() {
+        idxBuildPartitionsLeftCnt.decrement();
+    }
+
+    /** */
+    public void addIndexBuildPartitionsLeftCount(int val) {
+        idxBuildPartitionsLeftCnt.add(val);
+    }
+
+    /** */
+    public void resetIndexBuildPartitionsLeftCount() {
+        idxBuildPartitionsLeftCnt.reset();
+    }
+
+    /** {@inheritDoc} */
+    @Override public int getIndexBuildPartitionsLeftCount() {
+        return idxBuildPartitionsLeftCnt.value();
+    }
+
+    /** */
+    public void incrementResolverAcceptedCount() {
+        rslvrAcceptedCnt.increment();
+    }
+
+    /** */
+    public void incrementResolverRejectedCount() {
+        rslvrRejectedCnt.increment();
+    }
+
+    /** */
+    public void incrementResolverMergedCount() {
+        rslvrMergedCnt.increment();
+    }
+
+    /** */
+    public void incrementResolverFailedCount() {
+        rslvrFailedCnt.increment();
+    }
+
+    /** Registers metrics for conflict resolver. */
+    public void registerResolverMetrics() {
+        rslvrAcceptedCnt = mreg.longAdderMetric("ConflictResolverAcceptedCount",
+            "Conflict resolver accepted entries count");
+
+        rslvrRejectedCnt = mreg.longAdderMetric("ConflictResolverRejectedCount",
+            "Conflict resolver rejected entries count");
+
+        rslvrMergedCnt = mreg.longAdderMetric("ConflictResolverMergedCount",
+            "Conflict resolver merged entries count");
+
+        rslvrFailedCnt = mreg.longAdderMetric("ConflictResolverFailedCount",
+            "Conflict resolver failed resolutions count");
+    }
+
+    /** Registers metric for partition distribution.  */
+    public void registerPartitionDistributionSafeMetric() {
+        mreg.register("IsCachePartitionDistributionSafe", this::isMdcSafePartitionDistribution,
+            "True if current cache partition distribution maintains guarantee 'one partition copy in each datacenter'.");
+    }
+
+    /** Registers metric for cache configuration related to distributing partitions across DCs. */
+    public void registerAffinityConfigurationSafeMetric(boolean affCfgMdcSafe) {
+        mreg.register("IsCacheAffinityConfigurationMdcSafe", this::isAffinityCfgMdcSafe,
+            "True if cache affinity guarantees having a copy of each partition in each data center.");
+
+        this.affCfgMdcSafe = affCfgMdcSafe;
     }
 
     /** {@inheritDoc} */

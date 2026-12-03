@@ -56,15 +56,6 @@ import org.apache.ignite.internal.NodeStoppingException;
 import org.apache.ignite.internal.cluster.ClusterTopologyCheckedException;
 import org.apache.ignite.internal.cluster.ClusterTopologyServerNotFoundException;
 import org.apache.ignite.internal.managers.eventstorage.GridLocalEventListener;
-import org.apache.ignite.internal.managers.systemview.walker.AtomicLongViewWalker;
-import org.apache.ignite.internal.managers.systemview.walker.AtomicReferenceViewWalker;
-import org.apache.ignite.internal.managers.systemview.walker.AtomicSequenceViewWalker;
-import org.apache.ignite.internal.managers.systemview.walker.AtomicStampedViewWalker;
-import org.apache.ignite.internal.managers.systemview.walker.CountDownLatchViewWalker;
-import org.apache.ignite.internal.managers.systemview.walker.QueueViewWalker;
-import org.apache.ignite.internal.managers.systemview.walker.ReentrantLockViewWalker;
-import org.apache.ignite.internal.managers.systemview.walker.SemaphoreViewWalker;
-import org.apache.ignite.internal.managers.systemview.walker.SetViewWalker;
 import org.apache.ignite.internal.processors.GridProcessorAdapter;
 import org.apache.ignite.internal.processors.cache.CacheType;
 import org.apache.ignite.internal.processors.cache.DynamicCacheDescriptor;
@@ -75,6 +66,16 @@ import org.apache.ignite.internal.processors.cache.GridCacheUtils;
 import org.apache.ignite.internal.processors.cache.IgniteInternalCache;
 import org.apache.ignite.internal.processors.cache.distributed.near.GridNearTxLocal;
 import org.apache.ignite.internal.processors.cluster.IgniteChangeGlobalStateSupport;
+import org.apache.ignite.internal.systemview.AtomicLongViewWalker;
+import org.apache.ignite.internal.systemview.AtomicReferenceViewWalker;
+import org.apache.ignite.internal.systemview.AtomicSequenceViewWalker;
+import org.apache.ignite.internal.systemview.AtomicStampedViewWalker;
+import org.apache.ignite.internal.systemview.CountDownLatchViewWalker;
+import org.apache.ignite.internal.systemview.QueueViewWalker;
+import org.apache.ignite.internal.systemview.ReentrantLockViewWalker;
+import org.apache.ignite.internal.systemview.SemaphoreViewWalker;
+import org.apache.ignite.internal.systemview.SetViewWalker;
+import org.apache.ignite.internal.util.CommonUtils;
 import org.apache.ignite.internal.util.lang.GridPlainCallable;
 import org.apache.ignite.internal.util.lang.IgniteClosureX;
 import org.apache.ignite.internal.util.lang.IgniteInClosureX;
@@ -93,7 +94,6 @@ import org.apache.ignite.internal.util.typedef.internal.GPR;
 import org.apache.ignite.internal.util.typedef.internal.S;
 import org.apache.ignite.internal.util.typedef.internal.U;
 import org.apache.ignite.lang.IgnitePredicate;
-import org.apache.ignite.lang.IgniteProductVersion;
 import org.apache.ignite.spi.systemview.view.datastructures.AtomicLongView;
 import org.apache.ignite.spi.systemview.view.datastructures.AtomicReferenceView;
 import org.apache.ignite.spi.systemview.view.datastructures.AtomicSequenceView;
@@ -135,13 +135,16 @@ public final class DataStructuresProcessor extends GridProcessorAdapter implemen
     public static final String DEFAULT_VOLATILE_DS_GROUP_NAME = "default-volatile-ds-group";
 
     /** */
-    public static final String DEFAULT_DS_GROUP_NAME = "default-ds-group";
+    public static final String VOLATILE_GRP_NAME = DEFAULT_VOLATILE_DS_GROUP_NAME + "@" + VOLATILE_DATA_REGION_NAME;
+
+    /** */
+    public static final String DEFAULT_DS_GROUP_NAME = CommonUtils.DEFAULT_DS_GROUP_NAME;
 
     /** */
     private static final String DS_CACHE_NAME_PREFIX = "datastructures_";
 
     /** Atomics system cache name. */
-    public static final String ATOMICS_CACHE_NAME = "ignite-sys-atomic-cache";
+    public static final String ATOMICS_CACHE_NAME = CommonUtils.ATOMICS_CACHE_NAME;
 
     /** */
     public static final String QUEUES_VIEW = metricName("ds", "queues");
@@ -196,10 +199,6 @@ public final class DataStructuresProcessor extends GridProcessorAdapter implemen
 
     /** */
     private static final String SEQUENCES_VIEW_DESC = "Data structure atomic sequences";
-
-    /** Non collocated IgniteSet will use separate cache if all nodes in cluster is not older then specified version. */
-    private static final IgniteProductVersion SEPARATE_CACHE_PER_NON_COLLOCATED_SET_SINCE =
-        IgniteProductVersion.fromString("2.7.0");
 
     /** Initial capacity. */
     private static final int INITIAL_CAPACITY = 10;
@@ -259,13 +258,12 @@ public final class DataStructuresProcessor extends GridProcessorAdapter implemen
     /** {@inheritDoc} */
     @Override public void start() {
         ctx.event().addLocalEventListener(lsnr, EVT_NODE_LEFT, EVT_NODE_FAILED);
+
+        ctx.internalSubscriptionProcessor().registerGlobalStateListener(this);
     }
 
     /** {@inheritDoc} */
     @Override public void onKernalStart(boolean active) {
-        if (ctx.config().isDaemon())
-            return;
-
         registerSystemViews();
 
         if (!active)
@@ -350,9 +348,10 @@ public final class DataStructuresProcessor extends GridProcessorAdapter implemen
 
     /** {@inheritDoc} */
     @Override public void onActivate(GridKernalContext ctx) {
-        if (log.isDebugEnabled())
+        if (log.isDebugEnabled()) {
             log.debug("Activating data structure processor [nodeId=" + ctx.localNodeId() +
                 " topVer=" + ctx.discovery().topologyVersionEx() + " ]");
+        }
 
         initFailed = false;
 
@@ -467,9 +466,10 @@ public final class DataStructuresProcessor extends GridProcessorAdapter implemen
 
     /** {@inheritDoc} */
     @Override public void onDeActivate(GridKernalContext ctx) {
-        if (log.isDebugEnabled())
+        if (log.isDebugEnabled()) {
             log.debug("DeActivate data structure processor [nodeId=" + ctx.localNodeId() +
                 ", topVer=" + ctx.discovery().topologyVersionEx() + "]");
+        }
 
         ctx.event().removeLocalEventListener(lsnr, EVT_NODE_LEFT, EVT_NODE_FAILED);
 
@@ -493,6 +493,8 @@ public final class DataStructuresProcessor extends GridProcessorAdapter implemen
 
     /** {@inheritDoc} */
     @Override public IgniteInternalFuture<?> onReconnected(boolean clusterRestarted) throws IgniteCheckedException {
+        UUID nodeId = ctx.localNodeId();
+
         for (Map.Entry<GridCacheInternalKey, GridCacheRemovable> e : dsMap.entrySet()) {
             GridCacheRemovable obj = e.getValue();
 
@@ -503,6 +505,9 @@ public final class DataStructuresProcessor extends GridProcessorAdapter implemen
             }
             else
                 obj.needCheckNotRemoved();
+
+            if (obj instanceof GridCacheLockEx)
+                ((GridCacheLockEx)obj).onReconnected(nodeId);
         }
 
         for (GridCacheContext cctx : ctx.cache().context().cacheContexts())
@@ -545,9 +550,8 @@ public final class DataStructuresProcessor extends GridProcessorAdapter implemen
     public final IgniteAtomicSequence sequence(final String name,
         @Nullable final AtomicConfiguration cfg,
         final long initVal,
-        final boolean create)
-        throws IgniteCheckedException
-    {
+        final boolean create
+    ) throws IgniteCheckedException {
         return getAtomic(new AtomicAccessor<GridCacheAtomicSequenceEx>() {
             @Override public T2<GridCacheAtomicSequenceEx, AtomicDataStructureValue> get(GridCacheInternalKey key,
                 AtomicDataStructureValue val, IgniteInternalCache cache) throws IgniteCheckedException {
@@ -671,9 +675,8 @@ public final class DataStructuresProcessor extends GridProcessorAdapter implemen
         final String name,
         final DataStructureType type,
         final boolean create,
-        Class<? extends T> cls)
-        throws IgniteCheckedException
-    {
+        Class<? extends T> cls
+    ) throws IgniteCheckedException {
         A.notNull(name, "name");
 
         awaitInitialization();
@@ -688,14 +691,10 @@ public final class DataStructuresProcessor extends GridProcessorAdapter implemen
         final String grpName;
 
         if (type.isVolatile()) {
-            String volatileGrpName = DEFAULT_VOLATILE_DS_GROUP_NAME;
-
             dataRegionName = VOLATILE_DATA_REGION_NAME;
-
-            volatileGrpName += "@" + dataRegionName;
-
-            grpName = volatileGrpName;
-        } else if (cfg.getGroupName() != null)
+            grpName = VOLATILE_GRP_NAME;
+        }
+        else if (cfg.getGroupName() != null)
             grpName = cfg.getGroupName();
         else
             grpName = DEFAULT_DS_GROUP_NAME;
@@ -886,39 +885,6 @@ public final class DataStructuresProcessor extends GridProcessorAdapter implemen
     }
 
     /**
-     * Would suspend calls for this cache if it is atomics cache.
-     * @param cacheName To suspend.
-     */
-    public void suspend(String cacheName) {
-        for (Map.Entry<GridCacheInternalKey, GridCacheRemovable> e : dsMap.entrySet()) {
-            String cacheName0 = ATOMICS_CACHE_NAME + "@" + e.getKey().groupName();
-
-            if (cacheName0.equals(cacheName))
-                e.getValue().suspend();
-        }
-    }
-
-    /**
-     * Would return this cache to normal work if it was suspened (and if it is atomics cache).
-     * @param cacheName To restart.
-     */
-    public void restart(String cacheName, IgniteInternalCache cache) {
-        for (Map.Entry<GridCacheInternalKey, GridCacheRemovable> e : dsMap.entrySet()) {
-            String cacheName0 = ATOMICS_CACHE_NAME + "@" + e.getKey().groupName();
-
-            if (cacheName0.equals(cacheName)) {
-                if (cache != null)
-                    e.getValue().restart(cache);
-                else {
-                    e.getValue().onRemoved();
-
-                    dsMap.remove(e.getKey(), e.getValue());
-                }
-            }
-        }
-    }
-
-    /**
      * Gets an atomic reference from cache or creates one if it's not cached.
      *
      * @param name Name of atomic reference.
@@ -933,9 +899,8 @@ public final class DataStructuresProcessor extends GridProcessorAdapter implemen
     public final <T> IgniteAtomicReference<T> atomicReference(final String name,
         @Nullable AtomicConfiguration cfg,
         final T initVal,
-        final boolean create)
-        throws IgniteCheckedException
-    {
+        final boolean create
+    ) throws IgniteCheckedException {
         return getAtomic(new AtomicAccessor<GridCacheAtomicReferenceEx>() {
             @Override public T2<GridCacheAtomicReferenceEx, AtomicDataStructureValue> get(
                 GridCacheInternalKey key,
@@ -1204,7 +1169,7 @@ public final class DataStructuresProcessor extends GridProcessorAdapter implemen
 
         CIX1<GridCacheQueueHeader> afterRmv = new CIX1<GridCacheQueueHeader>() {
             @Override public void applyx(GridCacheQueueHeader hdr) throws IgniteCheckedException {
-                hdr = (GridCacheQueueHeader) cctx.cache().withNoRetries().getAndRemove(new GridCacheQueueHeaderKey(name));
+                hdr = (GridCacheQueueHeader)cctx.cache().withNoRetries().getAndRemove(new GridCacheQueueHeaderKey(name));
 
                 if (hdr == null || hdr.empty())
                     return;
@@ -1239,9 +1204,8 @@ public final class DataStructuresProcessor extends GridProcessorAdapter implemen
         @Nullable String grpName,
         final DataStructureType type,
         boolean create,
-        boolean separated)
-        throws IgniteCheckedException
-    {
+        boolean separated
+    ) throws IgniteCheckedException {
         awaitInitialization();
 
         assert name != null;
@@ -1381,9 +1345,8 @@ public final class DataStructuresProcessor extends GridProcessorAdapter implemen
         @Nullable AtomicConfiguration cfg,
         final int cnt,
         final boolean autoDel,
-        final boolean create)
-        throws IgniteCheckedException
-    {
+        final boolean create
+    ) throws IgniteCheckedException {
         if (create)
             A.ensure(cnt >= 0, "count can not be negative");
 
@@ -1408,7 +1371,7 @@ public final class DataStructuresProcessor extends GridProcessorAdapter implemen
                 GridCacheCountDownLatchValue retVal = (val == null ? new GridCacheCountDownLatchValue(cnt, autoDel,
                     ctx.discovery().gridStartTime()) : null);
 
-                GridCacheCountDownLatchValue latchVal = retVal != null ? retVal : (GridCacheCountDownLatchValue) val;
+                GridCacheCountDownLatchValue latchVal = retVal != null ? retVal : (GridCacheCountDownLatchValue)val;
 
                 assert latchVal != null;
 
@@ -1434,7 +1397,7 @@ public final class DataStructuresProcessor extends GridProcessorAdapter implemen
             @Override public boolean applyx(AtomicDataStructureValue val) throws IgniteCheckedException {
                 assert val != null && val instanceof GridCacheCountDownLatchValue;
 
-                GridCacheCountDownLatchValue latchVal = (GridCacheCountDownLatchValue) val;
+                GridCacheCountDownLatchValue latchVal = (GridCacheCountDownLatchValue)val;
 
                 if (latchVal.get() > 0) {
                     throw new IgniteCheckedException("Failed to remove count down latch " +
@@ -1488,13 +1451,13 @@ public final class DataStructuresProcessor extends GridProcessorAdapter implemen
 
                 //check Cluster state against semaphore state
                 if (val != null && failoverSafe) {
-                    GridCacheSemaphoreState semState = (GridCacheSemaphoreState) val;
+                    GridCacheSemaphoreState semState = (GridCacheSemaphoreState)val;
 
                     boolean updated = false;
 
                     Map<UUID, Integer> waiters = semState.getWaiters();
 
-                    Integer permit = ((GridCacheSemaphoreState) val).getCount();
+                    Integer permit = ((GridCacheSemaphoreState)val).getCount();
 
                     for (UUID nodeId : new HashSet<>(waiters.keySet())) {
 
@@ -1534,7 +1497,7 @@ public final class DataStructuresProcessor extends GridProcessorAdapter implemen
             @Override public boolean applyx(AtomicDataStructureValue val) throws IgniteCheckedException {
                 assert val != null && val instanceof GridCacheSemaphoreState;
 
-                GridCacheSemaphoreState semVal = (GridCacheSemaphoreState) val;
+                GridCacheSemaphoreState semVal = (GridCacheSemaphoreState)val;
 
                 if (semVal.getCount() < 0)
                     throw new IgniteCheckedException("Failed to remove semaphore with blocked threads. ");
@@ -1600,7 +1563,7 @@ public final class DataStructuresProcessor extends GridProcessorAdapter implemen
             @Override public boolean applyx(AtomicDataStructureValue val) throws IgniteCheckedException {
                 assert val != null && val instanceof GridCacheLockState;
 
-                GridCacheLockState lockVal = (GridCacheLockState) val;
+                GridCacheLockState lockVal = (GridCacheLockState)val;
 
                 if (lockVal.get() > 0 && !broken)
                     throw new IgniteCheckedException("Failed to remove reentrant lock with blocked threads. ");
@@ -1643,9 +1606,8 @@ public final class DataStructuresProcessor extends GridProcessorAdapter implemen
         CacheEntryUpdatedListener<GridCacheInternalKey, GridCacheInternal> {
         /** {@inheritDoc} */
         @Override public void onUpdated(
-            Iterable<CacheEntryEvent<? extends GridCacheInternalKey, ? extends GridCacheInternal>> evts)
-            throws CacheEntryListenerException
-        {
+            Iterable<CacheEntryEvent<? extends GridCacheInternalKey, ? extends GridCacheInternal>> evts
+        ) throws CacheEntryListenerException {
             for (CacheEntryEvent<? extends GridCacheInternalKey, ? extends GridCacheInternal> evt : evts) {
                 if (evt.getEventType() == EventType.CREATED || evt.getEventType() == EventType.UPDATED) {
                     GridCacheInternal val0 = evt.getValue();
@@ -1774,14 +1736,39 @@ public final class DataStructuresProcessor extends GridProcessorAdapter implemen
 
         final boolean create = cfg != null;
         final boolean collocated = isCollocated(cfg);
-        final boolean separated = !collocated &&
-            U.isOldestNodeVersionAtLeast(SEPARATE_CACHE_PER_NON_COLLOCATED_SET_SINCE, ctx.grid().cluster().nodes());
 
         return getCollection(new CX1<GridCacheContext, IgniteSet<T>>() {
             @Override public IgniteSet<T> applyx(GridCacheContext cctx) throws IgniteCheckedException {
-                return cctx.dataStructures().set(name, collocated, create, separated);
+                return cctx.dataStructures().set(name, collocated, create, !collocated);
             }
-        }, cfg, name, grpName, SET, create, separated);
+        }, cfg, name, grpName, SET, create, !collocated);
+    }
+
+    /**
+     * Gets a set from cache by known cache id. Does not create new sets.
+     *
+     * @param name Set name.
+     * @param cacheId Cache id.
+     * @param collocated Colocated mode flag.
+     * @param separated Separated cache flag.
+     * @return Set instance.
+     * @throws IgniteCheckedException If failed.
+     */
+    @Nullable public <T> IgniteSet<T> set(String name, int cacheId, boolean collocated, boolean separated)
+        throws IgniteCheckedException {
+        A.notNull(name, "name");
+
+        DynamicCacheDescriptor desc = ctx.cache().cacheDescriptor(cacheId);
+
+        if (desc == null)
+            return null;
+
+        IgniteInternalCache<Object, Object> cache = ctx.cache().cache(desc.cacheName());
+
+        if (cache == null)
+            return null;
+
+        return cache.context().dataStructures().set(name, collocated, false, separated);
     }
 
     /**
@@ -1795,7 +1782,7 @@ public final class DataStructuresProcessor extends GridProcessorAdapter implemen
 
         CIX1<GridCacheSetHeader> afterRmv = new CIX1<GridCacheSetHeader>() {
             @Override public void applyx(GridCacheSetHeader hdr) throws IgniteCheckedException {
-                hdr = (GridCacheSetHeader) cctx.cache().withNoRetries().getAndRemove(new GridCacheSetHeaderKey(name));
+                hdr = (GridCacheSetHeader)cctx.cache().withNoRetries().getAndRemove(new GridCacheSetHeaderKey(name));
 
                 if (hdr != null)
                     cctx.dataStructures().removeSetData(hdr.id(), hdr.separated());

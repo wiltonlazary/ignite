@@ -28,15 +28,10 @@ import org.apache.ignite.Ignite;
 import org.apache.ignite.IgniteCheckedException;
 import org.apache.ignite.configuration.AddressResolver;
 import org.apache.ignite.configuration.IgniteConfiguration;
-import org.apache.ignite.internal.IgniteEx;
-import org.apache.ignite.internal.processors.tracing.NoopTracing;
-import org.apache.ignite.internal.processors.tracing.Tracing;
-import org.apache.ignite.internal.util.ipc.shmem.IpcSharedMemoryServerEndpoint;
 import org.apache.ignite.internal.util.typedef.F;
 import org.apache.ignite.internal.util.typedef.internal.A;
 import org.apache.ignite.internal.util.typedef.internal.U;
 import org.apache.ignite.lang.IgniteBiTuple;
-import org.apache.ignite.lang.IgniteExperimental;
 import org.apache.ignite.plugin.extensions.communication.Message;
 import org.apache.ignite.resources.IgniteInstanceResource;
 import org.apache.ignite.spi.IgniteSpiAdapter;
@@ -47,7 +42,6 @@ import org.apache.ignite.spi.communication.tcp.AttributeNames;
 import org.apache.ignite.spi.communication.tcp.TcpCommunicationMetricsListener;
 import org.apache.ignite.spi.communication.tcp.TcpCommunicationSpi;
 import org.apache.ignite.spi.discovery.DiscoverySpi;
-import org.jetbrains.annotations.Nullable;
 
 import static java.util.Collections.emptyList;
 import static org.apache.ignite.IgniteSystemProperties.IGNITE_TCP_COMM_SET_ATTR_HOST_NAMES;
@@ -58,7 +52,6 @@ import static org.apache.ignite.spi.communication.tcp.TcpCommunicationSpi.ATTR_F
 import static org.apache.ignite.spi.communication.tcp.TcpCommunicationSpi.ATTR_HOST_NAMES;
 import static org.apache.ignite.spi.communication.tcp.TcpCommunicationSpi.ATTR_PAIRED_CONN;
 import static org.apache.ignite.spi.communication.tcp.TcpCommunicationSpi.ATTR_PORT;
-import static org.apache.ignite.spi.communication.tcp.TcpCommunicationSpi.ATTR_SHMEM_PORT;
 import static org.apache.ignite.spi.communication.tcp.TcpCommunicationSpi.DISABLED_CLIENT_PORT;
 import static org.apache.ignite.spi.communication.tcp.internal.GridNioServerWrapper.MAX_CONN_PER_NODE;
 
@@ -72,17 +65,11 @@ public abstract class TcpCommunicationConfigInitializer extends IgniteSpiAdapter
     /** Attribute names. */
     protected AttributeNames attributeNames;
 
-    /** Shared memory server. */
-    protected IpcSharedMemoryServerEndpoint shmemSrv;
-
     /** Statistics. */
     protected TcpCommunicationMetricsListener metricsLsnr;
 
     /** Connection policy. */
     protected ConnectionPolicy connPlc = new FirstConnectionPolicy();
-
-    /** Tracing. */
-    protected Tracing tracing;
 
     /**
      * Sets address resolver.
@@ -96,7 +83,7 @@ public abstract class TcpCommunicationConfigInitializer extends IgniteSpiAdapter
         if (cfg.addrRslvr() == null)
             cfg.addrRslvr(addrRslvr);
 
-        return (TcpCommunicationSpi) this;
+        return (TcpCommunicationSpi)this;
     }
 
     /**
@@ -120,7 +107,6 @@ public abstract class TcpCommunicationConfigInitializer extends IgniteSpiAdapter
         if (ignite != null) { // null when service is destroying.
             setAddressResolver(ignite.configuration().getAddressResolver());
             setLocalAddress(ignite.configuration().getLocalHost());
-            tracing = ignite instanceof IgniteEx ? ((IgniteEx)ignite).context().tracing() : new NoopTracing();
         }
     }
 
@@ -139,7 +125,7 @@ public abstract class TcpCommunicationConfigInitializer extends IgniteSpiAdapter
         if (cfg.localAddress() == null)
             cfg.localAddress(locAddr);
 
-        return (TcpCommunicationSpi) this;
+        return (TcpCommunicationSpi)this;
     }
 
     /**
@@ -163,7 +149,7 @@ public abstract class TcpCommunicationConfigInitializer extends IgniteSpiAdapter
     public TcpCommunicationSpi setLocalPort(int locPort) {
         cfg.localPort(locPort);
 
-        return (TcpCommunicationSpi) this;
+        return (TcpCommunicationSpi)this;
     }
 
     /**
@@ -239,7 +225,7 @@ public abstract class TcpCommunicationConfigInitializer extends IgniteSpiAdapter
     public TcpCommunicationSpi setUsePairedConnections(boolean usePairedConnections) {
         cfg.usePairedConnections(usePairedConnections);
 
-        return (TcpCommunicationSpi) this;
+        return (TcpCommunicationSpi)this;
     }
 
     /**
@@ -255,7 +241,7 @@ public abstract class TcpCommunicationConfigInitializer extends IgniteSpiAdapter
     public TcpCommunicationSpi setConnectionsPerNode(int maxConnectionsPerNode) {
         cfg.connectionsPerNode(maxConnectionsPerNode);
 
-        return (TcpCommunicationSpi) this;
+        return (TcpCommunicationSpi)this;
     }
 
     /**
@@ -265,32 +251,6 @@ public abstract class TcpCommunicationConfigInitializer extends IgniteSpiAdapter
      */
     public int getConnectionsPerNode() {
         return cfg.connectionsPerNode();
-    }
-
-    /**
-     * Sets local port to accept shared memory connections.
-     * <p>
-     * If set to {@code -1} shared memory communication will be disabled.
-     * <p>
-     * If not provided, default value is {@link TcpCommunicationSpi#DFLT_SHMEM_PORT}.
-     *
-     * @param shmemPort Port number.
-     * @return {@code this} for chaining.
-     */
-    @IgniteSpiConfiguration(optional = true)
-    public TcpCommunicationSpi setSharedMemoryPort(int shmemPort) {
-        cfg.shmemPort(shmemPort);
-
-        return (TcpCommunicationSpi) this;
-    }
-
-    /**
-     * See {@link #setSharedMemoryPort(int)}.
-     *
-     * @return Port number.
-     */
-    public int getSharedMemoryPort() {
-        return cfg.shmemPort();
     }
 
     /**
@@ -306,7 +266,7 @@ public abstract class TcpCommunicationConfigInitializer extends IgniteSpiAdapter
     public TcpCommunicationSpi setIdleConnectionTimeout(long idleConnTimeout) {
         cfg.idleConnectionTimeout(idleConnTimeout);
 
-        return (TcpCommunicationSpi) this;
+        return (TcpCommunicationSpi)this;
     }
 
     /**
@@ -340,7 +300,7 @@ public abstract class TcpCommunicationConfigInitializer extends IgniteSpiAdapter
     public TcpCommunicationSpi setSocketWriteTimeout(long sockWriteTimeout) {
         cfg.socketWriteTimeout(sockWriteTimeout);
 
-        return (TcpCommunicationSpi) this;
+        return (TcpCommunicationSpi)this;
     }
 
     /**
@@ -364,7 +324,7 @@ public abstract class TcpCommunicationConfigInitializer extends IgniteSpiAdapter
     public TcpCommunicationSpi setAckSendThreshold(int ackSndThreshold) {
         cfg.ackSendThreshold(ackSndThreshold);
 
-        return (TcpCommunicationSpi) this;
+        return (TcpCommunicationSpi)this;
     }
 
     /**
@@ -388,7 +348,7 @@ public abstract class TcpCommunicationConfigInitializer extends IgniteSpiAdapter
     public TcpCommunicationSpi setUnacknowledgedMessagesBufferSize(int unackedMsgsBufSize) {
         cfg.unackedMsgsBufferSize(unackedMsgsBufSize);
 
-        return (TcpCommunicationSpi) this;
+        return (TcpCommunicationSpi)this;
     }
 
     /**
@@ -410,7 +370,7 @@ public abstract class TcpCommunicationConfigInitializer extends IgniteSpiAdapter
 
         failureDetectionTimeoutEnabled(false);
 
-        return (TcpCommunicationSpi) this;
+        return (TcpCommunicationSpi)this;
     }
 
     /**
@@ -443,7 +403,7 @@ public abstract class TcpCommunicationConfigInitializer extends IgniteSpiAdapter
 
         failureDetectionTimeoutEnabled(false);
 
-        return (TcpCommunicationSpi) this;
+        return (TcpCommunicationSpi)this;
     }
 
     /**
@@ -472,7 +432,7 @@ public abstract class TcpCommunicationConfigInitializer extends IgniteSpiAdapter
 
         failureDetectionTimeoutEnabled(false);
 
-        return (TcpCommunicationSpi) this;
+        return (TcpCommunicationSpi)this;
     }
 
     /**
@@ -499,7 +459,7 @@ public abstract class TcpCommunicationConfigInitializer extends IgniteSpiAdapter
     public TcpCommunicationSpi setDirectBuffer(boolean directBuf) {
         cfg.directBuffer(directBuf);
 
-        return (TcpCommunicationSpi) this;
+        return (TcpCommunicationSpi)this;
     }
 
     /**
@@ -532,7 +492,7 @@ public abstract class TcpCommunicationConfigInitializer extends IgniteSpiAdapter
     public TcpCommunicationSpi setDirectSendBuffer(boolean directSndBuf) {
         cfg.directSendBuffer(directSndBuf);
 
-        return (TcpCommunicationSpi) this;
+        return (TcpCommunicationSpi)this;
     }
 
     /**
@@ -544,10 +504,10 @@ public abstract class TcpCommunicationConfigInitializer extends IgniteSpiAdapter
      * @return {@code this} for chaining.
      */
     @IgniteSpiConfiguration(optional = true)
-    public TcpCommunicationSpi setSelectorsCount(int selectorsCnt) { ;
+    public TcpCommunicationSpi setSelectorsCount(int selectorsCnt) {
         cfg.selectorsCount(selectorsCnt);
 
-        return (TcpCommunicationSpi) this;
+        return (TcpCommunicationSpi)this;
     }
 
     /**
@@ -580,11 +540,10 @@ public abstract class TcpCommunicationConfigInitializer extends IgniteSpiAdapter
     public TcpCommunicationSpi setSelectorSpins(long selectorSpins) {
         cfg.selectorSpins(selectorSpins);
 
-        return (TcpCommunicationSpi) this;
+        return (TcpCommunicationSpi)this;
     }
 
     /** */
-    @IgniteExperimental
     public void setConnectionRequestor(ConnectionRequestor connectionRequestor) {
         cfg.connectionRequestor(connectionRequestor);
     }
@@ -608,7 +567,7 @@ public abstract class TcpCommunicationConfigInitializer extends IgniteSpiAdapter
     public TcpCommunicationSpi setTcpNoDelay(boolean tcpNoDelay) {
         cfg.tcpNoDelay(tcpNoDelay);
 
-        return (TcpCommunicationSpi) this;
+        return (TcpCommunicationSpi)this;
     }
 
     /**
@@ -644,7 +603,7 @@ public abstract class TcpCommunicationConfigInitializer extends IgniteSpiAdapter
     public TcpCommunicationSpi setFilterReachableAddresses(boolean filterReachableAddresses) {
         cfg.filterReachableAddresses(filterReachableAddresses);
 
-        return (TcpCommunicationSpi) this;
+        return (TcpCommunicationSpi)this;
     }
 
     /**
@@ -659,7 +618,7 @@ public abstract class TcpCommunicationConfigInitializer extends IgniteSpiAdapter
     public TcpCommunicationSpi setSocketReceiveBuffer(int sockRcvBuf) {
         cfg.socketReceiveBuffer(sockRcvBuf);
 
-        return (TcpCommunicationSpi) this;
+        return (TcpCommunicationSpi)this;
     }
 
     /**
@@ -681,9 +640,9 @@ public abstract class TcpCommunicationConfigInitializer extends IgniteSpiAdapter
      */
     @IgniteSpiConfiguration(optional = true)
     public TcpCommunicationSpi setSocketSendBuffer(int sockSndBuf) {
-cfg.socketSendBuffer(sockSndBuf);
+        cfg.socketSendBuffer(sockSndBuf);
 
-        return (TcpCommunicationSpi) this;
+        return (TcpCommunicationSpi)this;
     }
 
     /**
@@ -710,7 +669,7 @@ cfg.socketSendBuffer(sockSndBuf);
     public TcpCommunicationSpi setMessageQueueLimit(int msgQueueLimit) {
         cfg.messageQueueLimit(msgQueueLimit);
 
-        return (TcpCommunicationSpi) this;
+        return (TcpCommunicationSpi)this;
     }
 
     /**
@@ -763,7 +722,6 @@ cfg.socketSendBuffer(sockSndBuf);
      *
      * @see #setForceClientToServerConnections(boolean)
      */
-    @IgniteExperimental
     public boolean forceClientToServerConnections() {
         return cfg.forceClientToSrvConnections();
     }
@@ -774,12 +732,11 @@ cfg.socketSendBuffer(sockSndBuf);
      * In this mode, when server needs the connection with client, it uses {@link DiscoverySpi} protocol to notify
      * client about it. After that client opens the required connection from its side.
      */
-    @IgniteExperimental
     @IgniteSpiConfiguration(optional = true)
     public TcpCommunicationSpi setForceClientToServerConnections(boolean forceClientToSrvConnections) {
         cfg.forceClientToSrvConnections(forceClientToSrvConnections);
 
-        return (TcpCommunicationSpi) this;
+        return (TcpCommunicationSpi)this;
     }
 
     /**
@@ -799,7 +756,7 @@ cfg.socketSendBuffer(sockSndBuf);
     public TcpCommunicationSpi setSlowClientQueueLimit(int slowClientQueueLimit) {
         cfg.slowClientQueueLimit(slowClientQueueLimit);
 
-        return (TcpCommunicationSpi) this;
+        return (TcpCommunicationSpi)this;
     }
 
     /**
@@ -813,7 +770,7 @@ cfg.socketSendBuffer(sockSndBuf);
     @Override public TcpCommunicationSpi setName(String name) {
         super.setName(name);
 
-        return (TcpCommunicationSpi) this;
+        return (TcpCommunicationSpi)this;
     }
 
     /** {@inheritDoc} */
@@ -831,7 +788,6 @@ cfg.socketSendBuffer(sockSndBuf);
         assertParameter(cfg.socketReceiveBuffer() >= 0, "sockRcvBuf >= 0");
         assertParameter(cfg.socketSendBuffer() >= 0, "sockSndBuf >= 0");
         assertParameter(cfg.messageQueueLimit() >= 0, "msgQueueLimit >= 0");
-        assertParameter(cfg.shmemPort() > 0 || cfg.shmemPort() == -1, "shmemPort > 0 || shmemPort == -1");
         assertParameter(cfg.selectorsCount() > 0, "selectorsCnt > 0");
         assertParameter(cfg.connectionsPerNode() > 0, "connectionsPerNode > 0");
         assertParameter(cfg.connectionsPerNode() <= MAX_CONN_PER_NODE, "connectionsPerNode <= 1024");
@@ -874,7 +830,6 @@ cfg.socketSendBuffer(sockSndBuf);
             res.put(createSpiAttributeName(ATTR_ADDRS), addrs.get1());
             res.put(createSpiAttributeName(ATTR_HOST_NAMES), setEmptyHostNamesAttr ? emptyList() : addrs.get2());
             res.put(createSpiAttributeName(ATTR_PORT), cfg.boundTcpPort() == -1 ? DISABLED_CLIENT_PORT : cfg.boundTcpPort());
-            res.put(createSpiAttributeName(ATTR_SHMEM_PORT), cfg.boundTcpShmemPort() >= 0 ? cfg.boundTcpShmemPort() : null);
             res.put(createSpiAttributeName(ATTR_EXT_ADDRS), extAddrs);
             res.put(createSpiAttributeName(ATTR_PAIRED_CONN), cfg.usePairedConnections());
             res.put(createSpiAttributeName(ATTR_FORCE_CLIENT_SERVER_CONNECTIONS), cfg.forceClientToSrvConnections());
@@ -884,57 +839,5 @@ cfg.socketSendBuffer(sockSndBuf);
         catch (IOException | IgniteCheckedException e) {
             throw new IgniteSpiException("Failed to resolve local host to addresses: " + cfg.localHost(), e);
         }
-    }
-
-    /**
-     * Creates new shared memory communication server.
-     *
-     * @return Server.
-     * @throws IgniteCheckedException If failed.
-     */
-    @Nullable protected IpcSharedMemoryServerEndpoint resetShmemServer() throws IgniteCheckedException {
-        if (cfg.boundTcpShmemPort() >= 0)
-            throw new IgniteCheckedException("Shared memory server was already created on port " + cfg.boundTcpShmemPort());
-
-        if (cfg.shmemPort() == -1 || U.isWindows())
-            return null;
-
-        IgniteCheckedException lastEx = null;
-
-        // If configured TCP port is busy, find first available in range.
-        for (int port = cfg.shmemPort(); port < cfg.shmemPort() + cfg.localPortRange(); port++) {
-            try {
-                IgniteConfiguration icfg = ignite.configuration();
-
-                IpcSharedMemoryServerEndpoint srv =
-                    new IpcSharedMemoryServerEndpoint(log, icfg.getNodeId(), igniteInstanceName, icfg.getWorkDirectory());
-
-                srv.setPort(port);
-
-                srv.omitOutOfResourcesWarning(true);
-
-                srv.start();
-
-                cfg.boundTcpShmemPort(port);
-
-                // Ack Port the TCP server was bound to.
-                if (log.isInfoEnabled())
-                    log.info("Successfully bound shared memory communication to TCP port [port=" + cfg.boundTcpShmemPort() +
-                        ", locHost=" + cfg.localHost() + ']');
-
-                return srv;
-            }
-            catch (IgniteCheckedException e) {
-                lastEx = e;
-
-                if (log.isDebugEnabled())
-                    log.debug("Failed to bind to local port (will try next port within range) [port=" + port +
-                        ", locHost=" + cfg.localHost() + ']');
-            }
-        }
-
-        // If free port wasn't found.
-        throw new IgniteCheckedException("Failed to bind shared memory communication to any port within range [startPort=" +
-            cfg.localPort() + ", portRange=" + cfg.localPortRange() + ", locHost=" + cfg.localHost() + ']', lastEx);
     }
 }

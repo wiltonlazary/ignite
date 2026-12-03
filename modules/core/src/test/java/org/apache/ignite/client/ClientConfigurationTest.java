@@ -52,14 +52,15 @@ import static org.junit.Assert.assertTrue;
 public class ClientConfigurationTest {
     /** Per test timeout */
     @Rule
-    public Timeout globalTimeout = new Timeout((int) GridTestUtils.DFLT_TEST_TIMEOUT);
+    public Timeout globalTimeout = new Timeout((int)GridTestUtils.DFLT_TEST_TIMEOUT);
 
     /** Serialization/deserialization. */
     @Test
     public void testSerialization() throws IOException, ClassNotFoundException {
         ClientConfiguration target = new ClientConfiguration()
             .setAddresses("127.0.0.1:10800", "127.0.0.1:10801")
-            .setTimeout(123)
+            .setHandshakeTimeout(123)
+            .setRequestTimeout(123)
             .setBinaryConfiguration(new BinaryConfiguration()
                 .setClassNames(Collections.singleton("Person"))
             )
@@ -70,7 +71,10 @@ public class ClientConfigurationTest {
             .setSslTrustCertificateKeyStorePath("trust.jks")
             .setSslTrustCertificateKeyStoreType(DFLT_STORE_TYPE)
             .setSslTrustCertificateKeyStorePassword("123456")
-            .setSslKeyAlgorithm(DFLT_KEY_ALGORITHM);
+            .setSslKeyAlgorithm(DFLT_KEY_ALGORITHM)
+            .setHeartbeatInterval(3000)
+            .setAutoBinaryConfigurationEnabled(false)
+            .setHeartbeatEnabled(true);
 
         ByteArrayOutputStream outBytes = new ByteArrayOutputStream();
 
@@ -116,5 +120,16 @@ public class ClientConfigurationTest {
             Assert.assertTrue(containsMsg);
             Assert.assertEquals(1, collect.size());
         }
+    }
+
+    /**
+     * Tests that invalid heartbat interval values are not allowed.
+     */
+    @Test
+    public void testInvalidHeartbeatIntervalThrows() {
+        ClientConfiguration cfg = new ClientConfiguration().setHeartbeatInterval(-1).setAddresses("127.0.0.1");
+
+        GridTestUtils.assertThrowsAnyCause(null, () -> Ignition.startClient(cfg), IllegalArgumentException.class,
+                "heartbeatInterval cannot be zero or less.");
     }
 }

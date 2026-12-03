@@ -47,15 +47,16 @@ import org.apache.ignite.internal.IgniteEx;
 import org.apache.ignite.internal.IgniteInternalFuture;
 import org.apache.ignite.internal.IgniteInterruptedCheckedException;
 import org.apache.ignite.internal.managers.communication.GridIoMessage;
-import org.apache.ignite.internal.managers.discovery.CustomMessageWrapper;
 import org.apache.ignite.internal.managers.discovery.DiscoveryCustomMessage;
 import org.apache.ignite.internal.processors.cache.DynamicCacheChangeBatch;
 import org.apache.ignite.internal.processors.cache.distributed.dht.atomic.GridNearAtomicFullUpdateRequest;
 import org.apache.ignite.internal.processors.cache.distributed.dht.atomic.GridNearAtomicSingleUpdateFilterRequest;
 import org.apache.ignite.internal.processors.cache.index.AbstractIndexingCommonTest;
 import org.apache.ignite.internal.processors.query.h2.IgniteH2Indexing;
+import org.apache.ignite.internal.processors.query.running.GridRunningQueryInfo;
 import org.apache.ignite.internal.processors.query.schema.message.SchemaProposeDiscoveryMessage;
 import org.apache.ignite.internal.util.typedef.G;
+import org.apache.ignite.internal.util.typedef.internal.U;
 import org.apache.ignite.lang.IgniteInClosure;
 import org.apache.ignite.plugin.extensions.communication.Message;
 import org.apache.ignite.spi.communication.tcp.TcpCommunicationSpi;
@@ -137,7 +138,6 @@ public class RunningQueriesTest extends AbstractIndexingCommonTest {
         IgniteCache<Integer, Integer> cache = ignite.getOrCreateCache(new CacheConfiguration<Integer, Integer>()
             .setName(DEFAULT_CACHE_NAME)
             .setQueryEntities(Collections.singletonList(new QueryEntity(Integer.class, Integer.class)))
-            .setIndexedTypes(Integer.class, Integer.class)
         );
 
         cache.put(100000, 0);
@@ -165,38 +165,37 @@ public class RunningQueriesTest extends AbstractIndexingCommonTest {
     @Override protected IgniteConfiguration getConfiguration(String gridName) throws Exception {
         IgniteConfiguration cfg = super.getConfiguration(gridName);
 
-        cfg.setDiscoverySpi(new TcpDiscoverySpi() {
-
+        TcpDiscoverySpi discoSpi = new TcpDiscoverySpi() {
             @Override public void sendCustomEvent(DiscoverySpiCustomMessage msg) throws IgniteException {
-                if (CustomMessageWrapper.class.isAssignableFrom(msg.getClass())) {
-                    DiscoveryCustomMessage delegate = ((CustomMessageWrapper)msg).delegate();
+                DiscoveryCustomMessage delegate = U.unwrapCustomMessage(msg);
 
-                    if (DynamicCacheChangeBatch.class.isAssignableFrom(delegate.getClass())) {
-                        ((DynamicCacheChangeBatch)delegate).requests().stream()
-                            .filter((c) -> !c.cacheName().equalsIgnoreCase("default"))
-                            .findAny()
-                            .ifPresent((c) -> {
-                                try {
-                                    awaitTimeout();
-                                }
-                                catch (Exception e) {
-                                    e.printStackTrace();
-                                }
-                            });
+                if (DynamicCacheChangeBatch.class.isAssignableFrom(delegate.getClass())) {
+                    ((DynamicCacheChangeBatch)delegate).requests().stream()
+                        .filter((c) -> !c.cacheName().equalsIgnoreCase("default"))
+                        .findAny()
+                        .ifPresent((c) -> {
+                            try {
+                                awaitTimeout();
+                            }
+                            catch (Exception e) {
+                                e.printStackTrace();
+                            }
+                        });
+                }
+                else if (SchemaProposeDiscoveryMessage.class.isAssignableFrom(delegate.getClass())) {
+                    try {
+                        awaitTimeout();
                     }
-                    else if (SchemaProposeDiscoveryMessage.class.isAssignableFrom(delegate.getClass())) {
-                        try {
-                            awaitTimeout();
-                        }
-                        catch (Exception e) {
-                            e.printStackTrace();
-                        }
+                    catch (Exception e) {
+                        e.printStackTrace();
                     }
                 }
 
                 super.sendCustomEvent(msg);
             }
-        });
+        };
+
+        cfg.setDiscoverySpi(discoSpi.setIpFinder(((TcpDiscoverySpi)cfg.getDiscoverySpi()).getIpFinder()));
 
         cfg.setCommunicationSpi(new TcpCommunicationSpi() {
             /** {@inheritDoc} */
@@ -229,23 +228,23 @@ public class RunningQueriesTest extends AbstractIndexingCommonTest {
      */
     @Test
     public void testCloseRunningQueriesOnNodeStop() throws Exception {
-        IgniteEx ign = startGrid(super.getConfiguration("TST"));
+        IgniteEx ign = startGrid(getConfiguration("TST"));
 
-        IgniteCache<Integer, Integer> cache = ign.getOrCreateCache(new CacheConfiguration<Integer, Integer>()
-            .setName("TST")
-            .setQueryEntities(Collections.singletonList(new QueryEntity(Integer.class, Integer.class)))
-        );
+        try (ign) {
+            IgniteCache<Integer, Integer> cache = ign.getOrCreateCache(new CacheConfiguration<Integer, Integer>()
+                .setName("TST")
+                .setQueryEntities(Collections.singletonList(new QueryEntity(Integer.class, Integer.class)))
+            );
 
-        for (int i = 0; i < 10000; i++)
-            cache.put(i, i);
+            for (int i = 0; i < 10000; i++)
+                cache.put(i, i);
 
-        cache.query(new SqlFieldsQuery("SELECT * FROM Integer order by _key"));
+            cache.query(new SqlFieldsQuery("SELECT * FROM Integer order by _key"));
 
-        Assert.assertEquals("Should be one running query",
-            1,
-            ign.context().query().runningQueries(-1).size());
-
-        ign.close();
+            Assert.assertEquals("Should be one running query",
+                1,
+                ign.context().query().runningQueries(-1).size());
+        }
 
         Assert.assertEquals(0, ign.context().query().runningQueries(-1).size());
     }
@@ -261,9 +260,9 @@ public class RunningQueriesTest extends AbstractIndexingCommonTest {
         for (int i = 0; i < 100; i++)
             cache.put(i, i);
 
-        FieldsQueryCursor<List<?>> query = cache.query(new SqlFieldsQuery("SELECT * FROM Integer order by _key"));
+        FieldsQueryCursor<List<?>> qry = cache.query(new SqlFieldsQuery("SELECT * FROM Integer order by _key"));
 
-        query.iterator().forEachRemaining((e) -> {
+        qry.iterator().forEachRemaining((e) -> {
             Assert.assertEquals("Should be one running query",
                 1,
                 ignite.context().query().runningQueries(-1).size());
@@ -541,21 +540,21 @@ public class RunningQueriesTest extends AbstractIndexingCommonTest {
 
         int key = 0;
 
-        int[] notAffinityKey = new int[2];
+        int[] notAffKey = new int[2];
 
-        for (int i = 0; i < notAffinityKey.length; i++) {
+        for (int i = 0; i < notAffKey.length; i++) {
             while (ignite.affinity(DEFAULT_CACHE_NAME).isPrimary(ignite.localNode(), key))
                 key++;
 
-            notAffinityKey[i] = key;
+            notAffKey[i] = key;
 
             key++;
         }
 
         String[] queries = {
             "create table test(ID int primary key, NAME varchar(20))",
-            "insert into test (ID, NAME) values (" + notAffinityKey[0] + ", 'name')",
-            "insert into test (ID, NAME) values (" + notAffinityKey[1] + ", 'name')",
+            "insert into test (ID, NAME) values (" + notAffKey[0] + ", 'name')",
+            "insert into test (ID, NAME) values (" + notAffKey[1] + ", 'name')",
             "SELECT * FROM test"
         };
 
@@ -564,7 +563,7 @@ public class RunningQueriesTest extends AbstractIndexingCommonTest {
         try (Connection conn = GridTestUtils.connect(ignite, null); Statement stmt = conn.createStatement()) {
             IgniteInternalFuture<Boolean> fut = GridTestUtils.runAsync(() -> stmt.execute(sql));
 
-            for (String query : queries) {
+            for (String qry : queries) {
                 assertWaitingOnBarrier();
 
                 List<GridRunningQueryInfo> runningQueries = (List<GridRunningQueryInfo>)ignite.context().query()
@@ -572,7 +571,7 @@ public class RunningQueriesTest extends AbstractIndexingCommonTest {
 
                 assertEquals(1, runningQueries.size());
 
-                assertEquals(query, runningQueries.get(0).query());
+                assertEquals(qry, runningQueries.get(0).query());
 
                 awaitTimeout();
             }

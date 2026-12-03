@@ -27,7 +27,6 @@ import javax.cache.configuration.Factory;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLException;
 import org.apache.ignite.IgniteCheckedException;
-import org.apache.ignite.IgniteException;
 import org.apache.ignite.configuration.ConnectorConfiguration;
 import org.apache.ignite.configuration.IgniteConfiguration;
 import org.apache.ignite.internal.GridKernalContext;
@@ -36,22 +35,18 @@ import org.apache.ignite.internal.client.marshaller.GridClientMarshaller;
 import org.apache.ignite.internal.client.marshaller.jdk.GridClientJdkMarshaller;
 import org.apache.ignite.internal.client.marshaller.optimized.GridClientOptimizedMarshaller;
 import org.apache.ignite.internal.client.marshaller.optimized.GridClientZipOptimizedMarshaller;
-import org.apache.ignite.internal.client.ssl.GridSslContextFactory;
+import org.apache.ignite.internal.processors.metric.MetricRegistryImpl;
 import org.apache.ignite.internal.processors.rest.GridRestProtocolHandler;
 import org.apache.ignite.internal.processors.rest.client.message.GridClientMessage;
 import org.apache.ignite.internal.processors.rest.protocols.GridRestProtocolAdapter;
 import org.apache.ignite.internal.util.nio.GridNioCodecFilter;
 import org.apache.ignite.internal.util.nio.GridNioFilter;
-import org.apache.ignite.internal.util.nio.GridNioParser;
 import org.apache.ignite.internal.util.nio.GridNioServer;
 import org.apache.ignite.internal.util.nio.GridNioServerListener;
 import org.apache.ignite.internal.util.nio.ssl.GridNioSslFilter;
 import org.apache.ignite.internal.util.typedef.internal.U;
-import org.apache.ignite.lang.IgnitePredicate;
-import org.apache.ignite.marshaller.MarshallerUtils;
 import org.apache.ignite.plugin.PluginProvider;
 import org.apache.ignite.spi.IgnitePortProtocol;
-import org.jetbrains.annotations.Nullable;
 
 import static org.apache.ignite.internal.processors.metric.impl.MetricUtils.metricName;
 
@@ -88,38 +83,17 @@ public class GridTcpRestProtocol extends GridRestProtocolAdapter {
 
         lsnr = new GridTcpRestNioListener(log, this, hnd, ctx);
 
-        GridNioParser parser = new GridTcpRestParser(false, ctx.marshallerContext().jdkMarshaller());
-
         try {
             host = resolveRestTcpHost(ctx.config());
 
-            SSLContext sslCtx = null;
+            GridNioFilter[] filters = makeFilters(cfg);
 
-            if (cfg.isSslEnabled()) {
-                Factory<SSLContext> igniteFactory = ctx.config().getSslContextFactory();
-
-                Factory<SSLContext> factory = cfg.getSslFactory();
-
-                // This factory deprecated and will be removed.
-                GridSslContextFactory depFactory = cfg.getSslContextFactory();
-
-                if (factory == null && depFactory == null && igniteFactory == null)
-                    // Thrown SSL exception instead of IgniteCheckedException for writing correct warning message into log.
-                    throw new SSLException("SSL is enabled, but SSL context factory is not specified.");
-
-                if (factory != null)
-                    sslCtx = factory.create();
-                else if (depFactory != null)
-                    sslCtx = depFactory.createSslContext();
-                else
-                    sslCtx = igniteFactory.create();
-            }
             int startPort = cfg.getPort();
             int portRange = cfg.getPortRange();
             int lastPort = portRange == 0 ? startPort : startPort + portRange - 1;
 
             for (int port0 = startPort; port0 <= lastPort; port0++) {
-                if (startTcpServer(host, port0, lsnr, parser, sslCtx, cfg)) {
+                if (startTcpServer(host, port0, lsnr, filters, cfg)) {
                     port = port0;
 
                     if (log.isInfoEnabled())
@@ -154,15 +128,7 @@ public class GridTcpRestProtocol extends GridRestProtocolAdapter {
 
         marshMap.put(GridClientOptimizedMarshaller.ID, optMarsh);
         marshMap.put(GridClientZipOptimizedMarshaller.ID, new GridClientZipOptimizedMarshaller(optMarsh, providers));
-
-        try {
-            IgnitePredicate<String> clsFilter = MarshallerUtils.classNameFilter(getClass().getClassLoader());
-
-            marshMap.put(GridClientJdkMarshaller.ID, new GridClientJdkMarshaller(clsFilter));
-        }
-        catch (IgniteCheckedException e) {
-            throw new IgniteException(e);
-        }
+        marshMap.put(GridClientJdkMarshaller.ID, new GridClientJdkMarshaller());
 
         lsnr.marshallers(marshMap);
     }
@@ -195,50 +161,56 @@ public class GridTcpRestProtocol extends GridRestProtocolAdapter {
         return U.resolveLocalHost(host);
     }
 
+    /** */
+    private GridNioFilter[] makeFilters(ConnectorConfiguration cfg) throws SSLException {
+        GridNioFilter codec = new GridNioCodecFilter(new GridTcpRestParser(false), log, false);
+
+        if (!cfg.isSslEnabled())
+            return new GridNioFilter[] { codec };
+
+        Factory<SSLContext> sslCtxFactory = sslContextFactory(cfg);
+
+        if (sslCtxFactory == null)
+            // Thrown SSL exception instead of IgniteCheckedException for writing correct warning message into log.
+            throw new SSLException("SSL is enabled, but SSL context factory is not specified.");
+
+        GridNioSslFilter sslFilter = U.sslFilter(sslCtxFactory, cfg.isDirectBuffer(), ByteOrder.nativeOrder(), log,
+            ctx.metric().registry(REST_CONNECTOR_METRIC_REGISTRY_NAME));
+
+        sslFilter.directMode(false);
+
+        boolean auth = cfg.isSslClientAuth();
+
+        sslFilter.wantClientAuth(auth);
+        sslFilter.needClientAuth(auth);
+
+        return new GridNioFilter[] { codec, sslFilter };
+    }
+
+    /** */
+    private Factory<SSLContext> sslContextFactory(ConnectorConfiguration cfg) {
+        Factory<SSLContext> factory = cfg.getSslFactory();
+
+        return factory != null ? factory : ctx.config().getSslContextFactory();
+    }
+
     /**
      * Tries to start server with given parameters.
      *
      * @param hostAddr Host on which server should be bound.
      * @param port Port on which server should be bound.
      * @param lsnr Server message listener.
-     * @param parser Server message parser.
-     * @param sslCtx SSL context in case if SSL is enabled.
+     * @param filters Protocol filters.
      * @param cfg Configuration for other parameters.
      * @return {@code True} if server successfully started, {@code false} if port is used and
      *      server was unable to start.
      */
     private boolean startTcpServer(InetAddress hostAddr, int port, GridNioServerListener<GridClientMessage> lsnr,
-        GridNioParser parser, @Nullable SSLContext sslCtx, ConnectorConfiguration cfg) {
+        GridNioFilter[] filters, ConnectorConfiguration cfg) {
         try {
-            GridNioFilter codec = new GridNioCodecFilter(parser, log, false);
+            MetricRegistryImpl mreg = ctx.metric().registry(REST_CONNECTOR_METRIC_REGISTRY_NAME);
 
-            GridNioFilter[] filters;
-
-            if (sslCtx != null) {
-                GridNioSslFilter sslFilter = new GridNioSslFilter(
-                    sslCtx,
-                    cfg.isDirectBuffer(),
-                    ByteOrder.nativeOrder(),
-                    log,
-                    ctx.metric().registry(REST_CONNECTOR_METRIC_REGISTRY_NAME));
-
-                sslFilter.directMode(false);
-
-                boolean auth = cfg.isSslClientAuth();
-
-                sslFilter.wantClientAuth(auth);
-
-                sslFilter.needClientAuth(auth);
-
-                filters = new GridNioFilter[] {
-                    codec,
-                    sslFilter
-                };
-            }
-            else
-                filters = new GridNioFilter[] { codec };
-
-            srv = GridNioServer.<GridClientMessage>builder()
+            GridNioServer.Builder<GridClientMessage> builder = GridNioServer.<GridClientMessage>builder()
                 .address(hostAddr)
                 .port(port)
                 .listener(lsnr)
@@ -253,15 +225,20 @@ public class GridTcpRestProtocol extends GridRestProtocolAdapter {
                 .socketReceiveBufferSize(cfg.getReceiveBufferSize())
                 .sendQueueLimit(cfg.getSendQueueLimit())
                 .filters(filters)
-                .directMode(false)
-                .metricRegistry(ctx.metric().registry(REST_CONNECTOR_METRIC_REGISTRY_NAME))
-                .build();
+                .directMode(false);
+
+            srv = U.setNioServerMetrics(builder, mreg).build();
+
+            U.registerNioServerMetrics(srv, filters, mreg);
 
             srv.idleTimeout(cfg.getIdleTimeout());
 
             srv.start();
 
             ctx.ports().registerPort(port, IgnitePortProtocol.TCP, getClass());
+
+            if (cfg.isSslEnabled())
+                ctx.ssl().register("binary REST", sslContextFactory(cfg));
 
             return true;
         }

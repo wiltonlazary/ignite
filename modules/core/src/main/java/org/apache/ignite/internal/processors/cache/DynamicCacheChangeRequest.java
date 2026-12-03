@@ -21,91 +21,138 @@ import java.io.Serializable;
 import java.util.UUID;
 import org.apache.ignite.configuration.CacheConfiguration;
 import org.apache.ignite.configuration.NearCacheConfiguration;
+import org.apache.ignite.internal.CoreMessagesProvider;
 import org.apache.ignite.internal.GridKernalContext;
+import org.apache.ignite.internal.Marshalled;
+import org.apache.ignite.internal.Order;
 import org.apache.ignite.internal.processors.query.QuerySchema;
 import org.apache.ignite.internal.util.tostring.GridToStringExclude;
 import org.apache.ignite.internal.util.typedef.T2;
 import org.apache.ignite.lang.IgniteUuid;
+import org.apache.ignite.plugin.extensions.communication.AbstractMessage;
 import org.jetbrains.annotations.Nullable;
 
 /**
  * Cache start/stop request.
  */
-public class DynamicCacheChangeRequest implements Serializable {
+public class DynamicCacheChangeRequest extends AbstractMessage implements Serializable {
     /** */
     private static final long serialVersionUID = 0L;
 
     /** */
-    private UUID reqId;
+    @Order(0)
+    UUID reqId;
 
     /** Start ID. */
-    private IgniteUuid deploymentId;
+    @Order(1)
+    IgniteUuid deploymentId;
 
     /** Stop cache name. */
     @GridToStringExclude
-    private String cacheName;
+    @Order(2)
+    String cacheName;
 
     /** Cache start configuration. */
     @GridToStringExclude
-    private CacheConfiguration startCfg;
+    @Marshalled("cfgBytes")
+    CacheConfiguration<?, ?> startCfg;
+
+    /** Bytes of {@link #startCfg}. */
+    @Order(3)
+    byte[] cfgBytes;
 
     /** Cache type. */
-    private CacheType cacheType;
+    @Order(4)
+    CacheType cacheType;
 
     /** Near node ID in case if near cache is being started. */
-    private UUID initiatingNodeId;
+    @Order(5)
+    UUID initiatingNodeId;
 
     /** Near cache configuration. */
     @GridToStringExclude
-    private NearCacheConfiguration nearCacheCfg;
+    @Marshalled("nearCfgBytes")
+    NearCacheConfiguration<?, ?> nearCacheCfg;
+
+    /** Bytes of {@link #nearCacheCfg}. */
+    @Order(6)
+    byte[] nearCfgBytes;
 
     /** Start only client cache, do not start data nodes. */
-    private boolean clientStartOnly;
+    @Order(7)
+    boolean clientStartOnly;
 
     /** Stop flag. */
-    private boolean stop;
+    @Order(8)
+    boolean stop;
 
     /** Restart flag. */
-    private boolean restart;
+    @Order(value = 9, deprecatedBy = "CACHE_RESTART_FLAG_DEPRECATED_FEATURE")
+    boolean restart;
 
-    /** Restart operation id. */
-    private IgniteUuid restartId;
+    /** Finalize update counters flag. */
+    @Order(10)
+    boolean finalizePartitionCounters;
+
+    /** Request ID of the snapshot restore operation. */
+    @Order(11)
+    IgniteUuid snpRestoreId;
 
     /** Cache active on start or not*/
-    private boolean disabledAfterStart;
+    @Order(value = 12, deprecatedBy = "CACHE_DISABLED_AFTER_START_DEPRECATED_FEATURE")
+    boolean disabledAfterStart;
 
     /** Cache data destroy flag. Setting to <code>true</code> will cause removing all cache data.*/
-    private boolean destroy;
+    @Order(13)
+    boolean destroy;
 
     /** Whether cache was created through SQL. */
-    private boolean sql;
+    @Order(14)
+    boolean sql;
 
     /** Fail if exists flag. */
-    private boolean failIfExists;
+    @Order(15)
+    boolean failIfExists;
 
     /** Template configuration flag. */
-    private boolean template;
-
-    /** */
-    private UUID rcvdFrom;
+    @Order(16)
+    boolean template;
 
     /** Reset lost partitions flag. */
-    private boolean resetLostPartitions;
+    @Order(17)
+    boolean resetLostPartitions;
 
     /** Dynamic schema. */
-    private QuerySchema schema;
+    @Marshalled("schemaBytes")
+    QuerySchema schema;
 
-    /** */
-    private transient boolean locallyConfigured;
+    /** Bytes of {@link #schema}. */
+    @Order(18)
+    byte[] schemaBytes;
+
+    /** Is transient. */
+    private boolean locallyConfigured;
 
     /** Encryption key. */
-    @Nullable private byte[] encKey;
+    @Order(19)
+    @Nullable byte[] encKey;
+
+    /** Id of encryption key. */
+    @Order(20)
+    int encKeyId;
 
     /** Master key digest. */
-    @Nullable private byte[] masterKeyDigest;
+    @Order(21)
+    @Nullable byte[] masterKeyDigest;
 
     /** Cache configuration enrichment. */
-    private CacheConfigurationEnrichment cacheCfgEnrichment;
+    @Order(22)
+    CacheConfigurationEnrichment cacheCfgEnrichment;
+
+    /** Empty constructor for {@link CoreMessagesProvider}. */
+    public DynamicCacheChangeRequest() {
+        // No-op.
+    }
 
     /**
      * @param reqId Unique request ID.
@@ -114,7 +161,6 @@ public class DynamicCacheChangeRequest implements Serializable {
      */
     public DynamicCacheChangeRequest(UUID reqId, String cacheName, UUID initiatingNodeId) {
         assert reqId != null;
-        assert cacheName != null;
 
         this.reqId = reqId;
         this.cacheName = cacheName;
@@ -130,6 +176,18 @@ public class DynamicCacheChangeRequest implements Serializable {
         DynamicCacheChangeRequest req = new DynamicCacheChangeRequest(UUID.randomUUID(), cacheName, ctx.localNodeId());
 
         req.markResetLostPartitions();
+
+        return req;
+    }
+
+    /**
+     * @param ctx Context.
+     * @return Request to finalize partition update counters.
+     */
+    static DynamicCacheChangeRequest finalizePartitionCounters(GridKernalContext ctx) {
+        DynamicCacheChangeRequest req = new DynamicCacheChangeRequest(UUID.randomUUID(), null, ctx.localNodeId());
+
+        req.markFinalizePartitionCounters();
 
         return req;
     }
@@ -266,31 +324,31 @@ public class DynamicCacheChangeRequest implements Serializable {
     }
 
     /**
-     * @return {@code True} if this is a restart request.
+     * Set finalize partition update counters flag.
      */
-    public boolean restart() {
-        return restart;
+    public void markFinalizePartitionCounters() {
+        finalizePartitionCounters = true;
     }
 
     /**
-     * @param restart New restart flag.
+     * Finalize partition update counters flag.
      */
-    public void restart(boolean restart) {
-        this.restart = restart;
+    public boolean finalizePartitionCounters() {
+        return finalizePartitionCounters;
     }
 
     /**
-     * @return Id of restart to allow only initiator start the restarting cache.
+     * @return Request ID of the snapshot restore operation.
      */
-    public IgniteUuid restartId() {
-        return restartId;
+    public IgniteUuid snpRestoreId() {
+        return snpRestoreId;
     }
 
     /**
-     * @param restartId Id of cache restart requester.
+     * @param snpRestoreId Request ID of the snapshot restore operation.
      */
-    public void restartId(IgniteUuid restartId) {
-        this.restartId = restartId;
+    public void snpRestoreId(IgniteUuid snpRestoreId) {
+        this.snpRestoreId = snpRestoreId;
     }
 
     /**
@@ -298,13 +356,6 @@ public class DynamicCacheChangeRequest implements Serializable {
      */
     public String cacheName() {
         return cacheName;
-    }
-
-    /**
-     * @param cacheName Cache name.
-     */
-    public void cacheName(String cacheName) {
-        this.cacheName = cacheName;
     }
 
     /**
@@ -317,29 +368,32 @@ public class DynamicCacheChangeRequest implements Serializable {
     /**
      * @return Near cache configuration.
      */
-    public NearCacheConfiguration nearCacheConfiguration() {
+    public NearCacheConfiguration<?, ?> nearCacheConfiguration() {
         return nearCacheCfg;
     }
 
     /**
      * @param nearCacheCfg Near cache configuration.
      */
-    public void nearCacheConfiguration(NearCacheConfiguration nearCacheCfg) {
+    public void nearCacheConfiguration(NearCacheConfiguration<?, ?> nearCacheCfg) {
         this.nearCacheCfg = nearCacheCfg;
     }
 
     /**
      * @return Cache configuration.
      */
-    public CacheConfiguration startCacheConfiguration() {
+    public CacheConfiguration<?, ?> startCacheConfiguration() {
         return startCfg;
     }
 
     /**
      * @param startCfg Cache configuration.
      */
-    public void startCacheConfiguration(CacheConfiguration startCfg) {
+    public void startCacheConfiguration(CacheConfiguration<?, ?> startCfg) {
         this.startCfg = startCfg;
+
+        if (startCfg.getNearConfiguration() != null)
+            nearCacheCfg = startCfg.getNearConfiguration();
     }
 
     /**
@@ -401,20 +455,6 @@ public class DynamicCacheChangeRequest implements Serializable {
     }
 
     /**
-     * @param nodeId ID of node provided cache configuration in discovery data.
-     */
-    public void receivedFrom(UUID nodeId) {
-        rcvdFrom = nodeId;
-    }
-
-    /**
-     * @return ID of node provided cache configuration in discovery data.
-     */
-    @Nullable public UUID receivedFrom() {
-        return rcvdFrom;
-    }
-
-    /**
      * @return Dynamic schema.
      */
     public QuerySchema schema() {
@@ -443,20 +483,6 @@ public class DynamicCacheChangeRequest implements Serializable {
     }
 
     /**
-     * @return state of cache after start
-     */
-    public boolean disabledAfterStart() {
-        return disabledAfterStart;
-    }
-
-    /**
-     * @param disabledAfterStart state of cache after start
-     */
-    public void disabledAfterStart(boolean disabledAfterStart) {
-        this.disabledAfterStart = disabledAfterStart;
-    }
-
-    /**
      * @param encKey Encryption key.
      */
     public void encryptionKey(@Nullable byte[] encKey) {
@@ -468,6 +494,22 @@ public class DynamicCacheChangeRequest implements Serializable {
      */
     @Nullable public byte[] encryptionKey() {
         return encKey;
+    }
+
+    /**
+     * Sets encryption key id.
+     *
+     * @param encKeyId Encryption key id.
+     */
+    public void encryptionKeyId(int encKeyId) {
+        this.encKeyId = encKeyId;
+    }
+
+    /**
+     * @return Encryption key id.
+     */
+    @Nullable public int encryptionKeyId() {
+        return encKeyId;
     }
 
     /** @param masterKeyDigest Master key digest. */
@@ -502,7 +544,6 @@ public class DynamicCacheChangeRequest implements Serializable {
             ", clientStartOnly=" + clientStartOnly +
             ", stop=" + stop +
             ", destroy=" + destroy +
-            ", disabledAfterStart=" + disabledAfterStart +
             ']';
     }
 }

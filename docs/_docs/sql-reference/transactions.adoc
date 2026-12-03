@@ -14,56 +14,63 @@
 // limitations under the License.
 = Transactions
 
-IMPORTANT: Support for link:transactions/mvcc[SQL transactions] is currently in the beta stage. For production use, consider key-value transactions.
+This page describes SQL transaction commands supported by the Calcite-based SQL engine.
 
-Ignite supports the following statements that allow users to start, commit, or rollback a transaction.
+== SAVEPOINT
+
+Creates a named savepoint in the current transaction.
 
 [source,sql]
 ----
-BEGIN [TRANSACTION]
-
-COMMIT [TRANSACTION]
-
-ROLLBACK [TRANSACTION]
+SAVEPOINT savepointName
 ----
 
-- The `BEGIN` statement begins a new transaction.
-- `COMMIT` commits the current transaction.
-- `ROLLBACK` rolls back the current transaction.
+=== Parameters
 
-NOTE: DDL statements are not supported inside transactions.
+- `savepointName` - the name of the savepoint to create.
 
-== Description
+=== Description
 
-The `BEGIN`, `COMMIT` and `ROLLBACK` commands allow you to manage SQL Transactions. A transaction is a sequence of SQL operations that starts with the `BEGIN` statement and ends with the `COMMIT` statement. Either all of the operations in a transaction succeed or they all fail.
+`SAVEPOINT` can be used only inside a transaction.
 
-The `ROLLBACK [TRANSACTION]` statement undoes all updates made since the last time a `COMMIT` or `ROLLBACK` command was issued.
+The command records the current transaction state. Later, you can use `ROLLBACK TO SAVEPOINT` to roll back all transaction changes made after the savepoint was created.
+
+If a savepoint with the same name already exists, `SAVEPOINT` replaces it. The command does not roll back any transaction changes. It removes the previous savepoint with that name and makes the name refer to the current transaction state.
+
+== ROLLBACK TO SAVEPOINT
+
+Rolls back transaction changes to a previously created savepoint.
+
+[source,sql]
+----
+ROLLBACK TO SAVEPOINT savepointName
+----
+
+=== Parameters
+
+- `savepointName` - the name of the savepoint to roll back to.
+
+=== Description
+
+`ROLLBACK TO SAVEPOINT` can be used only inside a transaction.
+
+The command rolls back all transaction changes made after the specified savepoint was created. The transaction remains active and can be committed or rolled back later.
+
+When a transaction is rolled back to a savepoint, savepoints created after the target savepoint are released. The target savepoint remains available and can be used again.
+
+If the specified savepoint does not exist, the command fails.
 
 == Example
-Add a person and update the city population by 1 in a single transaction and commit it.
 
 [source,sql]
 ----
-BEGIN;
+INSERT INTO Person(id, name) VALUES (1, 'John');
 
-INSERT INTO Person (id, name, city_id) VALUES (1, 'John Doe', 3);
+SAVEPOINT before_update;
 
-UPDATE City SET population = population + 1 WHERE id = 3;
+UPDATE Person SET name = 'Jane' WHERE id = 1;
 
-COMMIT;
+ROLLBACK TO SAVEPOINT before_update;
 ----
 
-
-Add a person, update the city population and then roll back changes instead of committing them.
-
-[source,sql]
-----
-BEGIN;
-
-INSERT INTO Person (id, name, city_id) VALUES (1, 'John Doe', 3);
-
-UPDATE City SET population = population + 1 WHERE id = 3;
-
-ROLLBACK;
-----
-
+After `ROLLBACK TO SAVEPOINT before_update`, the `UPDATE` statement is rolled back, but the preceding `INSERT` statement remains part of the active transaction.

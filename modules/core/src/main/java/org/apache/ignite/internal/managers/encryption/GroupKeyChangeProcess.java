@@ -24,9 +24,7 @@ import java.util.Map;
 import java.util.UUID;
 import org.apache.ignite.IgniteException;
 import org.apache.ignite.internal.GridKernalContext;
-import org.apache.ignite.internal.IgniteFeatures;
 import org.apache.ignite.internal.IgniteInternalFuture;
-import org.apache.ignite.internal.managers.encryption.GridEncryptionManager.EmptyResult;
 import org.apache.ignite.internal.managers.encryption.GridEncryptionManager.KeyChangeFuture;
 import org.apache.ignite.internal.processors.cache.CacheGroupDescriptor;
 import org.apache.ignite.internal.processors.cache.DynamicCacheDescriptor;
@@ -39,11 +37,10 @@ import org.apache.ignite.internal.util.typedef.F;
 import org.apache.ignite.internal.util.typedef.T2;
 import org.apache.ignite.internal.util.typedef.internal.CU;
 import org.apache.ignite.internal.util.typedef.internal.S;
-import org.apache.ignite.internal.util.typedef.internal.U;
 import org.apache.ignite.lang.IgniteFuture;
 import org.apache.ignite.lang.IgniteFutureCancelledException;
+import org.apache.ignite.plugin.extensions.communication.Message;
 
-import static org.apache.ignite.internal.IgniteFeatures.CACHE_GROUP_KEY_CHANGE;
 import static org.apache.ignite.internal.util.distributed.DistributedProcess.DistributedProcessType.CACHE_GROUP_KEY_CHANGE_FINISH;
 import static org.apache.ignite.internal.util.distributed.DistributedProcess.DistributedProcessType.CACHE_GROUP_KEY_CHANGE_PREPARE;
 
@@ -56,10 +53,10 @@ class GroupKeyChangeProcess {
     private final GridKernalContext ctx;
 
     /** Cache group encyption key change prepare phase. */
-    private final DistributedProcess<ChangeCacheEncryptionRequest, EmptyResult> prepareGKChangeProc;
+    private final DistributedProcess<ChangeCacheEncryptionRequest, Message> prepareGKChangeProc;
 
     /** Cache group encyption key change perform phase. */
-    private final DistributedProcess<ChangeCacheEncryptionRequest, EmptyResult> performGKChangeProc;
+    private final DistributedProcess<ChangeCacheEncryptionRequest, Message> performGKChangeProc;
 
     /** Group encryption keys. */
     private final CacheGroupEncryptionKeys keys;
@@ -108,10 +105,7 @@ class GroupKeyChangeProcess {
      */
     public IgniteFuture<Void> start(Collection<String> cacheOrGrpNames) {
         if (ctx.clientNode())
-            throw new UnsupportedOperationException("Client and daemon nodes can not perform this operation.");
-
-        if (!IgniteFeatures.allNodesSupports(ctx.grid().cluster().nodes(), CACHE_GROUP_KEY_CHANGE))
-            throw new IllegalStateException("Not all nodes in the cluster support this operation.");
+            throw new UnsupportedOperationException("Client nodes can not perform this operation.");
 
         if (!ctx.state().clusterState().state().active())
             throw new IgniteException("Operation was rejected. The cluster is inactive.");
@@ -128,15 +122,15 @@ class GroupKeyChangeProcess {
 
         int n = 0;
 
-        for (String cacheOrGroupName : cacheOrGrpNames) {
-            CacheGroupDescriptor grpDesc = ctx.cache().cacheGroupDescriptor(CU.cacheId(cacheOrGroupName));
+        for (String cacheOrGrpName : cacheOrGrpNames) {
+            CacheGroupDescriptor grpDesc = ctx.cache().cacheGroupDescriptor(CU.cacheId(cacheOrGrpName));
 
             if (grpDesc == null) {
-                DynamicCacheDescriptor cacheDesc = ctx.cache().cacheDescriptor(cacheOrGroupName);
+                DynamicCacheDescriptor cacheDesc = ctx.cache().cacheDescriptor(cacheOrGrpName);
 
                 if (cacheDesc == null) {
                     throw new IgniteException("Cache group key change was rejected. " +
-                        "Cache or group \"" + cacheOrGroupName + "\" doesn't exists");
+                        "Cache or group \"" + cacheOrGrpName + "\" doesn't exists");
                 }
 
                 int grpId = cacheDesc.groupId();
@@ -145,19 +139,19 @@ class GroupKeyChangeProcess {
 
                 if (grpDesc.sharedGroup()) {
                     throw new IgniteException("Cache group key change was rejected. " +
-                        "Cache or group \"" + cacheOrGroupName + "\" is a part of group \"" +
+                        "Cache or group \"" + cacheOrGrpName + "\" is a part of group \"" +
                         grpDesc.groupName() + "\". Provide group name instead of cache name for shared groups.");
                 }
             }
 
             if (!grpDesc.config().isEncryptionEnabled()) {
                 throw new IgniteException("Cache group key change was rejected. " +
-                    "Cache or group \"" + cacheOrGroupName + "\" is not encrypted.");
+                    "Cache or group \"" + cacheOrGrpName + "\" is not encrypted.");
             }
 
             if (ctx.encryption().reencryptionInProgress(grpDesc.groupId())) {
                 throw new IgniteException("Cache group key change was rejected. " +
-                    "Cache group reencryption is in progress [grp=" + cacheOrGroupName + "]");
+                    "Cache group reencryption is in progress [grp=" + cacheOrGrpName + "]");
             }
 
             grpIds[n] = grpDesc.groupId();
@@ -188,7 +182,7 @@ class GroupKeyChangeProcess {
      * @param req Request.
      * @return Result future.
      */
-    private IgniteInternalFuture<EmptyResult> prepare(ChangeCacheEncryptionRequest req) {
+    private IgniteInternalFuture<Message> prepare(UUID ignored, ChangeCacheEncryptionRequest req) {
         if (ctx.clientNode())
             return new GridFinishedFuture<>();
 
@@ -256,7 +250,7 @@ class GroupKeyChangeProcess {
                     ctx.encryption().addGroupKey(req.groupIds()[i], grpKey);
                 }
 
-                return new GridFinishedFuture<>(new EmptyResult());
+                return new GridFinishedFuture<>();
             });
 
         }
@@ -273,15 +267,15 @@ class GroupKeyChangeProcess {
      * @param res Results.
      * @param err Errors.
      */
-    private void finishPrepare(UUID id, Map<UUID, EmptyResult> res, Map<UUID, Exception> err) {
+    private void finishPrepare(UUID id, Map<UUID, Message> res, Map<UUID, Throwable> err) {
         if (!err.isEmpty()) {
             if (req != null && req.requestId().equals(id))
                 req = null;
 
             completeFuture(id, err, fut);
         }
-        else if (U.isLocalNodeCoordinator(ctx.discovery()))
-            performGKChangeProc.start(id, req);
+        else
+            performGKChangeProc.startByCoordinator(id, req);
     }
 
     /**
@@ -290,7 +284,7 @@ class GroupKeyChangeProcess {
      * @param req Request.
      * @return Result future.
      */
-    private IgniteInternalFuture<EmptyResult> perform(ChangeCacheEncryptionRequest req) {
+    private IgniteInternalFuture<Message> perform(UUID ignored, ChangeCacheEncryptionRequest req) {
         if (this.req == null || !this.req.equals(req))
             return new GridFinishedFuture<>(new IgniteException("Unknown cache group key change was rejected."));
 
@@ -300,13 +294,15 @@ class GroupKeyChangeProcess {
 
             if (!ctx.clientNode())
                 ctx.encryption().changeCacheGroupKeyLocal(req.groupIds(), req.keyIds(), req.keys());
-        } catch (Exception e) {
+        }
+        catch (Exception e) {
             return new GridFinishedFuture<>(e);
-        } finally {
+        }
+        finally {
             this.req = null;
         }
 
-        return new GridFinishedFuture<>(new EmptyResult());
+        return new GridFinishedFuture<>();
     }
 
     /**
@@ -316,7 +312,7 @@ class GroupKeyChangeProcess {
      * @param res Results.
      * @param err Errors.
      */
-    private void finishPerform(UUID id, Map<UUID, EmptyResult> res, Map<UUID, Exception> err) {
+    private void finishPerform(UUID id, Map<UUID, Message> res, Map<UUID, Throwable> err) {
         completeFuture(id, err, fut);
     }
 
@@ -326,7 +322,7 @@ class GroupKeyChangeProcess {
      * @param fut Key change future.
      * @return {@code True} if future was completed by this call.
      */
-    private boolean completeFuture(UUID reqId, Map<UUID, Exception> err, GroupKeyChangeFuture fut) {
+    private boolean completeFuture(UUID reqId, Map<UUID, Throwable> err, GroupKeyChangeFuture fut) {
         boolean isInitiator = fut != null && fut.id().equals(reqId);
 
         if (!isInitiator || fut.isDone())

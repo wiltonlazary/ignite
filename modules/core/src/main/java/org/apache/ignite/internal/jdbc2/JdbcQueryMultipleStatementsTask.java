@@ -29,7 +29,7 @@ import org.apache.ignite.cache.query.QueryCursor;
 import org.apache.ignite.cache.query.SqlFieldsQuery;
 import org.apache.ignite.internal.GridKernalContext;
 import org.apache.ignite.internal.IgniteKernal;
-import org.apache.ignite.internal.processors.cache.QueryCursorImpl;
+import org.apache.ignite.internal.processors.cache.query.QueryCursorEx;
 import org.apache.ignite.internal.processors.cache.query.SqlFieldsQueryEx;
 import org.apache.ignite.internal.util.typedef.F;
 import org.apache.ignite.internal.util.typedef.internal.S;
@@ -78,9 +78,6 @@ class JdbcQueryMultipleStatementsTask implements IgniteCallable<List<JdbcStateme
     /** Enforce join order flag. */
     private final boolean enforceJoinOrder;
 
-    /** Lazy query execution flag. */
-    private final boolean lazy;
-
     /**
      * @param ignite Ignite.
      * @param schemaName Schema name.
@@ -92,12 +89,11 @@ class JdbcQueryMultipleStatementsTask implements IgniteCallable<List<JdbcStateme
      * @param locQry Local query flag.
      * @param collocatedQry Collocated query flag.
      * @param distributedJoins Distributed joins flag.
-     * @param enforceJoinOrder Enforce joins order falg.
-     * @param lazy Lazy query execution flag.
+     * @param enforceJoinOrder Enforce joins order flag.
      */
     public JdbcQueryMultipleStatementsTask(Ignite ignite, String schemaName, String sql, Boolean isQry, boolean loc,
         Object[] args, int fetchSize, boolean locQry, boolean collocatedQry, boolean distributedJoins,
-        boolean enforceJoinOrder, boolean lazy) {
+        boolean enforceJoinOrder) {
         this.ignite = ignite;
         this.args = args;
         this.schemaName = schemaName;
@@ -109,7 +105,6 @@ class JdbcQueryMultipleStatementsTask implements IgniteCallable<List<JdbcStateme
         this.collocatedQry = collocatedQry;
         this.distributedJoins = distributedJoins;
         this.enforceJoinOrder = enforceJoinOrder;
-        this.lazy = lazy;
     }
 
     /** {@inheritDoc} */
@@ -122,7 +117,6 @@ class JdbcQueryMultipleStatementsTask implements IgniteCallable<List<JdbcStateme
         qry.setCollocated(collocatedQry);
         qry.setDistributedJoins(distributedJoins);
         qry.setEnforceJoinOrder(enforceJoinOrder);
-        qry.setLazy(lazy);
         qry.setSchema(schemaName);
 
         if (!F.isEmpty(queryInitiatorId()))
@@ -142,7 +136,7 @@ class JdbcQueryMultipleStatementsTask implements IgniteCallable<List<JdbcStateme
                 throw new SQLException("COPY command is currently supported only in thin JDBC driver.");
             }
 
-            QueryCursorImpl<List<?>> cur = (QueryCursorImpl<List<?>>)cur0;
+            QueryCursorEx<List<?>> cur = (QueryCursorEx<List<?>>)cur0;
 
             long updCnt = -1;
 

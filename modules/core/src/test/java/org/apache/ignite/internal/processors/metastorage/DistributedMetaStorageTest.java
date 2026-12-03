@@ -17,9 +17,7 @@
 
 package org.apache.ignite.internal.processors.metastorage;
 
-import java.lang.reflect.Method;
-import java.util.Arrays;
-import java.util.Comparator;
+import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ThreadLocalRandom;
@@ -27,6 +25,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.ignite.IgniteCheckedException;
+import org.apache.ignite.cluster.ClusterState;
 import org.apache.ignite.configuration.DataRegionConfiguration;
 import org.apache.ignite.configuration.DataStorageConfiguration;
 import org.apache.ignite.configuration.IgniteConfiguration;
@@ -127,7 +126,7 @@ public class DistributedMetaStorageTest extends GridCommonAbstractTest {
     public void testSingleNode() throws Exception {
         IgniteEx ignite = startGrid(0);
 
-        ignite.cluster().active(true);
+        ignite.cluster().state(ClusterState.ACTIVE);
 
         DistributedMetaStorage metastorage = ignite.context().distributedMetastorage();
 
@@ -165,7 +164,7 @@ public class DistributedMetaStorageTest extends GridCommonAbstractTest {
         String clientName = "client0";
 
         String key = "key";
-        String value = "value";
+        String val = "value";
 
         GridTestUtils.runAsync(() -> startClientGrid(clientName));
 
@@ -192,7 +191,7 @@ public class DistributedMetaStorageTest extends GridCommonAbstractTest {
 
         GridTestUtils.assertThrows(null, new Callable<Object>() {
             @Override public Object call() throws Exception {
-                clDms.write(key, value);
+                clDms.write(key, val);
 
                 return null;
             }
@@ -208,7 +207,7 @@ public class DistributedMetaStorageTest extends GridCommonAbstractTest {
 
         startGrids(cnt);
 
-        grid(0).cluster().active(true);
+        grid(0).cluster().state(ClusterState.ACTIVE);
 
         for (int i = 0; i < cnt; i++) {
             String key = UUID.randomUUID().toString();
@@ -234,7 +233,7 @@ public class DistributedMetaStorageTest extends GridCommonAbstractTest {
 
         startGrids(cnt);
 
-        grid(0).cluster().active(true);
+        grid(0).cluster().state(ClusterState.ACTIVE);
 
         AtomicInteger predCntr = new AtomicInteger();
 
@@ -267,7 +266,7 @@ public class DistributedMetaStorageTest extends GridCommonAbstractTest {
 
         startGrids(cnt);
 
-        grid(0).cluster().active(true);
+        grid(0).cluster().state(ClusterState.ACTIVE);
 
         metastorage(0).write("key", "value");
 
@@ -300,7 +299,7 @@ public class DistributedMetaStorageTest extends GridCommonAbstractTest {
     public void testCas() throws Exception {
         startGrids(2);
 
-        grid(0).cluster().active(true);
+        grid(0).cluster().state(ClusterState.ACTIVE);
 
         assertFalse(metastorage(0).compareAndSet("key", "expVal", "newVal"));
 
@@ -338,7 +337,7 @@ public class DistributedMetaStorageTest extends GridCommonAbstractTest {
     public void testJoinCleanNode() throws Exception {
         IgniteEx ignite = startGrid(0);
 
-        ignite.cluster().active(true);
+        ignite.cluster().state(ClusterState.ACTIVE);
 
         ignite.context().distributedMetastorage().write("key", "value");
 
@@ -357,7 +356,7 @@ public class DistributedMetaStorageTest extends GridCommonAbstractTest {
     public void testJoinCleanNodeFullData() throws Exception {
         IgniteEx ignite = startGrid(0);
 
-        ignite.cluster().active(true);
+        ignite.cluster().state(ClusterState.ACTIVE);
 
         ignite.context().distributedMetastorage().write("key1", "value1");
 
@@ -380,17 +379,17 @@ public class DistributedMetaStorageTest extends GridCommonAbstractTest {
     public void testDeactivateActivate() throws Exception {
         startGrid(0);
 
-        grid(0).cluster().active(true);
+        grid(0).cluster().state(ClusterState.ACTIVE);
 
         metastorage(0).write("key1", "value1");
 
         metastorage(0).write("key2", "value2");
 
-        grid(0).cluster().active(false);
+        grid(0).cluster().state(ClusterState.INACTIVE);
 
         startGrid(1);
 
-        grid(0).cluster().active(true);
+        grid(0).cluster().state(ClusterState.ACTIVE);
 
         assertEquals("value1", metastorage(0).read("key1"));
 
@@ -406,7 +405,7 @@ public class DistributedMetaStorageTest extends GridCommonAbstractTest {
     public void testOptimizedWriteTwice() throws Exception {
         IgniteEx igniteEx = startGrid(0);
 
-        igniteEx.cluster().active(true);
+        igniteEx.cluster().state(ClusterState.ACTIVE);
 
         metastorage(0).write("key1", "value1");
 
@@ -426,7 +425,7 @@ public class DistributedMetaStorageTest extends GridCommonAbstractTest {
     public void testClient() throws Exception {
         IgniteEx igniteEx = startGrid(0);
 
-        igniteEx.cluster().active(true);
+        igniteEx.cluster().state(ClusterState.ACTIVE);
 
         metastorage(0).write("key0", "value0");
 
@@ -454,7 +453,7 @@ public class DistributedMetaStorageTest extends GridCommonAbstractTest {
     public void testClientReconnect() throws Exception {
         IgniteEx igniteEx = startGrid(0);
 
-        igniteEx.cluster().active(true);
+        igniteEx.cluster().state(ClusterState.ACTIVE);
 
         startClientGrid(1);
 
@@ -466,7 +465,7 @@ public class DistributedMetaStorageTest extends GridCommonAbstractTest {
 
         stopGrid(2);
 
-        startGrid(2).cluster().active(true);
+        startGrid(2).cluster().state(ClusterState.ACTIVE);
 
         metastorage(2).write("key1", "value1");
 
@@ -495,7 +494,7 @@ public class DistributedMetaStorageTest extends GridCommonAbstractTest {
 
         startGridsMultiThreaded(cnt);
 
-        grid(0).cluster().active(true);
+        grid(0).cluster().state(ClusterState.ACTIVE);
 
         stopGrid(0);
 
@@ -560,9 +559,9 @@ public class DistributedMetaStorageTest extends GridCommonAbstractTest {
      * Assert that two nodes have the same internal state in {@link DistributedMetaStorage}.
      */
     protected void assertDistributedMetastoragesAreEqual(IgniteEx ignite1, IgniteEx ignite2) throws Exception {
-        DistributedMetaStorage distributedMetastorage1 = ignite1.context().distributedMetastorage();
+        DistributedMetaStorageImpl distributedMetastorage1 = (DistributedMetaStorageImpl)ignite1.context().distributedMetastorage();
 
-        DistributedMetaStorage distributedMetastorage2 = ignite2.context().distributedMetastorage();
+        DistributedMetaStorageImpl distributedMetastorage2 = (DistributedMetaStorageImpl)ignite2.context().distributedMetastorage();
 
         Object ver1 = U.field(distributedMetastorage1, "ver");
 
@@ -576,17 +575,15 @@ public class DistributedMetaStorageTest extends GridCommonAbstractTest {
 
         assertEquals(histCache1, histCache2);
 
-        Method fullDataMtd = U.findNonPublicMethod(DistributedMetaStorageImpl.class, "localFullData");
+        var fullData1 = distributedMetastorage1.localFullData();
 
-        Object[] fullData1 = (Object[])fullDataMtd.invoke(distributedMetastorage1);
+        var fullData2 = distributedMetastorage2.localFullData();
 
-        Object[] fullData2 = (Object[])fullDataMtd.invoke(distributedMetastorage2);
-
-        assertEqualsCollections(Arrays.asList(fullData1), Arrays.asList(fullData2));
+        assertEqualsMaps(fullData1, fullData2);
 
         // Also check that arrays are sorted.
-        Arrays.sort(fullData1, Comparator.comparing(o -> U.field(o, "key")));
+        fullData1 = new TreeMap<>(fullData1);
 
-        assertEqualsCollections(Arrays.asList(fullData1), Arrays.asList(fullData2));
+        assertEqualsMaps(fullData1, fullData2);
     }
 }

@@ -99,7 +99,7 @@ public class LazyOnDmlTest extends AbstractIndexingCommonTest {
         GridQueryProcessor.idxCls = CheckLazyIndexing.class;
 
         startGrids(3);
-   }
+    }
 
     /** {@inheritDoc} */
     @Override protected void afterTestsStopped() throws Exception {
@@ -185,7 +185,7 @@ public class LazyOnDmlTest extends AbstractIndexingCommonTest {
     /**
      */
     public void checkUpdateNotLazy(String sql) throws Exception {
-        try (AutoCloseable checker = CheckLazyIndexing.checkLazy(atomicityMode == CacheAtomicityMode.TRANSACTIONAL_SNAPSHOT)) {
+        try (AutoCloseable checker = CheckLazyIndexing.checkLazy(false)) {
             List<List<?>> res = sql(sql).getAll();
 
             // Check that all rows updates only ones.
@@ -282,7 +282,6 @@ public class LazyOnDmlTest extends AbstractIndexingCommonTest {
      */
     private FieldsQueryCursor<List<?>> sql(IgniteEx ign, String sql, Object... args) {
         return ign.context().query().querySqlFields(new SqlFieldsQuery(sql)
-            .setLazy(true)
             .setSchema("TEST")
             .setPageSize(1)
             .setArgs(args), false);
@@ -298,7 +297,7 @@ public class LazyOnDmlTest extends AbstractIndexingCommonTest {
 
         /** {@inheritDoc} */
         @Override public ResultSet executeSqlQueryWithTimer(PreparedStatement stmt, H2PooledConnection conn, String sql,
-            int timeoutMillis, @Nullable GridQueryCancel cancel, Boolean dataPageScanEnabled,
+            int timeoutMillis, @Nullable GridQueryCancel cancel,
             H2QueryInfo qryInfo) throws IgniteCheckedException {
             if (expectedLazy != null) {
                 assertEquals(
@@ -310,7 +309,7 @@ public class LazyOnDmlTest extends AbstractIndexingCommonTest {
 
             qryCnt++;
 
-            return super.executeSqlQueryWithTimer(stmt, conn, sql, timeoutMillis, cancel, dataPageScanEnabled, qryInfo);
+            return super.executeSqlQueryWithTimer(stmt, conn, sql, timeoutMillis, cancel, qryInfo);
         }
 
         /** */

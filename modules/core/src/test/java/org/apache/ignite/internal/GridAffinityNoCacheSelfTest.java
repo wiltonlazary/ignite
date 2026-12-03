@@ -25,12 +25,9 @@ import org.apache.ignite.IgniteException;
 import org.apache.ignite.cache.affinity.Affinity;
 import org.apache.ignite.cluster.ClusterNode;
 import org.apache.ignite.internal.processors.cache.CacheObject;
-import org.apache.ignite.internal.processors.cache.CacheObjectContext;
 import org.apache.ignite.internal.processors.cache.CacheObjectValueContext;
 import org.apache.ignite.internal.processors.cache.affinity.GridCacheAffinityImpl;
 import org.apache.ignite.internal.util.typedef.internal.A;
-import org.apache.ignite.plugin.extensions.communication.MessageReader;
-import org.apache.ignite.plugin.extensions.communication.MessageWriter;
 import org.apache.ignite.testframework.GridTestUtils;
 import org.apache.ignite.testframework.junits.common.GridCommonAbstractTest;
 import org.jetbrains.annotations.Nullable;
@@ -72,13 +69,13 @@ public class GridAffinityNoCacheSelfTest extends GridCommonAbstractTest {
     private void checkAffinityProxyNoCache(Object key) {
         IgniteEx ignite = grid(0);
 
-        final Affinity<Object> affinity = ignite.affinity("noCache");
+        final Affinity<Object> aff = ignite.affinity("noCache");
 
-        assertFalse("Affinity proxy instance expected", affinity instanceof GridCacheAffinityImpl);
+        assertFalse("Affinity proxy instance expected", aff instanceof GridCacheAffinityImpl);
 
         final ClusterNode n = ignite.cluster().localNode();
 
-        assertAffinityMethodsException(affinity, key, n);
+        assertAffinityMethodsException(aff, key, n);
     }
 
     /**
@@ -109,9 +106,9 @@ public class GridAffinityNoCacheSelfTest extends GridCommonAbstractTest {
 
         awaitPartitionMapExchange();
 
-        Affinity<Object> affinity = grid.affinity(cacheName);
+        Affinity<Object> aff = grid.affinity(cacheName);
 
-        assertTrue(affinity instanceof GridCacheAffinityImpl);
+        assertTrue(aff instanceof GridCacheAffinityImpl);
 
         final ClusterNode n = grid.cluster().localNode();
 
@@ -261,7 +258,7 @@ public class GridAffinityNoCacheSelfTest extends GridCommonAbstractTest {
         }
 
         /** {@inheritDoc} */
-        @Override public int valueBytesLength(CacheObjectContext ctx) throws IgniteCheckedException {
+        @Override public int valueBytesLength(CacheObjectValueContext ctx) throws IgniteCheckedException {
             return 0;
         }
 
@@ -282,43 +279,18 @@ public class GridAffinityNoCacheSelfTest extends GridCommonAbstractTest {
         }
 
         /** {@inheritDoc} */
-        @Override public CacheObject prepareForCache(CacheObjectContext ctx) {
+        @Override public CacheObject prepareForCache(CacheObjectValueContext ctx) {
             throw new UnsupportedOperationException();
         }
 
         /** {@inheritDoc} */
-        @Override public void finishUnmarshal(CacheObjectValueContext ctx, ClassLoader ldr)
+        @Override public void unmarshal(CacheObjectValueContext ctx, ClassLoader ldr)
             throws IgniteCheckedException {
             throw new UnsupportedOperationException();
         }
 
         /** {@inheritDoc} */
-        @Override public void prepareMarshal(CacheObjectValueContext ctx) throws IgniteCheckedException {
-            throw new UnsupportedOperationException();
-        }
-
-        /** {@inheritDoc} */
-        @Override public boolean writeTo(ByteBuffer buf, MessageWriter writer) {
-            throw new UnsupportedOperationException();
-        }
-
-        /** {@inheritDoc} */
-        @Override public boolean readFrom(ByteBuffer buf, MessageReader reader) {
-            throw new UnsupportedOperationException();
-        }
-
-        /** {@inheritDoc} */
-        @Override public void onAckReceived() {
-            // No-op.
-        }
-
-        /** {@inheritDoc} */
-        @Override public short directType() {
-            throw new UnsupportedOperationException();
-        }
-
-        /** {@inheritDoc} */
-        @Override public byte fieldsCount() {
+        @Override public void marshal(CacheObjectValueContext ctx) throws IgniteCheckedException {
             throw new UnsupportedOperationException();
         }
     }

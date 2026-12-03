@@ -20,7 +20,7 @@ package org.apache.ignite.spi.communication.tcp;
 import java.io.InputStream;
 import java.net.Socket;
 import org.apache.ignite.configuration.IgniteConfiguration;
-import org.apache.ignite.internal.IgniteFeatures;
+import org.apache.ignite.internal.CoreMessagesProvider;
 import org.apache.ignite.internal.IgniteInterruptedCheckedException;
 import org.apache.ignite.testframework.GridTestUtils;
 import org.apache.ignite.testframework.ListeningTestLogger;
@@ -30,12 +30,10 @@ import org.apache.ignite.testframework.junits.common.GridCommonAbstractTest;
 import org.junit.Assert;
 import org.junit.Test;
 
-import static org.apache.ignite.spi.communication.tcp.TcpCommunicationSpi.NODE_ID_MSG_TYPE;
-import static org.apache.ignite.spi.communication.tcp.TcpCommunicationSpi.makeMessageType;
+import static org.apache.ignite.internal.util.CommonUtils.makeMessageType;
 
 /**
- * This test check that client sends only Node ID message type on connect. There is a gap when {@link
- * IgniteFeatures#allNodesSupports} isn't consistent, because the list of nodes is empty.
+ * This test check that client sends only Node ID message type on connect.
  */
 public class GridTcpCommunicationSpiSkipWaitHandshakeOnClientTest extends GridCommonAbstractTest {
     /** Tcp communication start message. */
@@ -51,7 +49,7 @@ public class GridTcpCommunicationSpiSkipWaitHandshakeOnClientTest extends GridCo
     private static final int MESSAGE_TYPE_BYTES = 2;
 
     /** Test logger. */
-    private final ListeningTestLogger log = new ListeningTestLogger(false, GridAbstractTest.log);
+    private final ListeningTestLogger log = new ListeningTestLogger(GridAbstractTest.log);
 
     /** Fetched tcp port. */
     private volatile int fetchedTcpPort = -1;
@@ -85,7 +83,7 @@ public class GridTcpCommunicationSpiSkipWaitHandshakeOnClientTest extends GridCo
                 short respMsgType = makeMessageType(b[0], b[1]);
 
                 // Client can't give HANDSHAKE_WAIT_MSG_TYPE.
-                Assert.assertEquals(NODE_ID_MSG_TYPE, respMsgType);
+                Assert.assertEquals(CoreMessagesProvider.NODE_ID_MSG_TYPE, respMsgType);
             }
         }
 

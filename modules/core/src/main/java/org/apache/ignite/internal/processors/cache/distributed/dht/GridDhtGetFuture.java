@@ -29,7 +29,6 @@ import org.apache.ignite.IgniteCheckedException;
 import org.apache.ignite.IgniteLogger;
 import org.apache.ignite.internal.IgniteInternalFuture;
 import org.apache.ignite.internal.processors.affinity.AffinityTopologyVersion;
-import org.apache.ignite.internal.processors.cache.CacheObject;
 import org.apache.ignite.internal.processors.cache.EntryGetResult;
 import org.apache.ignite.internal.processors.cache.GridCacheContext;
 import org.apache.ignite.internal.processors.cache.GridCacheEntryInfo;
@@ -39,8 +38,6 @@ import org.apache.ignite.internal.processors.cache.KeyCacheObject;
 import org.apache.ignite.internal.processors.cache.ReaderArguments;
 import org.apache.ignite.internal.processors.cache.distributed.dht.topology.GridDhtInvalidPartitionException;
 import org.apache.ignite.internal.processors.cache.distributed.dht.topology.GridDhtLocalPartition;
-import org.apache.ignite.internal.processors.cache.mvcc.MvccSnapshot;
-import org.apache.ignite.internal.processors.cache.version.GridCacheVersion;
 import org.apache.ignite.internal.util.future.GridCompoundFuture;
 import org.apache.ignite.internal.util.future.GridCompoundIdentityFuture;
 import org.apache.ignite.internal.util.future.GridEmbeddedFuture;
@@ -51,7 +48,6 @@ import org.apache.ignite.internal.util.typedef.CI1;
 import org.apache.ignite.internal.util.typedef.F;
 import org.apache.ignite.internal.util.typedef.internal.CU;
 import org.apache.ignite.internal.util.typedef.internal.U;
-import org.apache.ignite.lang.IgniteUuid;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
@@ -90,12 +86,6 @@ public final class GridDhtGetFuture<K, V> extends GridCompoundIdentityFuture<Col
     /** Reserved partitions. */
     private int[] parts;
 
-    /** Future ID. */
-    private IgniteUuid futId;
-
-    /** Version. */
-    private GridCacheVersion ver;
-
     /** Topology version .*/
     private AffinityTopologyVersion topVer;
 
@@ -120,9 +110,6 @@ public final class GridDhtGetFuture<K, V> extends GridCompoundIdentityFuture<Col
     /** Transaction label. */
     private final String txLbl;
 
-    /** */
-    private final MvccSnapshot mvccSnapshot;
-
     /**
      * @param cctx Context.
      * @param msgId Message ID.
@@ -134,7 +121,6 @@ public final class GridDhtGetFuture<K, V> extends GridCompoundIdentityFuture<Col
      * @param expiryPlc Expiry policy.
      * @param skipVals Skip values flag.
      * @param txLbl Transaction label.
-     * @param mvccSnapshot MVCC snapshot.
      */
     public GridDhtGetFuture(
         GridCacheContext<K, V> cctx,
@@ -148,8 +134,7 @@ public final class GridDhtGetFuture<K, V> extends GridCompoundIdentityFuture<Col
         boolean skipVals,
         boolean recovery,
         boolean addReaders,
-        @Nullable String txLbl,
-        MvccSnapshot mvccSnapshot
+        @Nullable String txLbl
     ) {
         super(CU.<GridCacheEntryInfo>collectionsReducer(keys.size()));
 
@@ -168,11 +153,6 @@ public final class GridDhtGetFuture<K, V> extends GridCompoundIdentityFuture<Col
         this.recovery = recovery;
         this.addReaders = addReaders;
         this.txLbl = txLbl;
-        this.mvccSnapshot = mvccSnapshot;
-
-        futId = IgniteUuid.randomUuid();
-
-        ver = cctx.cache().nextVersion();
 
         if (log == null)
             log = U.logger(cctx.kernalContext(), logRef, GridDhtGetFuture.class);
@@ -184,8 +164,6 @@ public final class GridDhtGetFuture<K, V> extends GridCompoundIdentityFuture<Col
     void init() {
         // TODO get rid of force keys request https://issues.apache.org/jira/browse/IGNITE-10251
         GridDhtFuture<Object> fut = cctx.group().preloader().request(cctx, keys.keySet(), topVer);
-
-        assert !cctx.mvccEnabled() || fut == null; // Should not happen with MVCC enabled.
 
         if (fut != null) {
             if (!F.isEmpty(fut.invalidPartitions())) {
@@ -225,20 +203,6 @@ public final class GridDhtGetFuture<K, V> extends GridCompoundIdentityFuture<Col
     /** {@inheritDoc} */
     @Override public Collection<Integer> invalidPartitions() {
         return retries == null ? Collections.<Integer>emptyList() : retries;
-    }
-
-    /**
-     * @return Future ID.
-     */
-    public IgniteUuid futureId() {
-        return futId;
-    }
-
-    /**
-     * @return Future version.
-     */
-    public GridCacheVersion version() {
-        return ver;
     }
 
     /** {@inheritDoc} */
@@ -312,18 +276,6 @@ public final class GridDhtGetFuture<K, V> extends GridCompoundIdentityFuture<Col
     private boolean map(KeyCacheObject key, boolean forceKeys) {
         try {
             int keyPart = cctx.affinity().partition(key);
-
-            if (cctx.mvccEnabled()) {
-                boolean noOwners = cctx.topology().owners(keyPart, topVer).isEmpty();
-
-                // Force key request is disabled for MVCC. So if there are no partition owners for the given key
-                // (we have a not strict partition loss policy if we've got here) we need to set flag forceKeys to true
-                // to avoid useless remapping to other non-owning partitions. For non-mvcc caches the force key request
-                // is also useless in the such situations, so the same flow is here: allegedly we've made a force key
-                // request with no results and therefore forceKeys flag may be set to true here.
-                if (noOwners)
-                    forceKeys = true;
-            }
 
             GridDhtLocalPartition part = topVer.topologyVersion() > 0 ?
                 cache().topology().localPartition(keyPart, topVer, true) :
@@ -455,8 +407,7 @@ public final class GridDhtGetFuture<K, V> extends GridCompoundIdentityFuture<Col
                 expiryPlc,
                 skipVals,
                 recovery,
-                txLbl,
-                mvccSnapshot);
+                txLbl);
         }
         else {
             final ReaderArguments args = readerArgs;
@@ -479,8 +430,7 @@ public final class GridDhtGetFuture<K, V> extends GridCompoundIdentityFuture<Col
                             expiryPlc,
                             skipVals,
                             recovery,
-                            txLbl,
-                            mvccSnapshot);
+                            txLbl);
                     }
                 }
             );
@@ -520,19 +470,22 @@ public final class GridDhtGetFuture<K, V> extends GridCompoundIdentityFuture<Col
 
         Collection<GridCacheEntryInfo> infos = new ArrayList<>(map.size());
 
+        long curTime = U.currentTimeMillis();
+
         for (Map.Entry<KeyCacheObject, EntryGetResult> entry : map.entrySet()) {
             EntryGetResult val = entry.getValue();
 
             assert val != null;
 
-            GridCacheEntryInfo info = new GridCacheEntryInfo();
-
-            info.cacheId(cctx.cacheId());
-            info.key(entry.getKey());
-            info.value(skipVals ? null : (CacheObject)val.value());
-            info.version(val.version());
-            info.expireTime(val.expireTime());
-            info.ttl(val.ttl());
+            GridCacheEntryInfo info = new GridCacheEntryInfo(
+                cctx.cacheId(),
+                entry.getKey(),
+                skipVals ? null : val.value(),
+                val.version(),
+                curTime,
+                val.expireTime(),
+                val.ttl()
+            );
 
             infos.add(info);
         }

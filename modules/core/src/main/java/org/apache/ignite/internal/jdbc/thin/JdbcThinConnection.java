@@ -48,11 +48,11 @@ import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Properties;
 import java.util.Random;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.ExecutionException;
@@ -76,13 +76,16 @@ import org.apache.ignite.client.ClientException;
 import org.apache.ignite.configuration.BinaryConfiguration;
 import org.apache.ignite.configuration.IgniteConfiguration;
 import org.apache.ignite.internal.MarshallerPlatformIds;
-import org.apache.ignite.internal.binary.BinaryCachingMetadataHandler;
 import org.apache.ignite.internal.binary.BinaryContext;
 import org.apache.ignite.internal.binary.BinaryMarshaller;
 import org.apache.ignite.internal.binary.BinaryMetadata;
 import org.apache.ignite.internal.binary.BinaryMetadataHandler;
 import org.apache.ignite.internal.binary.BinaryTypeImpl;
+import org.apache.ignite.internal.binary.BinaryUtils;
+import org.apache.ignite.internal.jdbc2.JdbcBlob;
+import org.apache.ignite.internal.jdbc2.JdbcClob;
 import org.apache.ignite.internal.jdbc2.JdbcUtils;
+import org.apache.ignite.internal.marshaller.ClassLoaderUtils;
 import org.apache.ignite.internal.processors.affinity.AffinityTopologyVersion;
 import org.apache.ignite.internal.processors.cache.GridCacheUtils;
 import org.apache.ignite.internal.processors.cache.query.IgniteQueryErrorCode;
@@ -97,6 +100,7 @@ import org.apache.ignite.internal.processors.odbc.jdbc.JdbcBinaryTypePutRequest;
 import org.apache.ignite.internal.processors.odbc.jdbc.JdbcBulkLoadBatchRequest;
 import org.apache.ignite.internal.processors.odbc.jdbc.JdbcCachePartitionsRequest;
 import org.apache.ignite.internal.processors.odbc.jdbc.JdbcCachePartitionsResult;
+import org.apache.ignite.internal.processors.odbc.jdbc.JdbcClientInfoAwareRequest;
 import org.apache.ignite.internal.processors.odbc.jdbc.JdbcOrderedBatchExecuteRequest;
 import org.apache.ignite.internal.processors.odbc.jdbc.JdbcOrderedBatchExecuteResult;
 import org.apache.ignite.internal.processors.odbc.jdbc.JdbcQuery;
@@ -107,22 +111,27 @@ import org.apache.ignite.internal.processors.odbc.jdbc.JdbcRequest;
 import org.apache.ignite.internal.processors.odbc.jdbc.JdbcResponse;
 import org.apache.ignite.internal.processors.odbc.jdbc.JdbcResult;
 import org.apache.ignite.internal.processors.odbc.jdbc.JdbcResultWithIo;
+import org.apache.ignite.internal.processors.odbc.jdbc.JdbcSetTxParametersRequest;
 import org.apache.ignite.internal.processors.odbc.jdbc.JdbcStatementType;
+import org.apache.ignite.internal.processors.odbc.jdbc.JdbcTxEndRequest;
+import org.apache.ignite.internal.processors.odbc.jdbc.JdbcTxSavepointRequest;
+import org.apache.ignite.internal.processors.odbc.jdbc.JdbcTxSavepointResult;
 import org.apache.ignite.internal.processors.odbc.jdbc.JdbcUpdateBinarySchemaResult;
 import org.apache.ignite.internal.sql.command.SqlCommand;
 import org.apache.ignite.internal.sql.command.SqlSetStreamingCommand;
 import org.apache.ignite.internal.sql.optimizer.affinity.PartitionClientContext;
 import org.apache.ignite.internal.sql.optimizer.affinity.PartitionResult;
+import org.apache.ignite.internal.thread.IgniteThreadFactory;
+import org.apache.ignite.internal.thread.context.concurrent.IgniteCompletableFuture;
 import org.apache.ignite.internal.util.HostAndPortRange;
 import org.apache.ignite.internal.util.future.GridFutureAdapter;
-import org.apache.ignite.internal.util.typedef.F;
 import org.apache.ignite.internal.util.typedef.internal.U;
-import org.apache.ignite.lang.IgnitePredicate;
 import org.apache.ignite.lang.IgniteProductVersion;
 import org.apache.ignite.logger.NullLogger;
 import org.apache.ignite.marshaller.MarshallerContext;
+import org.apache.ignite.marshaller.Marshallers;
 import org.apache.ignite.marshaller.jdk.JdkMarshaller;
-import org.apache.ignite.thread.IgniteThreadFactory;
+import org.apache.ignite.transactions.TransactionIsolation;
 import org.jetbrains.annotations.Nullable;
 
 import static java.sql.ResultSet.CLOSE_CURSORS_AT_COMMIT;
@@ -132,6 +141,7 @@ import static java.sql.ResultSet.TYPE_FORWARD_ONLY;
 import static org.apache.ignite.internal.processors.odbc.SqlStateCode.CLIENT_CONNECTION_FAILED;
 import static org.apache.ignite.internal.processors.odbc.SqlStateCode.CONNECTION_CLOSED;
 import static org.apache.ignite.internal.processors.odbc.SqlStateCode.CONNECTION_FAILURE;
+import static org.apache.ignite.internal.processors.odbc.SqlStateCode.DATA_EXCEPTION;
 import static org.apache.ignite.internal.processors.odbc.SqlStateCode.INTERNAL_ERROR;
 import static org.apache.ignite.marshaller.MarshallerUtils.processSystemClasses;
 
@@ -143,6 +153,9 @@ import static org.apache.ignite.marshaller.MarshallerUtils.processSystemClasses;
 public class JdbcThinConnection implements Connection {
     /** Logger. */
     private static final Logger LOG = Logger.getLogger(JdbcThinConnection.class.getName());
+
+    /** */
+    private static final String HOLDABILITY_ERR_MSG = "Invalid holdability (can't hold cursor over commit).";
 
     /** Request timeout period. */
     private static final int REQUEST_TIMEOUT_PERIOD = 1_000;
@@ -159,6 +172,9 @@ public class JdbcThinConnection implements Connection {
     /** Zero timeout as query timeout means no timeout. */
     static final int NO_TIMEOUT = 0;
 
+    /** No transaction id. */
+    public static final int NONE_TX = 0;
+
     /** Index generator. */
     private static final AtomicLong IDX_GEN = new AtomicLong();
 
@@ -167,6 +183,12 @@ public class JdbcThinConnection implements Connection {
 
     /** No retries. */
     public static final int NO_RETRIES = 0;
+
+    /** Savepoint name generator. */
+    private static final AtomicLong SAVEPOINT_ID_GEN = new AtomicLong();
+
+    /** Default isolation level. */
+    public static final int DFLT_ISOLATION = TRANSACTION_READ_COMMITTED;
 
     /** Partition awareness enabled flag. */
     private final boolean partitionAwareness;
@@ -225,8 +247,11 @@ public class JdbcThinConnection implements Connection {
     /** Mutex. */
     private final Object mux = new Object();
 
-    /** Ignite endpoint to use within transactional context. */
-    private volatile JdbcThinTcpIo txIo;
+    /** Transactional context. */
+    private TxContext txCtx;
+
+    /** */
+    boolean isTxAwareQueriesSupported;
 
     /** Random generator. */
     private static final Random RND = new Random(System.currentTimeMillis());
@@ -258,6 +283,9 @@ public class JdbcThinConnection implements Connection {
     /** Marshaller context. */
     private final JdbcMarshallerContext marshCtx;
 
+    /** Client info. */
+    private @Nullable Map<String, String> clientInfo;
+
     /**
      * Creates new connection.
      *
@@ -270,13 +298,11 @@ public class JdbcThinConnection implements Connection {
         metaHnd = new JdbcBinaryMetadataHandler();
         marshCtx = new JdbcMarshallerContext();
         ctx = createBinaryCtx(metaHnd, marshCtx);
-        holdability = HOLD_CURSORS_OVER_COMMIT;
         autoCommit = true;
-        txIsolation = Connection.TRANSACTION_NONE;
         netTimeout = connProps.getConnectionTimeout();
         qryTimeout = connProps.getQueryTimeout();
         maintenanceExecutor = Executors.newScheduledThreadPool(2,
-            new IgniteThreadFactory(ctx.configuration().getIgniteInstanceName(), "jdbc-maintenance"));
+            new IgniteThreadFactory(ctx.igniteInstanceName(), "jdbc-maintenance"));
 
         schema = JdbcUtils.normalizeSchema(connProps.getSchema());
 
@@ -293,6 +319,17 @@ public class JdbcThinConnection implements Connection {
 
             baseEndpointVer = null;
         }
+
+        holdability = isTxAwareQueriesSupported ? CLOSE_CURSORS_AT_COMMIT : HOLD_CURSORS_OVER_COMMIT;
+        txIsolation = defaultTransactionIsolation();
+
+        if (connProps.isLocal()) {
+            if (connProps.getAddresses().length != 1
+                || connProps.getAddresses()[0].portFrom() != connProps.getAddresses()[0].portTo()) {
+                LOG.warning("Local flag is supposed to be used only when exactly one address is specified, " +
+                    "otherwise the local query may be executed on an unexpected node");
+            }
+        }
     }
 
     /** Create new binary context. */
@@ -300,11 +337,12 @@ public class JdbcThinConnection implements Connection {
         BinaryMarshaller marsh = new BinaryMarshaller();
         marsh.setContext(marshCtx);
 
-        BinaryConfiguration binCfg = new BinaryConfiguration().setCompactFooter(true);
-        
-        BinaryContext ctx = new BinaryContext(metaHnd, new IgniteConfiguration(), new NullLogger());
-
-        ctx.configure(marsh, binCfg);
+        BinaryContext ctx = U.binaryContext(
+            metaHnd,
+            marsh,
+            new IgniteConfiguration().setBinaryConfiguration(new BinaryConfiguration().setCompactFooter(true)),
+            NullLogger.INSTANCE
+        );
 
         ctx.registerUserTypesSchema();
 
@@ -335,6 +373,72 @@ public class JdbcThinConnection implements Connection {
         return streamState != null;
     }
 
+    /** @return {@code True} if transactions supported by the server, {@code false} otherwise. */
+    boolean txSupportedByServer() {
+        return isTxAwareQueriesSupported;
+    }
+
+    /** @return {@code True} if savepoints supported by the server, {@code false} otherwise. */
+    boolean savepointsSupportedByServer() {
+        return defaultIo().isSavepointsSupported();
+    }
+
+    /** @return {@code True} if certain isolation level supported by the server, {@code false} otherwise. */
+    boolean isolationLevelSupported(int level) throws SQLException {
+        if (level == TRANSACTION_NONE)
+            return true;
+
+        if (level == TRANSACTION_READ_UNCOMMITTED)
+            return false;
+
+        return defaultIo().isIsolationLevelSupported(isolation(level));
+    }
+
+    /** @return Default isolation level. */
+    int defaultTransactionIsolation() {
+        return isTxAwareQueriesSupported ? DFLT_ISOLATION : TRANSACTION_NONE;
+    }
+
+    /** @return Default io to make a request. */
+    private JdbcThinTcpIo defaultIo() {
+        return partitionAwareness ? ios.firstEntry().getValue() : singleIo;
+    }
+
+    /** @return {@code True} if transaction support currently enabled for connection. */
+    boolean txEnabledForConnection() {
+        return isTxAwareQueriesSupported && txIsolation != TRANSACTION_NONE;
+    }
+
+    /** */
+    void endTransactionIfExists(boolean commit) throws SQLException {
+        if (txCtx == null)
+            return;
+
+        txCtx.end(commit);
+
+        txCtx = null;
+    }
+
+    /** Updates transaction parameters on all known servers. */
+    private void updateTransactionParameters() throws SQLException {
+        if (!isTxAwareQueriesSupported)
+            return;
+
+        JdbcSetTxParametersRequest req = new JdbcSetTxParametersRequest(
+            connProps.getTransactionConcurrency(),
+            txIsolation == TRANSACTION_NONE ? null : isolation(txIsolation),
+            connProps.getTransactionTimeout(),
+            connProps.getTransactionLabel()
+        );
+
+        if (partitionAwareness) {
+            for (JdbcThinTcpIo io : ios.values())
+                sendRequest(req, null, io);
+        }
+        else
+            sendRequest(req, null, singleIo);
+    }
+
     /**
      * @param sql Statement.
      * @param cmd Parsed form of {@code sql}.
@@ -343,7 +447,10 @@ public class JdbcThinConnection implements Connection {
      */
     void executeNative(String sql, SqlCommand cmd, JdbcThinStatement stmt) throws SQLException {
         if (cmd instanceof SqlSetStreamingCommand) {
-            SqlSetStreamingCommand cmd0 = (SqlSetStreamingCommand)cmd;
+            if (txCtx != null)
+                throw new SQLException("Can't change stream mode inside transaction");
+
+            SqlSetStreamingCommand streamingCmd = (SqlSetStreamingCommand)cmd;
 
             // If streaming is already on, we have to close it first.
             if (streamState != null) {
@@ -352,7 +459,7 @@ public class JdbcThinConnection implements Connection {
                 streamState = null;
             }
 
-            boolean newVal = ((SqlSetStreamingCommand)cmd).isTurnOn();
+            boolean newVal = streamingCmd.isTurnOn();
 
             ensureConnected();
 
@@ -360,17 +467,19 @@ public class JdbcThinConnection implements Connection {
 
             // Actual ON, if needed.
             if (newVal) {
-                if (!cmd0.isOrdered() && !cliIo.isUnorderedStreamSupported()) {
+                if (!streamingCmd.isOrdered() && !cliIo.isUnorderedStreamSupported()) {
                     throw new SQLException("Streaming without order doesn't supported by server [remoteNodeVer="
                         + cliIo.igniteVersion() + ']', INTERNAL_ERROR);
                 }
 
-                streamState = new StreamState((SqlSetStreamingCommand)cmd, cliIo);
+                StreamState streamState0 = new StreamState(streamingCmd, cliIo);
 
                 sendRequest(new JdbcQueryExecuteRequest(JdbcStatementType.ANY_STATEMENT_TYPE,
-                    schema, 1, 1, autoCommit, stmt.explicitTimeout, sql, null), stmt, cliIo);
+                    schema, 1, 1, autoCommit, stmt.explicitTimeout, sql, null, NONE_TX), stmt, cliIo);
 
-                streamState.start();
+                streamState = streamState0;
+
+                streamState0.start();
             }
         }
         else
@@ -393,12 +502,12 @@ public class JdbcThinConnection implements Connection {
 
     /** {@inheritDoc} */
     @Override public Statement createStatement() throws SQLException {
-        return createStatement(TYPE_FORWARD_ONLY, CONCUR_READ_ONLY, HOLD_CURSORS_OVER_COMMIT);
+        return createStatement(TYPE_FORWARD_ONLY, CONCUR_READ_ONLY, holdability);
     }
 
     /** {@inheritDoc} */
     @Override public Statement createStatement(int resSetType, int resSetConcurrency) throws SQLException {
-        return createStatement(resSetType, resSetConcurrency, HOLD_CURSORS_OVER_COMMIT);
+        return createStatement(resSetType, resSetConcurrency, holdability);
     }
 
     /** {@inheritDoc} */
@@ -406,7 +515,7 @@ public class JdbcThinConnection implements Connection {
         int resSetHoldability) throws SQLException {
         ensureNotClosed();
 
-        checkCursorOptions(resSetType, resSetConcurrency);
+        checkCursorOptions(resSetType, resSetConcurrency, resSetHoldability);
 
         JdbcThinStatement stmt = new JdbcThinStatement(this, resSetHoldability, schema);
 
@@ -422,13 +531,13 @@ public class JdbcThinConnection implements Connection {
 
     /** {@inheritDoc} */
     @Override public PreparedStatement prepareStatement(String sql) throws SQLException {
-        return prepareStatement(sql, TYPE_FORWARD_ONLY, CONCUR_READ_ONLY, HOLD_CURSORS_OVER_COMMIT);
+        return prepareStatement(sql, TYPE_FORWARD_ONLY, CONCUR_READ_ONLY, holdability);
     }
 
     /** {@inheritDoc} */
     @Override public PreparedStatement prepareStatement(String sql, int resSetType,
         int resSetConcurrency) throws SQLException {
-        return prepareStatement(sql, resSetType, resSetConcurrency, HOLD_CURSORS_OVER_COMMIT);
+        return prepareStatement(sql, resSetType, resSetConcurrency, holdability);
     }
 
     /** {@inheritDoc} */
@@ -436,7 +545,7 @@ public class JdbcThinConnection implements Connection {
         int resSetHoldability) throws SQLException {
         ensureNotClosed();
 
-        checkCursorOptions(resSetType, resSetConcurrency);
+        checkCursorOptions(resSetType, resSetConcurrency, resSetHoldability);
 
         if (sql == null)
             throw new SQLException("SQL string cannot be null.");
@@ -453,14 +562,18 @@ public class JdbcThinConnection implements Connection {
     /**
      * @param resSetType Cursor option.
      * @param resSetConcurrency Cursor option.
+     * @param resSetHoldability Cursor option.
      * @throws SQLException If options unsupported.
      */
-    private void checkCursorOptions(int resSetType, int resSetConcurrency) throws SQLException {
+    private void checkCursorOptions(int resSetType, int resSetConcurrency, int resSetHoldability) throws SQLException {
         if (resSetType != TYPE_FORWARD_ONLY)
             throw new SQLFeatureNotSupportedException("Invalid result set type (only forward is supported).");
 
         if (resSetConcurrency != CONCUR_READ_ONLY)
             throw new SQLFeatureNotSupportedException("Invalid concurrency (updates are not supported).");
+
+        if (txEnabledForConnection() && resSetHoldability == HOLD_CURSORS_OVER_COMMIT)
+            throw new SQLFeatureNotSupportedException(HOLDABILITY_ERR_MSG);
     }
 
     /** {@inheritDoc} */
@@ -492,17 +605,21 @@ public class JdbcThinConnection implements Connection {
     @Override public void setAutoCommit(boolean autoCommit) throws SQLException {
         ensureNotClosed();
 
-        // Do nothing if resulting value doesn't actually change.
-        if (autoCommit != this.autoCommit) {
-            doCommit();
+        if (txCtx != null && this.autoCommit != autoCommit)
+            throw new SQLException("Can't change autoCommit mode when transaction open");
 
-            this.autoCommit = autoCommit;
-        }
+        this.autoCommit = autoCommit;
+
+        if (!autoCommit)
+            logTransactionWarning();
     }
 
     /** {@inheritDoc} */
     @Override public boolean getAutoCommit() throws SQLException {
         ensureNotClosed();
+
+        if (!autoCommit)
+            logTransactionWarning();
 
         return autoCommit;
     }
@@ -514,7 +631,10 @@ public class JdbcThinConnection implements Connection {
         if (autoCommit)
             throw new SQLException("Transaction cannot be committed explicitly in auto-commit mode.");
 
-        doCommit();
+        if (txEnabledForConnection())
+            endTransactionIfExists(true);
+        else
+            logTransactionWarning();
     }
 
     /** {@inheritDoc} */
@@ -524,20 +644,10 @@ public class JdbcThinConnection implements Connection {
         if (autoCommit)
             throw new SQLException("Transaction cannot be rolled back explicitly in auto-commit mode.");
 
-        try (Statement s = createStatement()) {
-            s.execute("ROLLBACK");
-        }
-    }
-
-    /**
-     * Send to the server {@code COMMIT} command.
-     *
-     * @throws SQLException if failed.
-     */
-    private void doCommit() throws SQLException {
-        try (Statement s = createStatement()) {
-            s.execute("COMMIT");
-        }
+        if (txEnabledForConnection())
+            endTransactionIfExists(false);
+        else
+            logTransactionWarning();
     }
 
     /** {@inheritDoc} */
@@ -546,6 +656,9 @@ public class JdbcThinConnection implements Connection {
             return;
 
         closed = true;
+
+        if (txEnabledForConnection())
+            endTransactionIfExists(false);
 
         maintenanceExecutor.shutdown();
 
@@ -622,18 +735,31 @@ public class JdbcThinConnection implements Connection {
         ensureNotClosed();
 
         switch (level) {
+            case Connection.TRANSACTION_NONE:
+                break;
             case Connection.TRANSACTION_READ_UNCOMMITTED:
+                if (isTxAwareQueriesSupported)
+                    throw new SQLException("Requested isolation level not supported by the server: " + level);
+
+                break;
+
             case Connection.TRANSACTION_READ_COMMITTED:
             case Connection.TRANSACTION_REPEATABLE_READ:
             case Connection.TRANSACTION_SERIALIZABLE:
-            case Connection.TRANSACTION_NONE:
+                if (isTxAwareQueriesSupported && !isolationLevelSupported(level))
+                    throw new SQLException("Requested isolation level not supported by the server: " + level);
+
                 break;
 
             default:
                 throw new SQLException("Invalid transaction isolation level.", SqlStateCode.INVALID_TRANSACTION_LEVEL);
         }
 
-        txIsolation = level;
+        if (txIsolation != level) {
+            txIsolation = level;
+
+            updateTransactionParameters();
+        }
     }
 
     /** {@inheritDoc} */
@@ -676,6 +802,9 @@ public class JdbcThinConnection implements Connection {
         if (holdability != HOLD_CURSORS_OVER_COMMIT && holdability != CLOSE_CURSORS_AT_COMMIT)
             throw new SQLException("Invalid result set holdability value.");
 
+        if (isTxAwareQueriesSupported && holdability == HOLD_CURSORS_OVER_COMMIT)
+            throw new SQLException(HOLDABILITY_ERR_MSG);
+
         this.holdability = holdability;
     }
 
@@ -693,7 +822,11 @@ public class JdbcThinConnection implements Connection {
         if (autoCommit)
             throw new SQLException("Savepoint cannot be set in auto-commit mode.");
 
-        throw new SQLFeatureNotSupportedException("Savepoints are not supported.");
+        String name = "JDBC_SAVEPOINT_" + SAVEPOINT_ID_GEN.incrementAndGet();
+
+        savepoint(JdbcTxSavepointRequest.SAVEPOINT, name);
+
+        return new JdbcThinSavepoint(name, false);
     }
 
     /** {@inheritDoc} */
@@ -706,7 +839,9 @@ public class JdbcThinConnection implements Connection {
         if (autoCommit)
             throw new SQLException("Savepoint cannot be set in auto-commit mode.");
 
-        throw new SQLFeatureNotSupportedException("Savepoints are not supported.");
+        savepoint(JdbcTxSavepointRequest.SAVEPOINT, name);
+
+        return new JdbcThinSavepoint(name, true);
     }
 
     /** {@inheritDoc} */
@@ -719,7 +854,7 @@ public class JdbcThinConnection implements Connection {
         if (autoCommit)
             throw new SQLException("Auto-commit mode.");
 
-        throw new SQLFeatureNotSupportedException("Savepoints are not supported.");
+        savepoint(JdbcTxSavepointRequest.ROLLBACK_TO_SAVEPOINT, savepointName(savepoint));
     }
 
     /** {@inheritDoc} */
@@ -729,7 +864,9 @@ public class JdbcThinConnection implements Connection {
         if (savepoint == null)
             throw new SQLException("Savepoint cannot be null.");
 
-        throw new SQLFeatureNotSupportedException("Savepoints are not supported.");
+        savepoint(JdbcTxSavepointRequest.RELEASE_SAVEPOINT, savepointName(savepoint));
+
+        ((JdbcThinSavepoint)savepoint).release();
     }
 
     /** {@inheritDoc} */
@@ -765,14 +902,14 @@ public class JdbcThinConnection implements Connection {
     @Override public Clob createClob() throws SQLException {
         ensureNotClosed();
 
-        throw new SQLFeatureNotSupportedException("SQL-specific types are not supported.");
+        return new JdbcClob("");
     }
 
     /** {@inheritDoc} */
     @Override public Blob createBlob() throws SQLException {
         ensureNotClosed();
 
-        throw new SQLFeatureNotSupportedException("SQL-specific types are not supported.");
+        return new JdbcBlob();
     }
 
     /** {@inheritDoc} */
@@ -801,26 +938,41 @@ public class JdbcThinConnection implements Connection {
     @Override public void setClientInfo(String name, String val) throws SQLClientInfoException {
         if (closed)
             throw new SQLClientInfoException("Connection is closed.", null);
+
+        if (clientInfo == null)
+            clientInfo = new HashMap<>();
+
+        clientInfo.put(name, val);
     }
 
     /** {@inheritDoc} */
     @Override public void setClientInfo(Properties props) throws SQLClientInfoException {
         if (closed)
             throw new SQLClientInfoException("Connection is closed.", null);
+
+        clientInfo = new HashMap<>();
+
+        for (String propName : props.stringPropertyNames())
+            clientInfo.put(propName, props.getProperty(propName));
     }
 
     /** {@inheritDoc} */
     @Override public String getClientInfo(String name) throws SQLException {
         ensureNotClosed();
 
-        return null;
+        return clientInfo.get(name);
     }
 
     /** {@inheritDoc} */
     @Override public Properties getClientInfo() throws SQLException {
         ensureNotClosed();
 
-        return new Properties();
+        Properties ret = new Properties();
+
+        if (clientInfo != null)
+            ret.putAll(clientInfo);
+
+        return ret;
     }
 
     /** {@inheritDoc} */
@@ -907,6 +1059,79 @@ public class JdbcThinConnection implements Connection {
         return netTimeout;
     }
 
+    /** Adds statement to transaction context. */
+    void addToTransaction(JdbcThinTcpIo txIo, int txId, JdbcThinStatement stmt) throws SQLException {
+        if (!txEnabledForConnection())
+            return;
+
+        assert !autoCommit;
+        assert txId != NONE_TX;
+
+        if (txCtx == null)
+            txCtx = new TxContext(txIo, txId);
+        // Check same context returned from server when transaction exists, already.
+        else if (txCtx.txId != txId || !Objects.equals(txCtx.txIo.nodeId(), txIo.nodeId())) {
+            throw new IllegalStateException("Nested transactions not supported [" +
+                "txCtx.txId=" + txId +
+                ", txCtx.nodeId=" + txCtx.txIo.nodeId() +
+                ", new.txId=" + txId +
+                ", new.nodeId=" + txIo.nodeId() + ']');
+        }
+
+        txCtx.add(stmt);
+    }
+
+    /** @return Current transaction id. */
+    public int txId() {
+        return txCtx == null ? NONE_TX : txCtx.txId;
+    }
+
+    /**
+     * Execute savepoint operation.
+     *
+     * @param op Operation.
+     * @param name Savepoint name.
+     * @throws SQLException If failed.
+     */
+    private void savepoint(byte op, String name) throws SQLException {
+        if (!savepointsSupportedByServer())
+            throw new SQLFeatureNotSupportedException("Savepoints are not supported.");
+
+        if (!txEnabledForConnection()) {
+            logTransactionWarning();
+
+            throw new SQLFeatureNotSupportedException("Savepoints are not supported.");
+        }
+
+        if (txCtx == null && op != JdbcTxSavepointRequest.SAVEPOINT)
+            throw new SQLException("Transaction not found");
+
+        JdbcResultWithIo res = sendRequest(new JdbcTxSavepointRequest(txId(), op, name), null,
+            txCtx == null ? null : txCtx.txIo);
+
+        JdbcTxSavepointResult savepointRes = res.response();
+
+        if (txCtx == null)
+            txCtx = new TxContext(res.cliIo(), savepointRes.txId());
+        else if (txCtx.txId != savepointRes.txId()) {
+            throw new IllegalStateException("Unexpected transaction id for savepoint operation [" +
+                "txCtx.txId=" + txCtx.txId +
+                ", res.txId=" + savepointRes.txId() + ']');
+        }
+    }
+
+    /**
+     * @param savepoint Savepoint.
+     * @return Savepoint name.
+     * @throws SQLException If savepoint is invalid.
+     */
+    private static String savepointName(Savepoint savepoint) throws SQLException {
+        if (!(savepoint instanceof JdbcThinSavepoint))
+            throw new SQLException("Invalid savepoint.");
+
+        return ((JdbcThinSavepoint)savepoint).name();
+    }
+
     /**
      * Ensures that connection is not closed.
      *
@@ -991,9 +1216,10 @@ public class JdbcThinConnection implements Connection {
                     if (req instanceof JdbcQueryExecuteRequest)
                         qryReq = (JdbcQueryExecuteRequest)req;
 
-                    JdbcResponse res = cliIo.sendRequest(req, stmt);
+                    if (req instanceof JdbcClientInfoAwareRequest)
+                        ((JdbcClientInfoAwareRequest)req).clientInfo(clientInfo);
 
-                    txIo = res.activeTransaction() ? cliIo : null;
+                    JdbcResponse res = cliIo.sendRequest(req, stmt);
 
                     if (res.status() == IgniteQueryErrorCode.QUERY_CANCELED && stmt != null &&
                         stmt.requestTimeout() != NO_TIMEOUT && reqTimeoutTask != null &&
@@ -1017,6 +1243,18 @@ public class JdbcThinConnection implements Connection {
                         LOG.log(Level.FINE, "Exception during sending an sql request.", e);
 
                     throw e;
+                }
+                catch (BinaryObjectException e) {
+                    String err = "Serialization error during sending an sql request. " +
+                        "The error can be caused by the fact that the classes used on the node are missing " +
+                        "on the client. Try to use JDBC connection option 'keepBinary=true' " +
+                        "to to avoid deserialization. Also you can use system property " +
+                        "IGNITE_SENSITIVE_DATA_LOGGING=\"plain\" to readable print content of a BinaryObject";
+
+                    if (LOG.isLoggable(Level.FINE))
+                        LOG.log(Level.FINE, err, e);
+
+                    throw new SQLException(err, DATA_EXCEPTION, e);
                 }
                 catch (Exception e) {
                     if (LOG.isLoggable(Level.FINE))
@@ -1149,15 +1387,15 @@ public class JdbcThinConnection implements Connection {
 
         assert res.status() == ClientListenerResponse.STATUS_SUCCESS;
 
-        AffinityTopologyVersion resAffinityVer = res.affinityVersion();
+        AffinityTopologyVersion resAffVer = res.affinityVersion();
 
-        if (affinityCache.version().compareTo(resAffinityVer) < 0) {
+        if (affinityCache.version().compareTo(resAffVer) < 0) {
             affinityCache = new AffinityCache(
-                resAffinityVer,
+                resAffVer,
                 connProps.getPartitionAwarenessPartitionDistributionsCacheSize(),
                 connProps.getPartitionAwarenessSqlCacheSize());
         }
-        else if (affinityCache.version().compareTo(resAffinityVer) > 0) {
+        else if (affinityCache.version().compareTo(resAffVer) > 0) {
             // Jdbc thin affinity cache is binded to the newer affinity topology version, so we should ignore retrieved
             // partition distribution. Given situation might occur in case of concurrent race and is not
             // possible in single-threaded jdbc thin client, so it's a reserve for the future.
@@ -1373,6 +1611,9 @@ public class JdbcThinConnection implements Connection {
     void closeStatement(JdbcThinStatement stmt) {
         synchronized (stmtsMux) {
             stmts.remove(stmt);
+
+            if (txCtx != null)
+                txCtx.remove(stmt);
         }
     }
 
@@ -1442,7 +1683,7 @@ public class JdbcThinConnection implements Connection {
         void addBatch(String sql, List<Object> args) throws SQLException {
             checkError();
 
-            boolean newQry = (args == null || !F.eq(lastStreamQry, sql));
+            boolean newQry = (args == null || !Objects.equals(lastStreamQry, sql));
 
             // Providing null as SQL here allows for recognizing subbatches on server and handling them more efficiently.
             JdbcQuery q = new JdbcQuery(newQry ? sql : null, args != null ? args.toArray() : null);
@@ -1623,8 +1864,8 @@ public class JdbcThinConnection implements Connection {
         if (!partitionAwareness)
             return singleIo;
 
-        if (txIo != null)
-            return txIo;
+        if (txCtx != null)
+            return txCtx.txIo;
 
         if (nodeIds == null || nodeIds.isEmpty())
             return randomIo();
@@ -1742,6 +1983,8 @@ public class JdbcThinConnection implements Connection {
 
                             connCnt.incrementAndGet();
 
+                            isTxAwareQueriesSupported = singleIo.isTxAwareQueriesSupported();
+
                             return;
                         }
                         catch (Exception exception) {
@@ -1808,72 +2051,78 @@ public class JdbcThinConnection implements Connection {
      */
     private IgniteProductVersion connectInBestEffortAffinityMode(
         IgniteProductVersion baseEndpointVer) throws SQLException {
-        List<Exception> exceptions = null;
+        try {
+            List<Exception> exceptions = null;
 
-        for (int i = 0; i < connProps.getAddresses().length; i++) {
-            HostAndPortRange srv = connProps.getAddresses()[i];
+            for (int i = 0; i < connProps.getAddresses().length; i++) {
+                HostAndPortRange srv = connProps.getAddresses()[i];
 
-            try {
-                InetAddress[] addrs = InetAddress.getAllByName(srv.host());
+                try {
+                    InetAddress[] addrs = InetAddress.getAllByName(srv.host());
 
-                for (InetAddress addr : addrs) {
-                    for (int port = srv.portFrom(); port <= srv.portTo(); ++port) {
-                        try {
-                            JdbcThinTcpIo cliIo =
-                                new JdbcThinTcpIo(connProps, new InetSocketAddress(addr, port), ctx, 0);
+                    for (InetAddress addr : addrs) {
+                        for (int port = srv.portFrom(); port <= srv.portTo(); ++port) {
+                            try {
+                                JdbcThinTcpIo cliIo =
+                                    new JdbcThinTcpIo(connProps, new InetSocketAddress(addr, port), ctx, 0);
 
-                            if (!cliIo.isPartitionAwarenessSupported()) {
-                                cliIo.close();
+                                if (!cliIo.isPartitionAwarenessSupported()) {
+                                    cliIo.close();
 
-                                throw new SQLException("Failed to connect to Ignite node [url=" +
-                                    connProps.getUrl() + "]. address = [" + addr + ':' + port + "]." +
-                                    "Node doesn't support partition awareness mode.",
-                                    INTERNAL_ERROR);
+                                    throw new SQLException("Failed to connect to Ignite node [url=" +
+                                        connProps.getUrl() + "]. address = [" + addr + ':' + port + "]." +
+                                        "Node doesn't support partition awareness mode.",
+                                        INTERNAL_ERROR);
+                                }
+
+                                IgniteProductVersion endpointVer = cliIo.igniteVersion();
+
+                                if (baseEndpointVer != null && baseEndpointVer.compareTo(endpointVer) > 0) {
+                                    cliIo.close();
+
+                                    throw new SQLException("Failed to connect to Ignite node [url=" +
+                                        connProps.getUrl() + "], address = [" + addr + ':' + port + "]," +
+                                        "the node version [" + endpointVer + "] " +
+                                        "is smaller than the base one [" + baseEndpointVer + "].",
+                                        INTERNAL_ERROR);
+                                }
+
+                                cliIo.timeout(netTimeout);
+
+                                JdbcThinTcpIo ioToSameNode = ios.putIfAbsent(cliIo.nodeId(), cliIo);
+
+                                // This can happen if the same node has several IPs or if connection manager background
+                                // timer task runs concurrently.
+                                if (ioToSameNode != null)
+                                    cliIo.close();
+                                else
+                                    connCnt.incrementAndGet();
+
+                                return cliIo.igniteVersion();
                             }
+                            catch (Exception exception) {
+                                if (exceptions == null)
+                                    exceptions = new ArrayList<>();
 
-                            IgniteProductVersion endpointVer = cliIo.igniteVersion();
-
-                            if (baseEndpointVer != null && baseEndpointVer.compareTo(endpointVer) > 0) {
-                                cliIo.close();
-
-                                throw new SQLException("Failed to connect to Ignite node [url=" +
-                                    connProps.getUrl() + "], address = [" + addr + ':' + port + "]," +
-                                    "the node version [" + endpointVer + "] " +
-                                    "is smaller than the base one [" + baseEndpointVer + "].",
-                                    INTERNAL_ERROR);
+                                exceptions.add(exception);
                             }
-
-                            cliIo.timeout(netTimeout);
-
-                            JdbcThinTcpIo ioToSameNode = ios.putIfAbsent(cliIo.nodeId(), cliIo);
-
-                            // This can happen if the same node has several IPs or if connection manager background
-                            // timer task runs concurrently.
-                            if (ioToSameNode != null)
-                                cliIo.close();
-                            else
-                                connCnt.incrementAndGet();
-
-                            return cliIo.igniteVersion();
-                        }
-                        catch (Exception exception) {
-                            if (exceptions == null)
-                                exceptions = new ArrayList<>();
-
-                            exceptions.add(exception);
                         }
                     }
                 }
-            }
-            catch (Exception exception) {
-                if (exceptions == null)
-                    exceptions = new ArrayList<>();
+                catch (Exception exception) {
+                    if (exceptions == null)
+                        exceptions = new ArrayList<>();
 
-                exceptions.add(exception);
+                    exceptions.add(exception);
+                }
             }
+
+            handleConnectExceptions(exceptions);
         }
-
-        handleConnectExceptions(exceptions);
+        finally {
+            if (!ios.isEmpty())
+                isTxAwareQueriesSupported = defaultIo().isTxAwareQueriesSupported();
+        }
 
         return null;
     }
@@ -1957,6 +2206,12 @@ public class JdbcThinConnection implements Connection {
         }
 
         return NO_RETRIES;
+    }
+
+    /** */
+    private void logTransactionWarning() {
+        if (!isTxAwareQueriesSupported)
+            LOG.warning("Transactions are not supported.");
     }
 
     /**
@@ -2169,12 +2424,15 @@ public class JdbcThinConnection implements Connection {
         /** */
         private final Set<String> sysTypes = new HashSet<>();
 
+        /** JDK marshaller. */
+        private final JdkMarshaller jdkMarsh = Marshallers.jdk();
+
         /**
          * Default constructor.
          */
         public JdbcMarshallerContext() {
             try {
-                processSystemClasses(U.gridClassLoader(), null, sysTypes::add);
+                processSystemClasses(sysTypes::add);
             }
             catch (IOException e) {
                 throw new IgniteException("Unable to initialize marshaller context", e);
@@ -2228,7 +2486,7 @@ public class JdbcThinConnection implements Connection {
         @Override public Class getClass(int typeId, ClassLoader ldr)
             throws ClassNotFoundException, IgniteCheckedException {
 
-            return U.forName(getClassName(MarshallerPlatformIds.JAVA_ID, typeId), ldr, null);
+            return ClassLoaderUtils.forName(getClassName(MarshallerPlatformIds.JAVA_ID, typeId), ldr);
         }
 
         /** {@inheritDoc} */
@@ -2283,13 +2541,8 @@ public class JdbcThinConnection implements Connection {
         }
 
         /** {@inheritDoc} */
-        @Override public IgnitePredicate<String> classNameFilter() {
-            return null;
-        }
-
-        /** {@inheritDoc} */
         @Override public JdkMarshaller jdkMarshaller() {
-            return new JdkMarshaller();
+            return jdkMarsh;
         }
     }
 
@@ -2298,7 +2551,7 @@ public class JdbcThinConnection implements Connection {
      */
     private class JdbcBinaryMetadataHandler extends BlockingJdbcChannel implements BinaryMetadataHandler {
         /** In-memory metadata cache. */
-        private final BinaryMetadataHandler cache = BinaryCachingMetadataHandler.create();
+        private final BinaryMetadataHandler cache = BinaryUtils.cachingMetadataHandler();
 
         /** {@inheritDoc} */
         @Override public void addMeta(int typeId, BinaryType meta, boolean failIfUnregistered)
@@ -2410,7 +2663,7 @@ public class JdbcThinConnection implements Connection {
      */
     private abstract class BlockingJdbcChannel {
         /** Request ID -> Jdbc result map. */
-        private Map<Long, CompletableFuture<JdbcResult>> results = new ConcurrentHashMap<>();
+        private Map<Long, IgniteCompletableFuture<JdbcResult>> results = new ConcurrentHashMap<>();
 
         /**
          * Do request in blocking style. It just call
@@ -2425,9 +2678,9 @@ public class JdbcThinConnection implements Connection {
             R res;
 
             if (isStream()) {
-                CompletableFuture<JdbcResult> resFut = new CompletableFuture<>();
+                IgniteCompletableFuture<JdbcResult> resFut = new IgniteCompletableFuture<>();
 
-                CompletableFuture<JdbcResult> oldFut = results.put(req.requestId(), resFut);
+                IgniteCompletableFuture<JdbcResult> oldFut = results.put(req.requestId(), resFut);
 
                 assert oldFut == null : "Another request with the same id is waiting for result.";
 
@@ -2450,7 +2703,7 @@ public class JdbcThinConnection implements Connection {
         boolean handleResult(long reqId, JdbcResult res) {
             boolean handled = false;
 
-            CompletableFuture<JdbcResult> fut = results.remove(reqId);
+            IgniteCompletableFuture<JdbcResult> fut = results.remove(reqId);
 
             if (fut != null) {
                 fut.complete(res);
@@ -2459,6 +2712,127 @@ public class JdbcThinConnection implements Connection {
             }
 
             return handled;
+        }
+    }
+
+    /** Transaction context. */
+    private class TxContext {
+        /** IO to transaction coordinator. */
+        final JdbcThinTcpIo txIo;
+
+        /** Transaction id. */
+        final int txId;
+
+        /** Closed flag. */
+        boolean closed;
+
+        /** Tracked statements to close results on transaction end. */
+        private final Set<JdbcThinStatement> stmts = Collections.newSetFromMap(new IdentityHashMap<>());
+
+        /** */
+        public TxContext(JdbcThinTcpIo txIo, int txId) {
+            assert !autoCommit;
+
+            this.txIo = txIo;
+            this.txId = txId;
+        }
+
+        /** */
+        public void end(boolean commit) throws SQLException {
+            if (closed)
+                return;
+
+            closed = true;
+
+            for (JdbcThinStatement stmt : stmts)
+                stmt.closeResults();
+
+            sendRequest(new JdbcTxEndRequest(txId, commit), null, null);
+        }
+
+        /** */
+        public void add(JdbcThinStatement stmt) throws SQLException {
+            if (closed)
+                throw new SQLException("Transaction context closed");
+
+            stmts.add(stmt);
+        }
+
+        /** */
+        public void remove(JdbcThinStatement stmt) {
+            if (closed)
+                return;
+
+            stmts.remove(stmt);
+        }
+    }
+
+    /** JDBC thin savepoint. */
+    private static class JdbcThinSavepoint implements Savepoint {
+        /** Savepoint name. */
+        private final String name;
+
+        /** Named savepoint flag. */
+        private final boolean named;
+
+        /** Released flag. */
+        private boolean released;
+
+        /**
+         * @param name Savepoint name used by Ignite transaction.
+         * @param named Whether savepoint was created as named JDBC savepoint.
+         */
+        private JdbcThinSavepoint(String name, boolean named) {
+            this.name = name;
+            this.named = named;
+        }
+
+        /** @return Savepoint name used by Ignite transaction. */
+        private String name() throws SQLException {
+            if (released)
+                throw new SQLException("Savepoint has been released.");
+
+            return name;
+        }
+
+        /** Mark savepoint as released. */
+        private void release() {
+            released = true;
+        }
+
+        /** {@inheritDoc} */
+        @Override public int getSavepointId() throws SQLException {
+            if (named)
+                throw new SQLException("Named savepoint does not have an id.");
+
+            if (released)
+                throw new SQLException("Savepoint has been released.");
+
+            return (int)Long.parseLong(name.substring("JDBC_SAVEPOINT_".length()));
+        }
+
+        /** {@inheritDoc} */
+        @Override public String getSavepointName() throws SQLException {
+            if (!named)
+                throw new SQLException("Unnamed savepoint does not have a name.");
+
+            return name();
+        }
+    }
+
+    /** */
+    public static TransactionIsolation isolation(int jdbcIsolation) throws SQLException {
+        switch (jdbcIsolation) {
+            case TRANSACTION_READ_COMMITTED:
+                return TransactionIsolation.READ_COMMITTED;
+            case TRANSACTION_REPEATABLE_READ:
+                return TransactionIsolation.REPEATABLE_READ;
+            case TRANSACTION_SERIALIZABLE:
+                return TransactionIsolation.SERIALIZABLE;
+            case TRANSACTION_NONE:
+            case TRANSACTION_READ_UNCOMMITTED:
+            default:
+                throw new SQLException("Transaction level not supported by the server: " + jdbcIsolation);
         }
     }
 }

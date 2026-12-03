@@ -17,9 +17,11 @@
 
 package org.apache.ignite.cache.query;
 
+import java.util.Arrays;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Objects;
+import java.util.stream.Stream;
 import javax.cache.Cache;
 import org.apache.ignite.Ignite;
 import org.apache.ignite.IgniteCache;
@@ -41,6 +43,8 @@ import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 
 import static org.apache.ignite.cache.query.IndexQueryCriteriaBuilder.between;
+import static org.apache.ignite.cache.query.IndexQueryCriteriaBuilder.eq;
+import static org.apache.ignite.cache.query.IndexQueryCriteriaBuilder.gt;
 import static org.apache.ignite.cache.query.IndexQueryCriteriaBuilder.lt;
 
 /** */
@@ -98,87 +102,97 @@ public class IndexQueryFailoverTest extends GridCommonAbstractTest {
     @Test
     public void testQueryWithWrongCriteria() {
         GridTestUtils.assertThrowsAnyCause(null, () -> {
-                IndexQuery<Long, Person> qryNullCriteria = new IndexQuery<Long, Person>(Person.class, qryIdx)
-                    .setCriteria(lt(null, 12));
+            IndexQuery<Long, Person> qryNullCriteria = new IndexQuery<Long, Person>(Person.class, qryIdx)
+                .setCriteria(lt(null, 12));
 
-                return cache.query(qryNullCriteria);
-            },
-            NullPointerException.class, "Ouch! Argument cannot be null: field");
-
-        GridTestUtils.assertThrowsAnyCause(null, () -> {
-                IndexQuery<Long, Person> qryDuplicateField = new IndexQuery<Long, Person>(Person.class, qryIdx)
-                    .setCriteria(lt("id", 12), lt("id", 32));
-
-                return cache.query(qryDuplicateField);
-            },
-            IllegalArgumentException.class, "Ouch! Argument is invalid");
+            return cache.query(qryNullCriteria);
+        }, NullPointerException.class, "Ouch! Argument cannot be null: field");
     }
 
     /** */
     @Test
     public void testQueryWrongType() {
-        GridTestUtils.assertThrows(null, () -> new IndexQuery<Long, Integer>((String) null, qryIdx),
+        GridTestUtils.assertThrows(null, () -> new IndexQuery<Long, Integer>((String)null, qryIdx),
             NullPointerException.class, "Ouch! Argument cannot be null: valType");
 
         GridTestUtils.assertThrows(null, () -> new IndexQuery<Long, Integer>("", qryIdx),
             IllegalArgumentException.class, "Ouch! Argument is invalid: valType must not be empty");
 
         GridTestUtils.assertThrowsAnyCause(null, () -> {
-                IndexQuery<Long, Integer> qry = new IndexQuery<Long, Integer>(Integer.class, qryIdx)
-                    .setCriteria(lt("id", Integer.MAX_VALUE));
+            IndexQuery<Long, Integer> qry = new IndexQuery<Long, Integer>(Integer.class, qryIdx)
+                .setCriteria(lt("id", Integer.MAX_VALUE));
 
-                return cache.query(qry).getAll();
-            },
-            IgniteCheckedException.class, "No table found for type: " + Integer.class.getName());
+            return cache.query(qry).getAll();
+        }, IgniteCheckedException.class, "No table found for type: " + Integer.class.getName());
     }
 
     /** */
     @Test
     public void testQueryWrongIndexName() {
         GridTestUtils.assertThrowsAnyCause(null, () -> {
-                IndexQuery<Long, Person> qry = new IndexQuery<Long, Person>(Person.class, "")
-                    .setCriteria(lt("id", Integer.MAX_VALUE));
+            IndexQuery<Long, Person> qry = new IndexQuery<Long, Person>(Person.class, "")
+                .setCriteria(lt("id", Integer.MAX_VALUE));
 
-                return cache.query(qry).getAll();
-            },
-            IllegalArgumentException.class, "Ouch! Argument is invalid: idxName must not be empty.");
+            return cache.query(qry).getAll();
+        }, IllegalArgumentException.class, "Ouch! Argument is invalid: idxName must not be empty.");
 
         GridTestUtils.assertThrowsAnyCause(null, () -> {
-                IndexQuery<Long, Person> qry = new IndexQuery<Long, Person>(Person.class, "DUMMY")
-                    .setCriteria(lt("id", Integer.MAX_VALUE));
+            IndexQuery<Long, Person> qry = new IndexQuery<Long, Person>(Person.class, "DUMMY")
+                .setCriteria(lt("id", Integer.MAX_VALUE));
 
-                return cache.query(qry).getAll();
-            },
-            IgniteCheckedException.class, "No index found for name: DUMMY");
+            return cache.query(qry).getAll();
+        }, IgniteCheckedException.class, "No index found for name: DUMMY");
     }
 
     /** */
     @Test
     public void testQueryWrongQuery() {
-        String errMsg = qryIdx != null ? "Index doesn't match query." : "No index found for criteria.";
+        String errMsg = qryIdx != null ? "Index doesn't match criteria." : "No index found for criteria.";
 
         GridTestUtils.assertThrowsAnyCause(null, () -> {
-                IndexQuery<Long, Person> qry = new IndexQuery<Long, Person>(Person.class, qryIdx)
-                    .setCriteria(lt("dummy", Integer.MAX_VALUE));
+            IndexQuery<Long, Person> qry = new IndexQuery<Long, Person>(Person.class, qryIdx)
+                .setCriteria(lt("dummy", Integer.MAX_VALUE));
 
-                return cache.query(qry).getAll();
-            },
-            IgniteCheckedException.class, errMsg);
+            return cache.query(qry).getAll();
+        }, IgniteCheckedException.class, errMsg);
 
         GridTestUtils.assertThrowsAnyCause(null, () -> {
+            IndexQuery<Long, Person> qry = new IndexQuery<Long, Person>(Person.class, qryIdx)
+                .setCriteria(
+                    lt("id", Integer.MAX_VALUE),
+                    lt("nonExistedField", Integer.MAX_VALUE));
+
+            return cache.query(qry).getAll();
+        }, IgniteCheckedException.class, errMsg);
+
+        GridTestUtils.assertThrowsAnyCause(null, () -> {
+            IndexQuery<Long, Person> qry = new IndexQuery<Long, Person>(Person.class, qryIdx)
+                .setCriteria(between("id", 432, 40));
+
+            return cache.query(qry).getAll();
+        }, IgniteCheckedException.class, "Illegal criterion: lower boundary is greater than the upper boundary: ID[432; 40]");
+
+        Stream.of(
+            Arrays.asList(lt("id", 100), gt("id", 101)),
+            Arrays.asList(eq("id", 100), eq("id", 101)),
+            Arrays.asList(eq("id", 101), eq("id", 100)),
+            Arrays.asList(eq("id", 101), between("id", 19, 40))
+        ).forEach(crit -> {
+            String msg = "Failed to merge criterion " + crit.get(1).toString().replace("id", "ID")
+                + " with previous criteria range " + crit.get(0).toString().replace("id", "ID");
+
+            GridTestUtils.assertThrowsAnyCause(null, () -> {
                 IndexQuery<Long, Person> qry = new IndexQuery<Long, Person>(Person.class, qryIdx)
-                    .setCriteria(
-                        lt("id", Integer.MAX_VALUE),
-                        lt("nonExistedField", Integer.MAX_VALUE));
+                    .setCriteria(crit);
 
                 return cache.query(qry).getAll();
-            },
-            IgniteCheckedException.class, errMsg);
+            }, IgniteCheckedException.class, msg);
+        });
     }
 
     /** */
     @Test
-    public void testRangeQueries() {
+    public void testStopNode() {
         insertData(0, CNT);
 
         IndexQuery<Long, Person> qry = new IndexQuery<Long, Person>(Person.class, qryIdx)
@@ -247,16 +261,16 @@ public class IndexQueryFailoverTest extends GridCommonAbstractTest {
     private void destroyIndex() {
         IndexName idxName = new IndexName(CACHE, CACHE, Person.class.getSimpleName().toUpperCase(), IDX);
 
-        GridCacheContext cctx = ((GatewayProtectedCacheProxy) cache).context();
+        GridCacheContext cctx = ((GatewayProtectedCacheProxy)cache).context();
 
         cctx.kernalContext().indexProcessor()
-            .removeIndex(cctx, idxName, false);
+            .removeIndex(idxName, false);
     }
 
     /** */
     private void insertData(int from, int to) {
         for (int i = from; i < to; i++)
-            cache.put((long) i, new Person(i));
+            cache.put((long)i, new Person(i));
     }
 
     /** */
@@ -287,7 +301,7 @@ public class IndexQueryFailoverTest extends GridCommonAbstractTest {
             if (o == null || getClass() != o.getClass())
                 return false;
 
-            Person person = (Person) o;
+            Person person = (Person)o;
 
             return Objects.equals(id, person.id)
                 && Objects.equals(descId, person.descId);

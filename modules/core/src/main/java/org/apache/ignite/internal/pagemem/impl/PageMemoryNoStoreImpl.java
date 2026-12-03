@@ -42,7 +42,6 @@ import org.apache.ignite.internal.processors.cache.persistence.DataRegionMetrics
 import org.apache.ignite.internal.processors.cache.persistence.pagemem.PageMetrics;
 import org.apache.ignite.internal.processors.cache.persistence.tree.io.PageIO;
 import org.apache.ignite.internal.util.GridUnsafe;
-import org.apache.ignite.internal.util.IgniteUtils;
 import org.apache.ignite.internal.util.OffheapReadWriteLock;
 import org.apache.ignite.internal.util.offheap.GridOffHeapOutOfMemoryException;
 import org.apache.ignite.internal.util.typedef.internal.U;
@@ -110,7 +109,7 @@ public class PageMemoryNoStoreImpl implements PageMemory {
     private static final int SEG_BITS = 4;
 
     /** Number of bits required to store segment index. */
-    private static final int SEG_CNT = (1 << SEG_BITS);
+    public static final int SEG_CNT = (1 << SEG_BITS);
 
     /** Number of bits left to store page index. */
     private static final int IDX_BITS = PageIdUtils.PAGE_IDX_SIZE - SEG_BITS;
@@ -149,15 +148,12 @@ public class PageMemoryNoStoreImpl implements PageMemory {
     private final DataRegionMetricsImpl dataRegionMetrics;
 
     /** */
-    private final AtomicInteger selector = new AtomicInteger();
-
-    /** */
     private final OffheapReadWriteLock rwLock;
 
     /** Concurrency lvl. */
     private final int lockConcLvl = IgniteSystemProperties.getInteger(
         IGNITE_OFFHEAP_LOCK_CONCURRENCY_LEVEL,
-        IgniteUtils.nearestPow2(Runtime.getRuntime().availableProcessors() * 4)
+        U.nearestPow2(Runtime.getRuntime().availableProcessors() * 4, true)
     );
 
     /** */
@@ -369,7 +365,7 @@ public class PageMemoryNoStoreImpl implements PageMemory {
         writePageId(absPtr, pageId);
 
         // TODO pass an argument to decide whether the page should be cleaned.
-        GridUnsafe.setMemory(absPtr + PAGE_OVERHEAD, sysPageSize - PAGE_OVERHEAD, (byte)0);
+        GridUnsafe.zeroMemory(absPtr + PAGE_OVERHEAD, sysPageSize - PAGE_OVERHEAD);
 
         return pageId;
     }
@@ -396,23 +392,6 @@ public class PageMemoryNoStoreImpl implements PageMemory {
     /** {@inheritDoc} */
     @Override public int realPageSize(int grpId) {
         return pageSize();
-    }
-
-    /**
-     * @return Next index.
-     */
-    private int nextRoundRobinIndex() {
-        while (true) {
-            int idx = selector.get();
-
-            int nextIdx = idx + 1;
-
-            if (nextIdx >= segments.length)
-                nextIdx = 0;
-
-            if (selector.compareAndSet(idx, nextIdx))
-                return nextIdx;
-        }
     }
 
     /** {@inheritDoc} */
@@ -586,6 +565,11 @@ public class PageMemoryNoStoreImpl implements PageMemory {
         long actualId = PageIO.getPageId(page + PAGE_OVERHEAD);
 
         rwLock.writeUnlock(page + LOCK_OFFSET, PageIdUtils.tag(actualId));
+    }
+
+    /** {@inheritDoc} */
+    @Override public String pageLockStateInfo(long page) {
+        return rwLock.stateInfo(page + LOCK_OFFSET);
     }
 
     /** {@inheritDoc} */

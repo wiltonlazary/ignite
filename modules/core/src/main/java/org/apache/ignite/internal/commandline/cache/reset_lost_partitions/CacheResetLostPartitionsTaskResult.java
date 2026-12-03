@@ -16,25 +16,23 @@
  */
 package org.apache.ignite.internal.commandline.cache.reset_lost_partitions;
 
-import java.io.IOException;
-import java.io.ObjectInput;
-import java.io.ObjectOutput;
-import java.io.PrintStream;
 import java.util.Map;
-import org.apache.ignite.internal.util.typedef.internal.U;
-import org.apache.ignite.internal.visor.VisorDataTransferObject;
+import java.util.function.Consumer;
+import org.apache.ignite.internal.Order;
+import org.apache.ignite.internal.dto.IgniteDataTransferObject;
 
 /**
  * Result of CacheResetLostPartitionsTask
  */
-public class CacheResetLostPartitionsTaskResult extends VisorDataTransferObject {
+public class CacheResetLostPartitionsTaskResult extends IgniteDataTransferObject {
     /** */
     private static final long serialVersionUID = 0L;
 
     /**
      * Map group name to result execute message.
      */
-    private Map<String, String> msgMap;
+    @Order(0)
+    Map<String, String> msgMap;
 
     /**
      * @param groupName - Cache group name.
@@ -48,14 +46,14 @@ public class CacheResetLostPartitionsTaskResult extends VisorDataTransferObject 
     /**
      * Print job result.
      *
-     * @param out Print stream.
+     * @param printer Printer.
      */
-    public void print(PrintStream out) {
+    public void print(Consumer<String> printer) {
         if (msgMap == null || msgMap.isEmpty())
             return;
 
-        for (String message : msgMap.values())
-            out.println(message);
+        for (String msg : msgMap.values())
+            printer.accept(msg);
     }
 
     /** */
@@ -66,15 +64,5 @@ public class CacheResetLostPartitionsTaskResult extends VisorDataTransferObject 
     /** */
     public void setMessageMap(Map<String, String> messageMap) {
         this.msgMap = messageMap;
-    }
-
-    /** {@inheritDoc} */
-    @Override protected void writeExternalData(ObjectOutput out) throws IOException {
-        U.writeMap(out, msgMap);
-    }
-
-    /** {@inheritDoc} */
-    @Override protected void readExternalData(byte protoVer, ObjectInput in) throws IOException, ClassNotFoundException {
-        msgMap = U.readMap(in);
     }
 }

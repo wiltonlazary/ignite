@@ -33,20 +33,19 @@ import org.apache.ignite.configuration.CacheConfiguration;
 import org.apache.ignite.configuration.IgniteConfiguration;
 import org.apache.ignite.internal.IgniteEx;
 import org.apache.ignite.internal.SecurityCredentialsAttrFilterPredicate;
-import org.apache.ignite.internal.processors.metric.MetricRegistry;
 import org.apache.ignite.internal.processors.security.SecurityContext;
 import org.apache.ignite.internal.util.lang.gridfunc.PredicateMapView;
 import org.apache.ignite.internal.util.typedef.G;
 import org.apache.ignite.internal.util.typedef.X;
+import org.apache.ignite.internal.util.typedef.internal.U;
 import org.apache.ignite.lang.IgniteOutClosure;
 import org.apache.ignite.lang.IgnitePredicate;
-import org.apache.ignite.marshaller.jdk.JdkMarshaller;
+import org.apache.ignite.metric.MetricRegistry;
 import org.apache.ignite.plugin.security.SecurityCredentials;
-import org.apache.ignite.plugin.security.SecurityPermission;
 import org.apache.ignite.plugin.security.SecuritySubject;
 import org.apache.ignite.spi.IgniteSpiException;
 import org.apache.ignite.spi.discovery.DiscoverySpiNodeAuthenticator;
-import org.apache.ignite.spi.discovery.zk.ZookeeperDiscoverySpi;
+import org.apache.ignite.spi.discovery.zk.TestZookeeperDiscoverySpi;
 import org.apache.ignite.spi.discovery.zk.ZookeeperDiscoverySpiMBean;
 import org.apache.ignite.spi.metric.LongMetric;
 import org.apache.ignite.spi.metric.ObjectMetric;
@@ -54,8 +53,8 @@ import org.apache.ignite.testframework.GridTestUtils;
 import org.junit.Test;
 
 import static org.apache.ignite.internal.IgniteNodeAttributes.ATTR_IGNITE_INSTANCE_NAME;
-import static org.apache.ignite.internal.IgniteNodeAttributes.ATTR_SECURITY_SUBJECT_V2;
 import static org.apache.ignite.internal.managers.discovery.GridDiscoveryManager.DISCO_METRICS;
+import static org.apache.ignite.internal.processors.security.SecurityUtils.nodeSecurityContext;
 
 /**
  * Tests for Zookeeper SPI discovery.
@@ -137,8 +136,8 @@ public class ZookeeperDiscoveryMiscTest extends ZookeeperDiscoverySpiTestBase {
         GridTestUtils.runMultiThreaded(new Callable<Void>() {
             @SuppressWarnings("deprecation")
             @Override public Void call() throws Exception {
-                ignite(0).configuration().getMarshaller().marshal(new C1());
-                ignite(0).configuration().getMarshaller().marshal(new C2());
+                marshaller(ignite(0)).marshal(new C1());
+                marshaller(ignite(0)).marshal(new C2());
 
                 return null;
             }
@@ -232,7 +231,7 @@ public class ZookeeperDiscoveryMiscTest extends ZookeeperDiscoverySpiTestBase {
                 IgniteEx grid = grid(i);
 
                 ZookeeperDiscoverySpiMBean bean = getMxBean(grid.context().igniteInstanceName(), "SPIs",
-                    ZookeeperDiscoverySpi.class, ZookeeperDiscoverySpiMBean.class);
+                    TestZookeeperDiscoverySpi.class, ZookeeperDiscoverySpiMBean.class);
 
                 MetricRegistry discoReg = grid.context().metric().registry(DISCO_METRICS);
 
@@ -252,7 +251,7 @@ public class ZookeeperDiscoveryMiscTest extends ZookeeperDiscoverySpiTestBase {
                 assertEquals(cnt - i - 1, bean.getNodesJoined());
                 assertEquals(cnt - i - 1, discoReg.<LongMetric>findMetric("JoinedNodes").value());
 
-                Arrays.asList("LeftNodes", "FailedNodes", "CommunicationErrors").forEach(name -> {
+                Arrays.asList("LeftNodes", "FailedNodes", "CommunicationErrors", "JoinedClientNodes").forEach(name -> {
                     assertEquals(0, discoReg.<LongMetric>findMetric(name).value());
                 });
 
@@ -276,7 +275,7 @@ public class ZookeeperDiscoveryMiscTest extends ZookeeperDiscoverySpiTestBase {
         IgniteEx srv2 = startGrid(2);
 
         ZookeeperDiscoverySpiMBean mbean = getMxBean(srv2.context().igniteInstanceName(), "SPIs",
-                ZookeeperDiscoverySpi.class, ZookeeperDiscoverySpiMBean.class);
+            TestZookeeperDiscoverySpi.class, ZookeeperDiscoverySpiMBean.class);
 
         stopGrid(0);
 
@@ -304,6 +303,8 @@ public class ZookeeperDiscoveryMiscTest extends ZookeeperDiscoverySpiTestBase {
             assertEquals(1, node.cluster().forClients().nodes().size());
             assertEquals(1, node.cluster().forServers().nodes().size());
         }
+
+        assertEquals(1L, grid(0).context().metric().registry(DISCO_METRICS).<LongMetric>findMetric("JoinedClientNodes").value());
 
         startGrid(2);
 
@@ -460,21 +461,19 @@ public class ZookeeperDiscoveryMiscTest extends ZookeeperDiscoverySpiTestBase {
 
         List<Ignite> nodes = G.allGrids();
 
-        JdkMarshaller marsh = new JdkMarshaller();
-
         for (Ignite ignite : nodes) {
             Collection<ClusterNode> nodes0 = ignite.cluster().nodes();
 
             assertEquals(nodes.size(), nodes0.size());
 
             for (ClusterNode node : nodes0) {
-                byte[] secSubj = node.attribute(ATTR_SECURITY_SUBJECT_V2);
+                SecurityContext secCtx = nodeSecurityContext(
+                    ((IgniteEx)ignite).context().marshallerContext().jdkMarshaller(),
+                    U.resolveClassLoader(ignite.configuration()),
+                    node
+                );
 
-                assertNotNull(secSubj);
-
-                ZkTestNodeAuthenticator.TestSecurityContext secCtx = marsh.unmarshal(secSubj, null);
-
-                assertEquals(node.attribute(ATTR_IGNITE_INSTANCE_NAME), secCtx.nodeName);
+                assertEquals(node.attribute(ATTR_IGNITE_INSTANCE_NAME), ((ZkTestNodeAuthenticator.TestSecurityContext)secCtx).nodeName);
             }
         }
     }
@@ -596,26 +595,6 @@ public class ZookeeperDiscoveryMiscTest extends ZookeeperDiscoverySpiTestBase {
             /** {@inheritDoc} */
             @Override public SecuritySubject subject() {
                 return null;
-            }
-
-            /** {@inheritDoc} */
-            @Override public boolean taskOperationAllowed(String taskClsName, SecurityPermission perm) {
-                return true;
-            }
-
-            /** {@inheritDoc} */
-            @Override public boolean cacheOperationAllowed(String cacheName, SecurityPermission perm) {
-                return true;
-            }
-
-            /** {@inheritDoc} */
-            @Override public boolean serviceOperationAllowed(String srvcName, SecurityPermission perm) {
-                return true;
-            }
-
-            /** {@inheritDoc} */
-            @Override public boolean systemOperationAllowed(SecurityPermission perm) {
-                return true;
             }
         }
     }

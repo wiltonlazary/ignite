@@ -1,6 +1,8 @@
 *.log
 /out/
 /work/
+/work-*/
+/tpch-dataset-*/
 */build/
 xcuserdata/
 *.iws
@@ -29,12 +31,14 @@ git-patch-prop-local.sh
 **/dotnet/libs/
 *.classname*
 *.exe
-.mvn/
-mvnw
-mvnw.cmd
+deliveries/docker/apache-ignite/arm64/run.sh
+deliveries/docker/apache-ignite/arm64/apache-ignite-*
+deliveries/docker/apache-ignite/x86_64/run.sh
+deliveries/docker/apache-ignite/x86_64/apache-ignite-*
 
-#Ignore all Intellij IDEA files (except default inspections config)
-.idea/
+#Ignore all Intellij IDEA files (except project icon and default inspections config)
+.idea/*
+!.idea/icon.png
 !.idea/inspectionProfiles/Project_Default.xml
 
 #Visual Studio files
@@ -71,12 +75,10 @@ ipch/
 [Rr]elease*/
 packages
 *.nupkg
+CMakeSettings.json
 
 #CMake temp files
 /modules/platforms/cpp/**/cmake-build**
-
-#Files related to ML manual-runnable tests
-/modules/ml/src/test/resources/manualrun/trees/columntrees.manualrun.properties
 
 #NodeJs files
 /modules/platforms/nodejs/node_modules
@@ -89,6 +91,7 @@ packages
 
 #Ducktape
 /results
+/.ducktests-demo
 .ducktape
 *.pyc
 /tests/venv
@@ -96,3 +99,8 @@ modules/ducktests/tests/docker/build/**
 modules/ducktests/tests/.tox
 modules/ducktests/tests/certs/*
 modules/ducktests/tests/ignitetest.egg-info/**
+modules/ducktests/tests/build/**
+modules/ducktests/tests/dist/**
+/.gigaide/gigaide.properties
+*.bkp
+/.git

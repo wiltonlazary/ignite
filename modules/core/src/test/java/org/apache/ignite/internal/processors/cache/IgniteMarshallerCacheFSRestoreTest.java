@@ -21,8 +21,6 @@ import java.io.FileOutputStream;
 import java.io.OutputStreamWriter;
 import java.io.Writer;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Path;
-import java.nio.file.Paths;
 import org.apache.ignite.Ignite;
 import org.apache.ignite.IgniteCache;
 import org.apache.ignite.IgniteCheckedException;
@@ -30,10 +28,11 @@ import org.apache.ignite.binary.BinaryObject;
 import org.apache.ignite.cache.CacheAtomicityMode;
 import org.apache.ignite.cache.CacheMode;
 import org.apache.ignite.cluster.ClusterNode;
+import org.apache.ignite.cluster.ClusterState;
 import org.apache.ignite.configuration.CacheConfiguration;
+import org.apache.ignite.configuration.DataRegionConfiguration;
 import org.apache.ignite.configuration.DataStorageConfiguration;
 import org.apache.ignite.configuration.IgniteConfiguration;
-import org.apache.ignite.configuration.PersistentStoreConfiguration;
 import org.apache.ignite.internal.IgniteEx;
 import org.apache.ignite.internal.managers.discovery.DiscoveryCustomMessage;
 import org.apache.ignite.internal.processors.marshaller.MappingProposedMessage;
@@ -95,8 +94,11 @@ public class IgniteMarshallerCacheFSRestoreTest extends GridCommonAbstractTest {
         cfg.setCacheConfiguration(singleCacheCfg);
 
         //persistence must be enabled to verify restoring mappings from FS case
-        if (isPersistenceEnabled)
-            cfg.setPersistentStoreConfiguration(new PersistentStoreConfiguration());
+        if (isPersistenceEnabled) {
+            cfg.setDataStorageConfiguration(new DataStorageConfiguration()
+                .setDefaultDataRegionConfiguration(new DataRegionConfiguration()
+                    .setPersistenceEnabled(true)));
+        }
 
         return cfg;
     }
@@ -104,22 +106,13 @@ public class IgniteMarshallerCacheFSRestoreTest extends GridCommonAbstractTest {
     /** {@inheritDoc} */
     @Override protected void afterTest() throws Exception {
         stopAllGrids();
-        cleanUpWorkDir();
+        U.delete(sharedFileTree().marshaller());
         cleanPersistenceDir();
     }
 
     /** {@inheritDoc} */
     @Override protected void beforeTest() throws Exception {
         cleanPersistenceDir();
-    }
-
-    /**
-     *
-     */
-    private void cleanUpWorkDir() throws Exception {
-        String workDir = U.defaultWorkDirectory();
-
-        U.delete(U.resolveWorkDirectory(workDir, DataStorageConfiguration.DFLT_MARSHALLER_PATH, false));
     }
 
     /**
@@ -175,7 +168,7 @@ public class IgniteMarshallerCacheFSRestoreTest extends GridCommonAbstractTest {
 
         String fileName = typeId + ".classname0";
 
-        File marshStoreDir = U.resolveWorkDirectory(U.defaultWorkDirectory(), DataStorageConfiguration.DFLT_MARSHALLER_PATH, false);
+        File marshStoreDir = sharedFileTree().mkdirMarshaller();
 
         try (FileOutputStream out = new FileOutputStream(new File(marshStoreDir, fileName))) {
             try (Writer writer = new OutputStreamWriter(out, StandardCharsets.UTF_8)) {
@@ -199,7 +192,7 @@ public class IgniteMarshallerCacheFSRestoreTest extends GridCommonAbstractTest {
 
         Ignite ig = startGrids(3);
 
-        ig.active(true);
+        ig.cluster().state(ClusterState.ACTIVE);
 
         ig.cache(DEFAULT_CACHE_NAME).put(0, new SimpleValue(0, "value0"));
 
@@ -211,7 +204,7 @@ public class IgniteMarshallerCacheFSRestoreTest extends GridCommonAbstractTest {
             startGrid(0);
         }
         catch (IgniteCheckedException e) {
-            verifyException((IgniteCheckedException) e.getCause());
+            verifyException((IgniteCheckedException)e.getCause());
         }
     }
 
@@ -219,9 +212,9 @@ public class IgniteMarshallerCacheFSRestoreTest extends GridCommonAbstractTest {
      * Class name for CustomClass class mapping file gets cleaned up from file system.
      */
     private void corruptMarshallerStorage() throws Exception {
-        Path marshallerDir = Paths.get(U.defaultWorkDirectory(), DataStorageConfiguration.DFLT_MARSHALLER_PATH);
+        File marshallerDir = sharedFileTree().marshaller();
 
-        File[] storedMappingsFiles = marshallerDir.toFile().listFiles();
+        File[] storedMappingsFiles = marshallerDir.listFiles();
 
         assert storedMappingsFiles.length == 1;
 
@@ -257,8 +250,8 @@ public class IgniteMarshallerCacheFSRestoreTest extends GridCommonAbstractTest {
             @Override public IgniteFuture<?> onDiscovery(
                 DiscoveryNotification notification
             ) {
-                DiscoveryCustomMessage customMsg = notification.getCustomMsgData() == null ? null
-                    : (DiscoveryCustomMessage) U.field(notification.getCustomMsgData(), "delegate");
+                DiscoveryCustomMessage customMsg = notification.customMessage() == null ? null
+                    : U.unwrapCustomMessage(notification.customMessage());
 
                 if (customMsg != null) {
                     //don't want to make this class public, using equality of class name instead of instanceof operator

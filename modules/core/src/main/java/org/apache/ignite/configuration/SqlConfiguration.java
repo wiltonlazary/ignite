@@ -27,6 +27,9 @@ public class SqlConfiguration {
     /** Default SQL query history size. */
     public static final int DFLT_SQL_QUERY_HISTORY_SIZE = 1000;
 
+    /** Default SQL plan history size. */
+    public static final int DFLT_SQL_PLAN_HISTORY_SIZE = 1000;
+
     /** Default query timeout. */
     public static final long DFLT_QRY_TIMEOUT = 0;
 
@@ -45,8 +48,21 @@ public class SqlConfiguration {
     /** SQL query history size. */
     private int sqlQryHistSize = DFLT_SQL_QUERY_HISTORY_SIZE;
 
-    /** Enable validation of key & values against sql schema. */
+    /** SQL plan history size. */
+    private int sqlPlanHistSize = -1;
+
+    /**
+     * Enables validation of cache keys and values against the SQL schema that describes the cache.
+     * Ignite always enforces nullability and length/precision constraints for indexed columns and fields
+     * that declare them. When this flag is {@code true}, Ignite also validates runtime types for every
+     * column, including non-indexed ones. A mismatch stops the operation: SQL clients receive an
+     * IgniteSQLException and key-value API callers get a CacheException.
+     * Disabled by default.
+     */
     private boolean validationEnabled;
+
+    /** SQL query engines configuration. */
+    private QueryEngineConfiguration[] enginesConfiguration;
 
     /**
      * Defines the default query timeout.
@@ -105,6 +121,30 @@ public class SqlConfiguration {
     }
 
     /**
+     * Number of SQL plan history elements to keep in memory. If not provided, then default value {@code -1} applies when
+     * the indexing module is in use and {@link #DFLT_SQL_PLAN_HISTORY_SIZE} is used for other engines. If provided value
+     * is less or equals 0, then gathering SQL plan history will be switched off.
+     *
+     * @return SQL plan history size.
+     */
+    public int getSqlPlanHistorySize() {
+        return sqlPlanHistSize;
+    }
+
+    /**
+     * Sets number of SQL plan history elements kept in memory. If not explicitly set, then default value {@code -1}
+     * applies when the indexing module is in use and {@link #DFLT_SQL_PLAN_HISTORY_SIZE} is used for other engines.
+     *
+     * @param size Number of SQL plan history elements kept in memory.
+     * @return {@code this} for chaining.
+     */
+    public SqlConfiguration setSqlPlanHistorySize(int size) {
+        sqlPlanHistSize = size;
+
+        return this;
+    }
+
+    /**
      * Gets SQL schemas to be created on node startup.
      * <p>
      * See {@link #setSqlSchemas(String...)} for more information.
@@ -155,25 +195,60 @@ public class SqlConfiguration {
     }
 
     /**
-     * Is key & value validation enabled.
+     * Returns whether Ignite validates cache keys and values against the declared SQL schema before
+     * applying DML operations such as {@code INSERT}, {@code MERGE}, {@code UPDATE} and cache API calls that
+     * modify data. When enabled, Ignite checks that each property uses a runtime type compatible
+     * with the column definition (including for non-indexed columns). Violations raise an IgniteSQLException
+     * for SQL operations or a CacheException for cache API updates.
      *
-     * @return {@code true} When key & value shall be validated against SQL schema.
+     * @return {@code true} if key and value validation against the SQL schema is enabled; {@code false} otherwise.
      */
     public boolean isValidationEnabled() {
         return validationEnabled;
     }
 
     /**
-     * Enable/disable key & value validation.
+     * Enables or disables validation of cache keys and values against the SQL schema.
      *
-     * @param validationEnabled {@code true} When key & value shall be validated against SQL schema.
-     * Default value is {@code false}.
+     * @param validationEnabled {@code true} to validate key and value objects against the SQL schema and reject
+     * data that violates declared types or constraints; {@code false} to skip these checks. The default value
+     * is {@code false}.
      * @return {@code this} for chaining.
      */
     public SqlConfiguration setValidationEnabled(boolean validationEnabled) {
         this.validationEnabled = validationEnabled;
 
         return this;
+    }
+
+    /**
+     * Sets query engines configuration.
+     * <p>
+     * There are several engines to execute SQL queries can be configured. If configured more than one engine, exact
+     * engine to execute the query can be chosen in run-time by {@code queryEngine} JDBC connection property or by
+     * {@code QUERY_ENGINE('engineName')} SQL query hint. If no query engine is explicitly chosen, default query engine
+     * will be used (see {@link QueryEngineConfiguration#setDefault(boolean)}).
+     * <p>
+     * When this property is not set, the query engines found on the classpath are used: the Calcite-based engine
+     * (the ignite-calcite module) is the default one and the H2-based engine (the ignite-indexing module), if present,
+     * can be chosen in run-time. If only one of the modules is on the classpath, its engine is used for all queries.
+     *
+     * @param enginesConfiguration Query engines configuration.
+     * @return {@code this} for chaining.
+     */
+    public SqlConfiguration setQueryEnginesConfiguration(QueryEngineConfiguration... enginesConfiguration) {
+        this.enginesConfiguration = enginesConfiguration == null ? null : enginesConfiguration.clone();
+
+        return this;
+    }
+
+    /**
+     * Gets query engines configuration.
+     *
+     * @return Query engines configuration.
+     */
+    public QueryEngineConfiguration[] getQueryEnginesConfiguration() {
+        return enginesConfiguration == null ? null : enginesConfiguration.clone();
     }
 
     /** {@inheritDoc} */

@@ -18,7 +18,6 @@
 package org.apache.ignite.internal.processors.cache.distributed.dht;
 
 import java.util.Collection;
-import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -41,11 +40,9 @@ import org.apache.ignite.internal.processors.cache.distributed.dht.topology.Grid
 import org.apache.ignite.internal.processors.cache.distributed.near.GridNearTxPrepareResponse;
 import org.apache.ignite.internal.processors.cache.transactions.IgniteInternalTx;
 import org.apache.ignite.internal.processors.cache.transactions.IgniteTxEntry;
+import org.apache.ignite.internal.processors.cache.transactions.IgniteTxKey;
 import org.apache.ignite.internal.processors.cache.transactions.IgniteTxLocalAdapter;
-import org.apache.ignite.internal.processors.cache.transactions.TxCounters;
 import org.apache.ignite.internal.processors.cache.version.GridCacheVersion;
-import org.apache.ignite.internal.processors.tracing.NoopSpan;
-import org.apache.ignite.internal.processors.tracing.Span;
 import org.apache.ignite.internal.util.F0;
 import org.apache.ignite.internal.util.GridLeanMap;
 import org.apache.ignite.internal.util.GridLeanSet;
@@ -85,19 +82,16 @@ public abstract class GridDhtTxLocalAdapter extends IgniteTxLocalAdapter {
         AtomicReferenceFieldUpdater.newUpdater(GridDhtTxLocalAdapter.class, IgniteInternalFuture.class, "lockFut");
 
     /** Near mappings. */
-    protected Map<UUID, GridDistributedTxMapping> nearMap = new ConcurrentHashMap<>();
+    protected final Map<UUID, GridDistributedTxMapping> nearMap = new ConcurrentHashMap<>();
 
     /** DHT mappings. */
-    protected Map<UUID, GridDistributedTxMapping> dhtMap = new ConcurrentHashMap<>();
+    protected final Map<UUID, GridDistributedTxMapping> dhtMap = new ConcurrentHashMap<>();
 
     /** Mapped flag. */
     protected volatile boolean mapped;
 
     /** */
     protected boolean explicitLock;
-
-    /** Versions of pending locks for entries of this tx. */
-    private Collection<GridCacheVersion> pendingVers;
 
     /** Flag indicating that originating node has near cache. */
     private boolean nearOnOriginatingNode;
@@ -108,9 +102,6 @@ public abstract class GridDhtTxLocalAdapter extends IgniteTxLocalAdapter {
     /** Enlist or lock future what is currently in progress. */
     @GridToStringExclude
     protected volatile IgniteInternalFuture<?> lockFut;
-
-    /** Tracing span. */
-    private Span span = NoopSpan.INSTANCE;
 
     /**
      * @param xidVer Transaction version.
@@ -253,20 +244,6 @@ public abstract class GridDhtTxLocalAdapter extends IgniteTxLocalAdapter {
     }
 
     /**
-     * @return Versions for all pending locks that were in queue before tx locks were released.
-     */
-    Collection<GridCacheVersion> pendingVersions() {
-        return pendingVers == null ? Collections.<GridCacheVersion>emptyList() : pendingVers;
-    }
-
-    /**
-     * @param pendingVers Versions for all pending locks that were in queue before tx locsk were released.
-     */
-    public void pendingVersions(Collection<GridCacheVersion> pendingVers) {
-        this.pendingVers = pendingVers;
-    }
-
-    /**
      * Map explicit locks.
      */
     protected void mapExplicitLocks() {
@@ -284,7 +261,7 @@ public abstract class GridDhtTxLocalAdapter extends IgniteTxLocalAdapter {
             for (IgniteTxEntry e : allEntries()) {
                 assert e.cached() != null;
 
-                GridCacheContext cacheCtx = e.cached().context();
+                GridCacheContext<?, ?> cacheCtx = e.cached().context();
 
                 if (cacheCtx.isNear())
                     continue;
@@ -386,12 +363,20 @@ public abstract class GridDhtTxLocalAdapter extends IgniteTxLocalAdapter {
     }
 
     /**
-     * @param nodeId Node ID.
-     * @param entry Entry to remove.
-     * @return {@code True} if was removed.
+     * Removes tx entry from local DHT transaction state and all DHT/near mappings.
+     *
+     * @param key Tx key.
      */
-    boolean removeNearMapping(UUID nodeId, GridCacheEntryEx entry) {
-        return removeMapping(nodeId, entry, nearMap);
+    public void clearEntry(IgniteTxKey key) {
+        IgniteTxEntry txEntry = entry(key);
+
+        if (txEntry == null)
+            return;
+
+        removeEntryFromMappings(txEntry, dhtMap);
+        removeEntryFromMappings(txEntry, nearMap);
+
+        txState().removeEntry(key);
     }
 
     /**
@@ -422,6 +407,19 @@ public abstract class GridDhtTxLocalAdapter extends IgniteTxLocalAdapter {
         }
         else
             return map.remove(nodeId) != null;
+    }
+
+    /**
+     * @param txEntry Entry.
+     * @param map Mappings.
+     */
+    private void removeEntryFromMappings(IgniteTxEntry txEntry, Map<UUID, GridDistributedTxMapping> map) {
+        for (Map.Entry<UUID, GridDistributedTxMapping> e : map.entrySet()) {
+            GridDistributedTxMapping mapping = e.getValue();
+
+            if (mapping.removeEntry(txEntry) && mapping.empty())
+                map.remove(e.getKey(), mapping);
+        }
     }
 
     /**
@@ -471,13 +469,13 @@ public abstract class GridDhtTxLocalAdapter extends IgniteTxLocalAdapter {
         assert state == PREPARING : "Invalid tx state for " +
             "adding entry [msgId=" + msgId + ", e=" + e + ", tx=" + this + ']';
 
-        e.unmarshal(cctx, false, cctx.deploy().globalLoader());
+        e.initializeContext(cctx, topVer, false);
 
         checkInternal(e.txKey());
 
-        GridCacheContext cacheCtx = e.context();
+        GridCacheContext<?, ?> cacheCtx = e.context();
 
-        GridDhtCacheAdapter dhtCache = cacheCtx.isNear() ? cacheCtx.near().dht() : cacheCtx.dht();
+        GridDhtCacheAdapter<?, ?> dhtCache = cacheCtx.isNear() ? cacheCtx.near().dht() : cacheCtx.dht();
 
         try {
             IgniteTxEntry existing = entry(e.txKey());
@@ -536,6 +534,8 @@ public abstract class GridDhtTxLocalAdapter extends IgniteTxLocalAdapter {
      * @param accessTtl TTL for read operation.
      * @param needRetVal Return value flag.
      * @param skipStore Skip store flag.
+     * @param skipReadThrough Skip read-through cache store flag.
+     * @param keepBinaryInInterceptor Handle binary in interceptor operation flag.
      * @param keepBinary Keep binary flag.
      * @param nearCache {@code True} if near cache enabled on originating node.
      * @return Lock future.
@@ -550,7 +550,10 @@ public abstract class GridDhtTxLocalAdapter extends IgniteTxLocalAdapter {
         long createTtl,
         long accessTtl,
         boolean skipStore,
+        boolean skipReadThrough,
+        boolean keepBinaryInInterceptor,
         boolean keepBinary,
+        long waitTimeout,
         boolean nearCache
     ) {
         try {
@@ -580,7 +583,7 @@ public abstract class GridDhtTxLocalAdapter extends IgniteTxLocalAdapter {
             try {
                 AffinityTopologyVersion topVer = topologyVersion();
 
-                GridDhtCacheAdapter dhtCache = cacheCtx.isNear() ? cacheCtx.near().dht() : cacheCtx.dht();
+                GridDhtCacheAdapter<?, ?> dhtCache = cacheCtx.isNear() ? cacheCtx.near().dht() : cacheCtx.dht();
 
                 // Enlist locks into transaction.
                 for (int i = 0; i < entries.size(); i++) {
@@ -622,6 +625,8 @@ public abstract class GridDhtTxLocalAdapter extends IgniteTxLocalAdapter {
                             -1L,
                             null,
                             skipStore,
+                            skipReadThrough,
+                            keepBinaryInInterceptor,
                             keepBinary,
                             nearCache);
 
@@ -665,7 +670,10 @@ public abstract class GridDhtTxLocalAdapter extends IgniteTxLocalAdapter {
                 createTtl,
                 accessTtl,
                 skipStore,
-                keepBinary);
+                skipReadThrough,
+                keepBinaryInInterceptor,
+                keepBinary,
+                waitTimeout);
         }
         catch (IgniteCheckedException e) {
             setRollbackOnly();
@@ -683,6 +691,8 @@ public abstract class GridDhtTxLocalAdapter extends IgniteTxLocalAdapter {
      * @param createTtl TTL for create operation.
      * @param accessTtl TTL for read operation.
      * @param skipStore Skip store flag.
+     * @param skipReadThrough Skip read-through cache store flag.
+     * @param keepBinaryInInterceptor Handle binary in interceptor operation flag.
      * @return Future for lock acquisition.
      */
     private IgniteInternalFuture<GridCacheReturn> obtainLockAsync(
@@ -694,7 +704,10 @@ public abstract class GridDhtTxLocalAdapter extends IgniteTxLocalAdapter {
         final long createTtl,
         final long accessTtl,
         boolean skipStore,
-        boolean keepBinary) {
+        boolean skipReadThrough,
+        boolean keepBinaryInInterceptor,
+        boolean keepBinary,
+        long waitTimeout) {
         if (log.isDebugEnabled())
             log.debug("Before acquiring transaction lock on keys [keys=" + passedKeys + ']');
 
@@ -706,41 +719,56 @@ public abstract class GridDhtTxLocalAdapter extends IgniteTxLocalAdapter {
 
         long timeout = remainingTime();
 
-        if (timeout == -1)
-            return new GridFinishedFuture<>(timeoutException());
+        if (timeout == -1) {
+            return new GridFinishedFuture<>(timeoutException("The transaction has already finished with timeout " +
+                "before attempting to acquire a data lock"));
+        }
 
         if (isRollbackOnly())
             return new GridFinishedFuture<>(rollbackException());
 
         IgniteInternalFuture<Boolean> fut = dhtCache.lockAllAsyncInternal(passedKeys,
             timeout,
+            waitTimeout,
             this,
-            isInvalidate(),
             read,
             needRetVal,
-            isolation,
             createTtl,
             accessTtl,
-            CU.empty0(),
             skipStore,
+            skipReadThrough,
+            keepBinaryInInterceptor,
             keepBinary);
 
         return new GridEmbeddedFuture<>(
             fut,
-            new PLC1<GridCacheReturn>(ret) {
+            new PLC1<GridCacheReturn>(ret, true, !CU.isWaitTimeoutExpiresFirst(waitTimeout, timeout)) {
                 @Override protected GridCacheReturn postLock(GridCacheReturn ret) throws IgniteCheckedException {
-                    if (log.isDebugEnabled())
-                        log.debug("Acquired transaction lock on keys: " + passedKeys);
+                    assert fut.error() == null : "Lock future completed with an error: " + fut.error();
 
-                    postLockWrite(cacheCtx,
-                        passedKeys,
-                        ret,
-                        /*remove*/false,
-                        /*retval*/false,
-                        /*read*/read,
-                        accessTtl,
-                        CU.empty0(),
-                        /*computeInvoke*/false);
+                    boolean success = Boolean.TRUE.equals(fut.get());
+
+                    ret.success(success);
+
+                    if (log.isDebugEnabled()) {
+                        if (ret.success())
+                            log.debug("Successfully acquired transaction lock on keys: " + passedKeys);
+                        else
+                            log.debug("Failed to acquire transaction lock on keys: " + passedKeys);
+                    }
+
+                    if (ret.success()) {
+                        postLockWrite(cacheCtx,
+                            passedKeys,
+                            ret,
+                            /*remove*/false,
+                            /*retval*/false,
+                            /*read*/read,
+                            accessTtl,
+                            CU.empty0(),
+                            /*computeInvoke*/false,
+                            /*skipIfLockLost*/CU.isWaitTimeoutExpiresFirst(waitTimeout, timeout));
+                    }
 
                     return ret;
                 }
@@ -847,13 +875,6 @@ public abstract class GridDhtTxLocalAdapter extends IgniteTxLocalAdapter {
     }
 
     /**
-     * @return Lock future.
-     */
-    public IgniteInternalFuture<?> lockFuture() {
-        return lockFut;
-    }
-
-    /**
      * Atomically updates lock future.
      *
      * @param oldFut Old future.
@@ -914,7 +935,7 @@ public abstract class GridDhtTxLocalAdapter extends IgniteTxLocalAdapter {
 
     /**
      * @param prepFut Prepare future.
-     * @return If transaction if finished on prepare step returns future which is completed after transaction finish.
+     * @return If transaction is finished on prepare step returns future which is completed after transaction finish.
      */
     protected final IgniteInternalFuture<GridNearTxPrepareResponse> chainOnePhasePrepare(
         final GridDhtTxPrepareFuture prepFut) {
@@ -930,39 +951,9 @@ public abstract class GridDhtTxLocalAdapter extends IgniteTxLocalAdapter {
         return prepFut;
     }
 
-    /**
-     * @return Tracing span.
-     */
-    public Span span() {
-        return span;
-    }
-
-    /**
-     * @param span New tracing span.
-     */
-    public void span(Span span) {
-        this.span = span;
-    }
-
     /** {@inheritDoc} */
     @Override public String toString() {
         return GridToStringBuilder.toString(GridDhtTxLocalAdapter.class, this, "nearNodes", nearMap.keySet(),
             "dhtNodes", dhtMap.keySet(), "explicitLock", explicitLock, "super", super.toString());
-    }
-
-    /**
-     * Increments lock counter.
-     */
-    public void incrementLockCounter() {
-        txCounters(true).incrementLockCounter();
-    }
-
-    /**
-     * @return Current value of lock counter.
-     */
-    public int lockCounter() {
-        TxCounters txCntrs = txCounters(false);
-
-        return txCntrs != null ? txCntrs.lockCounter() : 0;
     }
 }

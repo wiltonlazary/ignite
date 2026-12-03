@@ -25,6 +25,8 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.ListIterator;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -36,7 +38,10 @@ import javax.cache.CacheException;
 import javax.cache.expiry.ExpiryPolicy;
 import javax.cache.processor.EntryProcessor;
 import org.apache.ignite.IgniteCheckedException;
+import org.apache.ignite.cache.ReadRepairStrategy;
 import org.apache.ignite.cluster.ClusterNode;
+import org.apache.ignite.failure.FailureContext;
+import org.apache.ignite.failure.FailureType;
 import org.apache.ignite.internal.IgniteInternalFuture;
 import org.apache.ignite.internal.NodeStoppingException;
 import org.apache.ignite.internal.cluster.ClusterTopologyCheckedException;
@@ -57,22 +62,16 @@ import org.apache.ignite.internal.processors.cache.IgniteCacheExpiryPolicy;
 import org.apache.ignite.internal.processors.cache.KeyCacheObject;
 import org.apache.ignite.internal.processors.cache.distributed.GridDistributedCacheEntry;
 import org.apache.ignite.internal.processors.cache.distributed.GridDistributedTxMapping;
+import org.apache.ignite.internal.processors.cache.distributed.GridNearUnlockRequest;
 import org.apache.ignite.internal.processors.cache.distributed.dht.GridDhtCacheEntry;
 import org.apache.ignite.internal.processors.cache.distributed.dht.GridDhtTxFinishFuture;
 import org.apache.ignite.internal.processors.cache.distributed.dht.GridDhtTxLocalAdapter;
 import org.apache.ignite.internal.processors.cache.distributed.dht.GridDhtTxPrepareFuture;
-import org.apache.ignite.internal.processors.cache.distributed.dht.GridInvokeValue;
 import org.apache.ignite.internal.processors.cache.distributed.dht.colocated.GridDhtDetachedCacheEntry;
 import org.apache.ignite.internal.processors.cache.distributed.near.consistency.GridNearReadRepairCheckOnlyFuture;
 import org.apache.ignite.internal.processors.cache.distributed.near.consistency.GridNearReadRepairFuture;
 import org.apache.ignite.internal.processors.cache.distributed.near.consistency.IgniteConsistencyViolationException;
 import org.apache.ignite.internal.processors.cache.dr.GridCacheDrInfo;
-import org.apache.ignite.internal.processors.cache.mvcc.MvccCoordinator;
-import org.apache.ignite.internal.processors.cache.mvcc.MvccCoordinatorChangeAware;
-import org.apache.ignite.internal.processors.cache.mvcc.MvccProcessor;
-import org.apache.ignite.internal.processors.cache.mvcc.MvccSnapshot;
-import org.apache.ignite.internal.processors.cache.mvcc.MvccSnapshotFuture;
-import org.apache.ignite.internal.processors.cache.mvcc.MvccUtils;
 import org.apache.ignite.internal.processors.cache.transactions.IgniteInternalTx;
 import org.apache.ignite.internal.processors.cache.transactions.IgniteTxEntry;
 import org.apache.ignite.internal.processors.cache.transactions.IgniteTxKey;
@@ -81,10 +80,8 @@ import org.apache.ignite.internal.processors.cache.transactions.TransactionProxy
 import org.apache.ignite.internal.processors.cache.transactions.TransactionProxyImpl;
 import org.apache.ignite.internal.processors.cache.transactions.TransactionProxyRollbackOnlyImpl;
 import org.apache.ignite.internal.processors.cache.version.GridCacheVersion;
-import org.apache.ignite.internal.processors.query.EnlistOperation;
-import org.apache.ignite.internal.processors.query.UpdateSourceIterator;
 import org.apache.ignite.internal.processors.timeout.GridTimeoutObject;
-import org.apache.ignite.internal.processors.tracing.MTC;
+import org.apache.ignite.internal.transactions.IgniteTxHeuristicCheckedException;
 import org.apache.ignite.internal.transactions.IgniteTxOptimisticCheckedException;
 import org.apache.ignite.internal.transactions.IgniteTxRollbackCheckedException;
 import org.apache.ignite.internal.transactions.IgniteTxTimeoutCheckedException;
@@ -96,41 +93,34 @@ import org.apache.ignite.internal.util.future.GridFinishedFuture;
 import org.apache.ignite.internal.util.future.GridFutureAdapter;
 import org.apache.ignite.internal.util.lang.GridClosureException;
 import org.apache.ignite.internal.util.lang.GridInClosure3;
-import org.apache.ignite.internal.util.lang.GridPlainRunnable;
 import org.apache.ignite.internal.util.tostring.GridToStringExclude;
-import org.apache.ignite.internal.util.typedef.C1;
-import org.apache.ignite.internal.util.typedef.C2;
 import org.apache.ignite.internal.util.typedef.CI1;
-import org.apache.ignite.internal.util.typedef.CI2;
 import org.apache.ignite.internal.util.typedef.CX1;
 import org.apache.ignite.internal.util.typedef.F;
+import org.apache.ignite.internal.util.typedef.X;
+import org.apache.ignite.internal.util.typedef.internal.A;
 import org.apache.ignite.internal.util.typedef.internal.CU;
 import org.apache.ignite.internal.util.typedef.internal.S;
 import org.apache.ignite.internal.util.typedef.internal.U;
 import org.apache.ignite.lang.IgniteBiClosure;
-import org.apache.ignite.lang.IgniteBiTuple;
-import org.apache.ignite.lang.IgniteClosure;
-import org.apache.ignite.lang.IgniteInClosure;
 import org.apache.ignite.lang.IgniteUuid;
 import org.apache.ignite.plugin.security.SecurityPermission;
+import org.apache.ignite.thread.IgniteThread;
 import org.apache.ignite.transactions.TransactionConcurrency;
+import org.apache.ignite.transactions.TransactionException;
 import org.apache.ignite.transactions.TransactionIsolation;
 import org.apache.ignite.transactions.TransactionState;
+import org.apache.ignite.transactions.TransactionTimeoutException;
 import org.jetbrains.annotations.Nullable;
 
+import static org.apache.ignite.cache.CacheWriteSynchronizationMode.FULL_SYNC;
 import static org.apache.ignite.events.EventType.EVT_CACHE_OBJECT_READ;
 import static org.apache.ignite.internal.processors.cache.GridCacheOperation.CREATE;
 import static org.apache.ignite.internal.processors.cache.GridCacheOperation.DELETE;
-import static org.apache.ignite.internal.processors.cache.GridCacheOperation.NOOP;
 import static org.apache.ignite.internal.processors.cache.GridCacheOperation.READ;
 import static org.apache.ignite.internal.processors.cache.GridCacheOperation.TRANSFORM;
 import static org.apache.ignite.internal.processors.cache.GridCacheOperation.UPDATE;
-import static org.apache.ignite.internal.processors.cache.transactions.IgniteTxEntry.SER_READ_EMPTY_ENTRY_VER;
 import static org.apache.ignite.internal.processors.cache.transactions.IgniteTxEntry.SER_READ_NOT_EMPTY_VER;
-import static org.apache.ignite.internal.processors.tracing.MTC.TraceSurroundings;
-import static org.apache.ignite.internal.processors.tracing.SpanType.TX_NEAR_ENLIST_READ;
-import static org.apache.ignite.internal.processors.tracing.SpanType.TX_NEAR_ENLIST_WRITE;
-import static org.apache.ignite.transactions.TransactionState.ACTIVE;
 import static org.apache.ignite.transactions.TransactionState.COMMITTED;
 import static org.apache.ignite.transactions.TransactionState.COMMITTING;
 import static org.apache.ignite.transactions.TransactionState.MARKED_ROLLBACK;
@@ -144,7 +134,7 @@ import static org.apache.ignite.transactions.TransactionState.UNKNOWN;
  * Replicated user transaction.
  */
 @SuppressWarnings("unchecked")
-public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeoutObject, AutoCloseable, MvccCoordinatorChangeAware {
+public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeoutObject, AutoCloseable {
     /** Prepare future updater. */
     private static final AtomicReferenceFieldUpdater<GridNearTxLocal, IgniteInternalFuture> PREP_FUT_UPD =
         AtomicReferenceFieldUpdater.newUpdater(GridNearTxLocal.class, IgniteInternalFuture.class, "prepFut");
@@ -153,9 +143,8 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
     private static final AtomicReferenceFieldUpdater<GridNearTxLocal, NearTxFinishFuture> FINISH_FUT_UPD =
         AtomicReferenceFieldUpdater.newUpdater(GridNearTxLocal.class, NearTxFinishFuture.class, "finishFut");
 
-    /** */
-    private static final String TX_TYPE_MISMATCH_ERR_MSG =
-        "SQL queries and cache operations may not be used in the same transaction.";
+    /** Exception message. */
+    public static final String SAVEPOINTS_EXPLICIT_TX_ONLY = "Savepoints can be used only inside explicit transactions.";
 
     /** DHT mappings. */
     private final IgniteTxMappings mappings;
@@ -192,13 +181,13 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
     /**
      * Counts how much time this transaction has spent on system calls, in nanoseconds.
      */
-    private final AtomicLong systemTime = new AtomicLong(0);
+    private final AtomicLong sysTime = new AtomicLong(0);
 
     /**
      * Stores the nano time value when current system time has started, or <code>0</code> if no system section
      * is running currently.
      */
-    private final AtomicLong systemStartTime = new AtomicLong(0);
+    private final AtomicLong sysStartTime = new AtomicLong(0);
 
     /**
      * Stores the nano time value when prepare step has started, or <code>0</code> if no prepare step
@@ -235,17 +224,8 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
     /** Tx label. */
     @Nullable private final String lb;
 
-    /** Whether this is Mvcc transaction or not.<p>
-     * {@code null} means there haven't been any calls made on this transaction, and first operation will give this
-     * field actual value.
-     */
-    private Boolean mvccOp;
-
-    /** */
-    private long qryId = MVCC_TRACKER_ID_NA;
-
-    /** */
-    private long crdVer;
+    /** Savepoints created for this transaction. Guarded by {@code this}. */
+    private List<TxSavepoint> savepoints;
 
     /**
      * @param ctx Cache registry.
@@ -257,13 +237,11 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
      * @param isolation Isolation.
      * @param timeout Timeout.
      * @param storeEnabled Store enabled flag.
-     * @param mvccOp Whether this transaction was started via SQL API or not, or {@code null} if unknown.
      * @param txSize Transaction size.
      * @param subjId Subject ID.
      * @param taskNameHash Task name hash code.
      * @param lb Label.
      * @param txDumpsThrottling Log throttling information.
-     * @param tracingEnabled {@code true} if the transaction should be traced.
      */
     public GridNearTxLocal(
         GridCacheSharedContext ctx,
@@ -275,13 +253,11 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
         TransactionIsolation isolation,
         long timeout,
         boolean storeEnabled,
-        Boolean mvccOp,
         int txSize,
         @Nullable UUID subjId,
         int taskNameHash,
         @Nullable String lb,
-        IgniteTxManager.TxDumpsThrottling txDumpsThrottling,
-        boolean tracingEnabled
+        IgniteTxManager.TxDumpsThrottling txDumpsThrottling
     ) {
         super(
             ctx,
@@ -304,13 +280,9 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
 
         mappings = implicitSingle ? new IgniteTxMappingsSingleImpl() : new IgniteTxMappingsImpl();
 
-        this.mvccOp = mvccOp;
-
         this.txDumpsThrottling = txDumpsThrottling;
 
         initResult();
-
-        trackTimeout = timeout() > 0 && !implicit() && cctx.time().addTimeoutObject(this);
     }
 
     /** {@inheritDoc} */
@@ -460,7 +432,8 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
     ) {
         return (IgniteInternalFuture<GridCacheReturn>)putAllAsync0(cacheCtx,
             entryTopVer,
-            map,
+            map.keySet(),
+            map.values(),
             null,
             null,
             null,
@@ -495,20 +468,20 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
     /**
      * @param cacheCtx Cache context.
      * @param key Key.
-     * @param entryProcessor Entry processor.
+     * @param entryProc Entry processor.
      * @param invokeArgs Optional arguments for entry processor.
      * @return Operation future.
      */
     public <K, V> IgniteInternalFuture<GridCacheReturn> invokeAsync(GridCacheContext cacheCtx,
         @Nullable AffinityTopologyVersion entryTopVer,
         K key,
-        EntryProcessor<K, V, Object> entryProcessor,
+        EntryProcessor<K, V, Object> entryProc,
         Object... invokeArgs) {
         return (IgniteInternalFuture)putAsync0(cacheCtx,
             entryTopVer,
             key,
             null,
-            entryProcessor,
+            entryProc,
             invokeArgs,
             true,
             null);
@@ -516,20 +489,26 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
 
     /**
      * @param cacheCtx Cache context.
-     * @param map Entry processors map.
+     * @param keySet Keys to store.
+     * @param invokeVals Iterator of entry processors for invoke operation.
      * @param invokeArgs Optional arguments for entry processor.
      * @return Operation future.
      */
-    public <K, V, T> IgniteInternalFuture<GridCacheReturn> invokeAsync(
+    public <K, V> IgniteInternalFuture<GridCacheReturn> invokeAsync(
         GridCacheContext cacheCtx,
         @Nullable AffinityTopologyVersion entryTopVer,
-        @Nullable Map<? extends K, ? extends EntryProcessor<K, V, Object>> map,
+        @Nullable Set<? extends K> keySet,
+        @Nullable Collection<? extends EntryProcessor<K, V, Object>> invokeVals,
         Object... invokeArgs
     ) {
+        A.notNull(keySet, "keySet");
+        A.notNull(invokeVals, "invokeVals");
+
         return (IgniteInternalFuture<GridCacheReturn>)putAllAsync0(cacheCtx,
             entryTopVer,
+            keySet,
             null,
-            map,
+            invokeVals,
             invokeArgs,
             null,
             true);
@@ -544,15 +523,13 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
         GridCacheContext cacheCtx,
         Map<KeyCacheObject, GridCacheDrInfo> drMap
     ) {
-        Map<KeyCacheObject, Object> map = F.viewReadOnly(drMap, new IgniteClosure<GridCacheDrInfo, Object>() {
-            @Override public Object apply(GridCacheDrInfo val) {
-                return val.value();
-            }
-        });
+        Set<?> keySet = drMap.keySet();
+        Collection<?> vals = F.viewReadOnly(drMap.values(), GridCacheDrInfo::value);
 
         return this.<Object, Object>putAllAsync0(cacheCtx,
             null,
-            map,
+            keySet,
+            vals,
             null,
             null,
             drMap,
@@ -596,7 +573,7 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
      * @param cacheCtx Cache context.
      * @param key Key.
      * @param val Value.
-     * @param entryProcessor Entry processor.
+     * @param entryProc Entry processor.
      * @param invokeArgs Optional arguments for EntryProcessor.
      * @param retval Return value flag.
      * @param filter Filter.
@@ -607,19 +584,15 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
         @Nullable AffinityTopologyVersion entryTopVer,
         K key,
         @Nullable V val,
-        @Nullable EntryProcessor<K, V, Object> entryProcessor,
+        @Nullable EntryProcessor<K, V, Object> entryProc,
         @Nullable final Object[] invokeArgs,
         final boolean retval,
         @Nullable final CacheEntryPredicate filter
     ) {
         assert key != null;
 
-        if (cacheCtx.mvccEnabled())
-            return mvccPutAllAsync0(cacheCtx, Collections.singletonMap(key, val),
-                entryProcessor == null ? null : Collections.singletonMap(key, entryProcessor), invokeArgs, retval, filter);
-
         try {
-            beforePut(cacheCtx, retval, false);
+            beforePut(cacheCtx, retval);
 
             final GridCacheReturn ret = new GridCacheReturn(localResult(), false);
 
@@ -639,14 +612,14 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
                 cacheKey,
                 val,
                 opCtx != null ? opCtx.expiry() : null,
-                entryProcessor,
+                entryProc,
                 invokeArgs,
                 retval,
-                /*lockOnly*/false,
                 filters,
                 ret,
                 opCtx != null && opCtx.skipStore(),
-                /*singleRmv*/false,
+                opCtx != null && opCtx.skipReadThrough(),
+                opCtx != null && opCtx.keepBinaryInInterceptor(),
                 keepBinary,
                 opCtx != null && opCtx.recovery(),
                 dataCenterId);
@@ -674,18 +647,17 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
 
                 IgniteInternalFuture<Boolean> fut = cacheCtx.cache().txLockAsync(enlisted,
                     timeout,
+                    /*waitTimeout*/0,
                     this,
-                    /*read*/entryProcessor != null, // Needed to force load from store.
+                    /*read*/entryProc != null, // Needed to force load from store.
                     retval,
-                    isolation,
-                    isInvalidate(),
                     -1L,
                     -1L);
 
                 PLC1<GridCacheReturn> plc1 = new PLC1<GridCacheReturn>(ret) {
-                    @Override public GridCacheReturn postLock(GridCacheReturn ret)
-                        throws IgniteCheckedException
-                    {
+                    @Override public GridCacheReturn postLock(
+                        GridCacheReturn ret
+                    ) throws IgniteCheckedException {
                         if (log.isDebugEnabled())
                             log.debug("Acquired transaction lock for put on keys: " + enlisted);
 
@@ -740,122 +712,13 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
     }
 
     /**
-     * Internal method for put and transform operations in Mvcc mode.
-     * Note: Only one of {@code map}, {@code transformMap} maps must be non-null.
-     *
-     * @param cacheCtx Context.
-     * @param map Key-value map to store.
-     * @param invokeMap Invoke map.
-     * @param invokeArgs Optional arguments for EntryProcessor.
-     * @param retval Key-transform value map to store.
-     * @param filter Filter.
-     * @return Operation future.
-     */
-    private <K, V> IgniteInternalFuture mvccPutAllAsync0(
-        final GridCacheContext cacheCtx,
-        @Nullable Map<? extends K, ? extends V> map,
-        @Nullable Map<? extends K, ? extends EntryProcessor<K, V, Object>> invokeMap,
-        @Nullable final Object[] invokeArgs,
-        final boolean retval,
-        @Nullable final CacheEntryPredicate filter
-    ) {
-        try {
-            MvccUtils.requestSnapshot(this);
-
-            beforePut(cacheCtx, retval, true);
-        }
-        catch (IgniteCheckedException e) {
-            return new GridFinishedFuture(e);
-        }
-
-        if (log.isDebugEnabled())
-            log.debug("Called putAllAsync(...) [tx=" + this + ", map=" + map + ", retval=" + retval + "]");
-
-        assert map != null || invokeMap != null;
-
-        if (F.isEmpty(map) && F.isEmpty(invokeMap)) {
-            if (implicit())
-                try {
-                    commit();
-                }
-                catch (IgniteCheckedException e) {
-                    return new GridFinishedFuture<>(e);
-                }
-
-            return new GridFinishedFuture<>(new GridCacheReturn(true, false));
-        }
-
-        // Set transform flag for operation.
-        boolean transform = invokeMap != null;
-
-        try {
-            Set<?> keys = map != null ? map.keySet() : invokeMap.keySet();
-
-            final Map<KeyCacheObject, Object> enlisted = new LinkedHashMap<>(keys.size());
-
-            for (Object key : keys) {
-                if (isRollbackOnly())
-                    return new GridFinishedFuture<>(timedOut() ? timeoutException() : rollbackException());
-
-                if (key == null) {
-                    rollback();
-
-                    throw new NullPointerException("Null key.");
-                }
-
-                Object val = map == null ? null : map.get(key);
-                EntryProcessor entryProcessor = transform ? invokeMap.get(key) : null;
-
-                if (val == null && entryProcessor == null) {
-                    setRollbackOnly();
-
-                    throw new NullPointerException("Null value.");
-                }
-
-                KeyCacheObject cacheKey = cacheCtx.toCacheKeyObject(key);
-
-                if (transform)
-                    enlisted.put(cacheKey, new GridInvokeValue(entryProcessor, invokeArgs));
-                else
-                    enlisted.put(cacheKey, val);
-            }
-
-            return updateAsync(cacheCtx, new UpdateSourceIterator<IgniteBiTuple<KeyCacheObject, Object>>() {
-
-                private final Iterator<Map.Entry<KeyCacheObject, Object>> it = enlisted.entrySet().iterator();
-
-                @Override public EnlistOperation operation() {
-                    return transform ? EnlistOperation.TRANSFORM : EnlistOperation.UPSERT;
-                }
-
-                @Override public boolean hasNextX() throws IgniteCheckedException {
-                    return it.hasNext();
-                }
-
-                @Override public IgniteBiTuple<KeyCacheObject, Object> nextX() throws IgniteCheckedException {
-                    Map.Entry<KeyCacheObject, Object> next = it.next();
-
-                    return new IgniteBiTuple<>(next.getKey(), next.getValue());
-                }
-            }, retval, filter, remainingTime(), true);
-        }
-        catch (IgniteCheckedException e) {
-            return new GridFinishedFuture(e);
-        }
-        catch (RuntimeException e) {
-            onException();
-
-            throw e;
-        }
-    }
-
-    /**
      * Internal method for all put and transform operations. Only one of {@code map}, {@code transformMap}
      * maps must be non-null.
      *
      * @param cacheCtx Context.
-     * @param map Key-value map to store.
-     * @param invokeMap Invoke map.
+     * @param keySet Keys.
+     * @param vals Put values to store.
+     * @param invokeVals Collection of entry processors for invoke operation.
      * @param invokeArgs Optional arguments for EntryProcessor.
      * @param drMap DR map.
      * @param retval Key-transform value map to store.
@@ -865,17 +728,15 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
     private <K, V> IgniteInternalFuture putAllAsync0(
         final GridCacheContext cacheCtx,
         @Nullable AffinityTopologyVersion entryTopVer,
-        @Nullable Map<? extends K, ? extends V> map,
-        @Nullable Map<? extends K, ? extends EntryProcessor<K, V, Object>> invokeMap,
+        @Nullable Set<? extends K> keySet,
+        @Nullable Collection<?> vals,
+        @Nullable Collection<? extends EntryProcessor<K, V, Object>> invokeVals,
         @Nullable final Object[] invokeArgs,
         @Nullable Map<KeyCacheObject, GridCacheDrInfo> drMap,
         final boolean retval
     ) {
-        if (cacheCtx.mvccEnabled())
-            return mvccPutAllAsync0(cacheCtx, map, invokeMap, invokeArgs, retval, null);
-
         try {
-            beforePut(cacheCtx, retval, false);
+            beforePut(cacheCtx, retval);
         }
         catch (IgniteCheckedException e) {
             return new GridFinishedFuture(e);
@@ -885,27 +746,23 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
 
         final Byte dataCenterId;
 
-        if (opCtx != null && opCtx.hasDataCenterId()) {
+        if (opCtx != null && opCtx.dataCenterId() != null) {
             assert drMap == null : drMap;
-            assert map != null || invokeMap != null;
 
             dataCenterId = opCtx.dataCenterId();
         }
         else
             dataCenterId = null;
 
-        // Cached entry may be passed only from entry wrapper.
-        final Map<?, ?> map0 = map;
-        final Map<?, EntryProcessor<K, V, Object>> invokeMap0 = (Map<K, EntryProcessor<K, V, Object>>)invokeMap;
-
         if (log.isDebugEnabled())
-            log.debug("Called putAllAsync(...) [tx=" + this + ", map=" + map0 + ", retval=" + retval + "]");
+            log.debug("Called putAllAsync(...) [tx=" + this +
+                ", map=[" + keySet + ", " + vals + "], retval=" + retval + "]");
 
-        assert map0 != null || invokeMap0 != null;
+        assert vals != null || invokeVals != null;
 
         final GridCacheReturn ret = new GridCacheReturn(localResult(), false);
 
-        if (F.isEmpty(map0) && F.isEmpty(invokeMap0)) {
+        if (F.isEmpty(vals) && F.isEmpty(invokeVals)) {
             if (implicit())
                 try {
                     commit();
@@ -918,8 +775,6 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
         }
 
         try {
-            Set<?> keySet = map0 != null ? map0.keySet() : invokeMap0.keySet();
-
             final Collection<KeyCacheObject> enlisted = new ArrayList<>(keySet.size());
 
             final boolean keepBinary = opCtx != null && opCtx.isKeepBinary();
@@ -929,17 +784,18 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
                 entryTopVer,
                 keySet,
                 opCtx != null ? opCtx.expiry() : null,
-                map0,
-                invokeMap0,
+                vals,
+                invokeVals,
                 invokeArgs,
                 retval,
-                false,
                 CU.filterArray(null),
                 ret,
                 enlisted,
                 drMap,
                 null,
                 opCtx != null && opCtx.skipStore(),
+                opCtx != null && opCtx.skipReadThrough(),
+                opCtx != null && opCtx.keepBinaryInInterceptor(),
                 false,
                 keepBinary,
                 opCtx != null && opCtx.recovery(),
@@ -966,18 +822,17 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
 
                 IgniteInternalFuture<Boolean> fut = cacheCtx.cache().txLockAsync(enlisted,
                     timeout,
+                    /*waitTimeout*/0,
                     this,
-                    /*read*/invokeMap != null, // Needed to force load from store.
+                    /*read*/invokeVals != null, // Needed to force load from store.
                     retval,
-                    isolation,
-                    isInvalidate(),
                     -1L,
                     -1L);
 
                 PLC1<GridCacheReturn> plc1 = new PLC1<GridCacheReturn>(ret) {
-                    @Override public GridCacheReturn postLock(GridCacheReturn ret)
-                        throws IgniteCheckedException
-                    {
+                    @Override public GridCacheReturn postLock(
+                        GridCacheReturn ret
+                    ) throws IgniteCheckedException {
                         if (log.isDebugEnabled())
                             log.debug("Acquired transaction lock for put on keys: " + enlisted);
 
@@ -1033,14 +888,14 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
      * @param cacheKey Key to enlist.
      * @param val Value.
      * @param expiryPlc Explicitly specified expiry policy for entry.
-     * @param entryProcessor Entry processor (for invoke operation).
+     * @param entryProc Entry processor (for invoke operation).
      * @param invokeArgs Optional arguments for EntryProcessor.
      * @param retval Flag indicating whether a value should be returned.
-     * @param lockOnly If {@code true}, then entry will be enlisted as noop.
      * @param filter User filters.
      * @param ret Return value.
      * @param skipStore Skip store flag.
-     * @param singleRmv {@code True} for single key remove operation ({@link Cache#remove(Object)}.
+     * @param skipReadThrough Skip read-through cache store flag.
+     * @param keepBinaryInInterceptor Handle binary in interceptor operation flag.
      * @param recovery Recovery flag.
      * @param dataCenterId Optional data center Id.
      * @return Future for entry values loading.
@@ -1051,102 +906,97 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
         KeyCacheObject cacheKey,
         Object val,
         @Nullable ExpiryPolicy expiryPlc,
-        @Nullable EntryProcessor<K, V, Object> entryProcessor,
+        @Nullable EntryProcessor<K, V, Object> entryProc,
         @Nullable Object[] invokeArgs,
         final boolean retval,
-        boolean lockOnly,
         final CacheEntryPredicate[] filter,
         final GridCacheReturn ret,
         boolean skipStore,
-        final boolean singleRmv,
+        boolean skipReadThrough,
+        boolean keepBinaryInInterceptor,
         boolean keepBinary,
         boolean recovery,
         Byte dataCenterId) {
-        try (TraceSurroundings ignored2 =
-                 MTC.support(context().kernalContext().tracing().create(TX_NEAR_ENLIST_WRITE, MTC.span()))) {
-            GridFutureAdapter<Void> enlistFut = new GridFutureAdapter<>();
+        GridFutureAdapter<Void> enlistFut = new GridFutureAdapter<>();
 
-            try {
-                if (!updateLockFuture(null, enlistFut))
-                    return finishFuture(enlistFut, timedOut() ? timeoutException() : rollbackException(), false);
+        try {
+            if (!updateLockFuture(null, enlistFut))
+                return finishFuture(enlistFut, timedOut() ? timeoutException() : rollbackException(), false);
 
-                addActiveCache(cacheCtx, recovery);
+            addActiveCache(cacheCtx, recovery);
 
-                final boolean hasFilters = !F.isEmptyOrNulls(filter) && !F.isAlwaysTrue(filter);
-                final boolean needVal = singleRmv || retval || hasFilters;
-                final boolean needReadVer = needVal && (serializable() && optimistic());
+            final boolean hasFilters = !F.isEmptyOrNulls(filter) && !F.isAlwaysTrue(filter);
+            final boolean needVal = retval || hasFilters;
+            final boolean needReadVer = needVal && (serializable() && optimistic());
 
-                if (entryProcessor != null)
-                    transform = true;
+            if (entryProc != null)
+                transform = true;
 
             GridCacheVersion drVer = dataCenterId != null ? cacheCtx.cache().nextVersion(dataCenterId) : null;
 
-                boolean loadMissed = enlistWriteEntry(cacheCtx,
-                    entryTopVer,
-                    cacheKey,
-                    val,
-                    entryProcessor,
-                    invokeArgs,
-                    expiryPlc,
-                    retval,
-                    lockOnly,
+            boolean loadMissed = enlistWriteEntry(cacheCtx,
+                entryTopVer,
+                cacheKey,
+                val,
+                entryProc,
+                invokeArgs,
+                expiryPlc,
+                retval,
+                filter,
+                /*drVer*/drVer,
+                /*drTtl*/-1L,
+                /*drExpireTime*/-1L,
+                ret,
+                /*enlisted*/null,
+                skipStore,
+                skipReadThrough,
+                keepBinaryInInterceptor,
+                false,
+                hasFilters,
+                needVal,
+                needReadVer,
+                keepBinary);
+
+            if (loadMissed) {
+                AffinityTopologyVersion topVer = topologyVersionSnapshot();
+
+                if (topVer == null)
+                    topVer = entryTopVer;
+
+                IgniteInternalFuture<Void> loadFut = loadMissing(cacheCtx,
+                    topVer != null ? topVer : topologyVersion(),
+                    Collections.singleton(cacheKey),
                     filter,
-                    /*drVer*/drVer,
-                    /*drTtl*/-1L,
-                    /*drExpireTime*/-1L,
                     ret,
-                    /*enlisted*/null,
-                    skipStore,
-                    singleRmv,
-                    hasFilters,
-                    needVal,
                     needReadVer,
+                    false,
+                    hasFilters,
+                    /*read through*/(entryProc != null || cacheCtx.config().isLoadPreviousValue()) && !skipStore,
+                    retval,
                     keepBinary,
-                    recovery);
+                    recovery,
+                    expiryPlc);
 
-                if (loadMissed) {
-                    AffinityTopologyVersion topVer = topologyVersionSnapshot();
+                loadFut.listen(() -> {
+                    try {
+                        loadFut.get();
 
-                    if (topVer == null)
-                        topVer = entryTopVer;
-
-                    IgniteInternalFuture<Void> loadFut = loadMissing(cacheCtx,
-                        topVer != null ? topVer : topologyVersion(),
-                        Collections.singleton(cacheKey),
-                        filter,
-                        ret,
-                        needReadVer,
-                        singleRmv,
-                        hasFilters,
-                        /*read through*/(entryProcessor != null || cacheCtx.config().isLoadPreviousValue()) && !skipStore,
-                        retval,
-                        keepBinary,
-                        recovery,
-                        expiryPlc);
-
-                    loadFut.listen(new IgniteInClosure<IgniteInternalFuture<Void>>() {
-                        @Override public void apply(IgniteInternalFuture<Void> fut) {
-                            try {
-                                fut.get();
-
-                                finishFuture(enlistFut, null, true);
-                            }
-                            catch (IgniteCheckedException e) {
-                                finishFuture(enlistFut, e, true);
-                            }
-                        }
-                    });
-
-                    return enlistFut;
-                }
-
-                finishFuture(enlistFut, null, true);
+                        finishFuture(enlistFut, null, true);
+                    }
+                    catch (IgniteCheckedException e) {
+                        finishFuture(enlistFut, e, true);
+                    }
+                });
 
                 return enlistFut;
             }
-            catch (IgniteCheckedException e) {
-                return finishFuture(enlistFut, e, true);
-            }
+
+            finishFuture(enlistFut, null, true);
+
+            return enlistFut;
+        }
+        catch (IgniteCheckedException e) {
+            return finishFuture(enlistFut, e, true);
         }
     }
 
@@ -1156,17 +1006,18 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
      * @param cacheCtx Cache context.
      * @param keys Keys to enlist.
      * @param expiryPlc Explicitly specified expiry policy for entry.
-     * @param lookup Value lookup map ({@code null} for remove).
-     * @param invokeMap Map with entry processors for invoke operation.
+     * @param vals Value lookup ({@code null} for remove).
+     * @param invokeVals Collection of entry processors for invoke operation.
      * @param invokeArgs Optional arguments for EntryProcessor.
      * @param retval Flag indicating whether a value should be returned.
-     * @param lockOnly If {@code true}, then entry will be enlisted as noop.
      * @param filter User filters.
      * @param ret Return value.
      * @param enlisted Collection of keys enlisted into this transaction.
      * @param drPutMap DR put map (optional).
      * @param drRmvMap DR remove map (optional).
      * @param skipStore Skip store flag.
+     * @param skipReadThrough Skip read-through cache store flag.
+     * @param keepBinaryInInterceptor Handle binary in interceptor operation flag.
      * @param singleRmv {@code True} for single key remove operation ({@link Cache#remove(Object)}.
      * @param keepBinary Keep binary flag.
      * @param recovery Recovery flag.
@@ -1178,79 +1029,81 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
         @Nullable AffinityTopologyVersion entryTopVer,
         Collection<?> keys,
         @Nullable ExpiryPolicy expiryPlc,
-        @Nullable Map<?, ?> lookup,
-        @Nullable Map<?, EntryProcessor<K, V, Object>> invokeMap,
+        @Nullable Collection<?> vals,
+        @Nullable Collection<? extends EntryProcessor<K, V, Object>> invokeVals,
         @Nullable Object[] invokeArgs,
         final boolean retval,
-        boolean lockOnly,
         final CacheEntryPredicate[] filter,
         final GridCacheReturn ret,
         Collection<KeyCacheObject> enlisted,
         @Nullable Map<KeyCacheObject, GridCacheDrInfo> drPutMap,
         @Nullable Map<KeyCacheObject, GridCacheVersion> drRmvMap,
         boolean skipStore,
+        boolean skipReadThrough,
+        boolean keepBinaryInInterceptor,
         final boolean singleRmv,
         final boolean keepBinary,
         final boolean recovery,
         Byte dataCenterId
     ) {
-        assert retval || invokeMap == null;
+        assert retval || invokeVals == null;
 
-        try (TraceSurroundings ignored2 =
-                 MTC.support(context().kernalContext().tracing().create(TX_NEAR_ENLIST_WRITE, MTC.span()))) {
-            GridFutureAdapter<Void> enlistFut = new GridFutureAdapter<>();
+        GridFutureAdapter<Void> enlistFut = new GridFutureAdapter<>();
 
-            if (!updateLockFuture(null, enlistFut))
-                return finishFuture(enlistFut, timedOut() ? timeoutException() : rollbackException(), false);
+        if (!updateLockFuture(null, enlistFut))
+            return finishFuture(enlistFut, timedOut() ? timeoutException() : rollbackException(), false);
 
-            try {
-                addActiveCache(cacheCtx, recovery);
-            }
-            catch (IgniteCheckedException e) {
-                return finishFuture(enlistFut, e, false);
-            }
+        try {
+            addActiveCache(cacheCtx, recovery);
+        }
+        catch (IgniteCheckedException e) {
+            return finishFuture(enlistFut, e, false);
+        }
 
-            boolean rmv = lookup == null && invokeMap == null;
+        boolean rmv = vals == null && invokeVals == null;
 
-            final boolean hasFilters = !F.isEmptyOrNulls(filter) && !F.isAlwaysTrue(filter);
-            final boolean needVal = singleRmv || retval || hasFilters;
-            final boolean needReadVer = needVal && (serializable() && optimistic());
+        final boolean hasFilters = !F.isEmptyOrNulls(filter) && !F.isAlwaysTrue(filter);
+        final boolean needVal = singleRmv || retval || hasFilters;
+        final boolean needReadVer = needVal && (serializable() && optimistic());
 
-            try {
-                // Set transform flag for transaction.
-                if (invokeMap != null)
-                    transform = true;
+        try {
+            // Set transform flag for transaction.
+            if (invokeVals != null)
+                transform = true;
 
-                Set<KeyCacheObject> missedForLoad = null;
+            Iterator<?> itVals = vals == null ? null : vals.iterator();
+            Iterator<? extends EntryProcessor<K, V, Object>> itInvokeVals = invokeVals == null ? null : invokeVals.iterator();
 
-                for (Object key : keys) {
-                    if (isRollbackOnly())
-                        return finishFuture(enlistFut, timedOut() ? timeoutException() : rollbackException(), false);
+            Set<KeyCacheObject> missedForLoad = null;
 
-                    if (key == null) {
-                        rollback();
+            for (Object key : keys) {
+                if (isRollbackOnly())
+                    return finishFuture(enlistFut, timedOut() ? timeoutException() : rollbackException(), false);
 
-                        throw new NullPointerException("Null key.");
-                    }
+                if (key == null) {
+                    rollback();
 
-                    Object val = rmv || lookup == null ? null : lookup.get(key);
-                    EntryProcessor entryProcessor = invokeMap == null ? null : invokeMap.get(key);
+                    throw new NullPointerException("Null key.");
+                }
 
-                    GridCacheVersion drVer;
-                    long drTtl;
-                    long drExpireTime;
+                Object val = rmv || itVals == null ? null : itVals.next();
+                EntryProcessor entryProc = itInvokeVals == null ? null : itInvokeVals.next();
 
-                    if (drPutMap != null) {
-                        GridCacheDrInfo info = drPutMap.get(key);
+                GridCacheVersion drVer;
+                long drTtl;
+                long drExpireTime;
 
-                        assert info != null;
+                if (drPutMap != null) {
+                    GridCacheDrInfo info = drPutMap.get(key);
 
-                        drVer = info.version();
-                        drTtl = info.ttl();
-                        drExpireTime = info.expireTime();
-                    }
-                    else if (drRmvMap != null) {
-                        assert drRmvMap.get(key) != null;
+                    assert info != null;
+
+                    drVer = info.version();
+                    drTtl = info.ttl();
+                    drExpireTime = info.expireTime();
+                }
+                else if (drRmvMap != null) {
+                    assert drRmvMap.get(key) != null;
 
                     drVer = drRmvMap.get(key);
                     drTtl = -1L;
@@ -1267,86 +1120,83 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
                     drExpireTime = -1L;
                 }
 
-                    if (!rmv && val == null && entryProcessor == null) {
-                        setRollbackOnly();
+                if (!rmv && val == null && entryProc == null) {
+                    setRollbackOnly();
 
-                        throw new NullPointerException("Null value.");
-                    }
-
-                    KeyCacheObject cacheKey = cacheCtx.toCacheKeyObject(key);
-
-                    boolean loadMissed = enlistWriteEntry(cacheCtx,
-                        entryTopVer,
-                        cacheKey,
-                        val,
-                        entryProcessor,
-                        invokeArgs,
-                        expiryPlc,
-                        retval,
-                        lockOnly,
-                        filter,
-                        drVer,
-                        drTtl,
-                        drExpireTime,
-                        ret,
-                        enlisted,
-                        skipStore,
-                        singleRmv,
-                        hasFilters,
-                        needVal,
-                        needReadVer,
-                        keepBinary,
-                        recovery);
-
-                    if (loadMissed) {
-                        if (missedForLoad == null)
-                            missedForLoad = new HashSet<>();
-
-                        missedForLoad.add(cacheKey);
-                    }
+                    throw new NullPointerException("Null value.");
                 }
 
-                if (missedForLoad != null) {
-                    AffinityTopologyVersion topVer = topologyVersionSnapshot();
+                KeyCacheObject cacheKey = cacheCtx.toCacheKeyObject(key);
 
-                    if (topVer == null)
-                        topVer = entryTopVer;
+                boolean loadMissed = enlistWriteEntry(cacheCtx,
+                    entryTopVer,
+                    cacheKey,
+                    val,
+                    entryProc,
+                    invokeArgs,
+                    expiryPlc,
+                    retval,
+                    filter,
+                    drVer,
+                    drTtl,
+                    drExpireTime,
+                    ret,
+                    enlisted,
+                    skipStore,
+                    skipReadThrough,
+                    keepBinaryInInterceptor,
+                    singleRmv,
+                    hasFilters,
+                    needVal,
+                    needReadVer,
+                    keepBinary);
 
-                    IgniteInternalFuture<Void> loadFut = loadMissing(cacheCtx,
-                        topVer != null ? topVer : topologyVersion(),
-                        missedForLoad,
-                        filter,
-                        ret,
-                        needReadVer,
-                        singleRmv,
-                        hasFilters,
-                        /*read through*/(invokeMap != null || cacheCtx.config().isLoadPreviousValue()) && !skipStore,
-                        retval,
-                        keepBinary,
-                        recovery,
-                        expiryPlc);
+                if (loadMissed) {
+                    if (missedForLoad == null)
+                        missedForLoad = new HashSet<>();
 
-                    loadFut.listen(new IgniteInClosure<IgniteInternalFuture<Void>>() {
-                        @Override public void apply(IgniteInternalFuture<Void> fut) {
-                            try {
-                                fut.get();
-
-                                finishFuture(enlistFut, null, true);
-                            }
-                            catch (IgniteCheckedException e) {
-                                finishFuture(enlistFut, e, true);
-                            }
-                        }
-                    });
-
-                    return enlistFut;
+                    missedForLoad.add(cacheKey);
                 }
+            }
 
-                return finishFuture(enlistFut, null, true);
+            if (missedForLoad != null) {
+                AffinityTopologyVersion topVer = topologyVersionSnapshot();
+
+                if (topVer == null)
+                    topVer = entryTopVer;
+
+                IgniteInternalFuture<Void> loadFut = loadMissing(cacheCtx,
+                    topVer != null ? topVer : topologyVersion(),
+                    missedForLoad,
+                    filter,
+                    ret,
+                    needReadVer,
+                    singleRmv,
+                    hasFilters,
+                    /*read through*/(itInvokeVals != null || cacheCtx.config().isLoadPreviousValue()) && !skipStore,
+                    retval,
+                    keepBinary,
+                    recovery,
+                    expiryPlc);
+
+                loadFut.listen(() -> {
+                    try {
+                        loadFut.get();
+
+                        finishFuture(enlistFut, null, true);
+                    }
+                    catch (IgniteCheckedException e) {
+                        finishFuture(enlistFut, e, true);
+                    }
+                });
+
+                return enlistFut;
             }
-            catch (IgniteCheckedException e) {
-                return finishFuture(enlistFut, e, true);
-            }
+
+            return finishFuture(enlistFut, null, true);
+        }
+        catch (IgniteCheckedException e) {
+            return finishFuture(enlistFut, e, true);
         }
     }
 
@@ -1354,11 +1204,10 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
      * @param cacheCtx Cache context.
      * @param cacheKey Key.
      * @param val Value.
-     * @param entryProcessor Entry processor.
+     * @param entryProc Entry processor.
      * @param invokeArgs Optional arguments for EntryProcessor.
      * @param expiryPlc Explicitly specified expiry policy for entry.
      * @param retval Return value flag.
-     * @param lockOnly Lock only flag.
      * @param filter Filter.
      * @param drVer DR version.
      * @param drTtl DR ttl.
@@ -1366,6 +1215,8 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
      * @param ret Return value.
      * @param enlisted Enlisted keys collection.
      * @param skipStore Skip store flag.
+     * @param skipReadThrough Skip read-through cache store flag.
+     * @param keepBinaryInInterceptor Handle binary in interceptor operation flag.
      * @param singleRmv {@code True} for single remove operation.
      * @param hasFilters {@code True} if filters not empty.
      * @param needVal {@code True} if value is needed.
@@ -1377,11 +1228,10 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
         @Nullable AffinityTopologyVersion entryTopVer,
         final KeyCacheObject cacheKey,
         @Nullable final Object val,
-        @Nullable final EntryProcessor<?, ?, ?> entryProcessor,
+        @Nullable final EntryProcessor<?, ?, ?> entryProc,
         @Nullable final Object[] invokeArgs,
         @Nullable final ExpiryPolicy expiryPlc,
         final boolean retval,
-        final boolean lockOnly,
         final CacheEntryPredicate[] filter,
         final GridCacheVersion drVer,
         final long drTtl,
@@ -1389,16 +1239,17 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
         final GridCacheReturn ret,
         @Nullable final Collection<KeyCacheObject> enlisted,
         boolean skipStore,
+        boolean skipReadThrough,
+        boolean keepBinaryInInterceptor,
         boolean singleRmv,
         boolean hasFilters,
         final boolean needVal,
         boolean needReadVer,
-        boolean keepBinary,
-        boolean recovery
+        boolean keepBinary
     ) throws IgniteCheckedException {
         boolean loadMissed = false;
 
-        final boolean rmv = val == null && entryProcessor == null;
+        final boolean rmv = val == null && entryProc == null;
 
         IgniteTxKey txKey = cacheCtx.txKey(cacheKey);
 
@@ -1416,7 +1267,7 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
                     if (!implicit && cctx.kernalContext().config().isCacheSanityCheckEnabled() &&
                         entry.lockedByThread(threadId, xidVer)) {
                         throw new IgniteCheckedException("Cannot access key within transaction if lock is " +
-                            "externally held [key=" + CU.value(cacheKey, cacheCtx, false) +
+                            "externally held [key=" + U.toStringSafe(cacheKey) +
                             ", entry=" + entry +
                             ", xidVer=" + xidVer +
                             ", threadId=" + threadId +
@@ -1438,7 +1289,7 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
                                             this,
                                             /*metrics*/retval,
                                             /*events*/retval,
-                                            entryProcessor,
+                                            entryProc,
                                             resolveTaskName(),
                                             null,
                                             keepBinary,
@@ -1464,7 +1315,7 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
                                         /*read through*/false,
                                         /*metrics*/retval,
                                         /*events*/retval,
-                                        entryProcessor,
+                                        entryProc,
                                         resolveTaskName(),
                                         null,
                                         keepBinary);
@@ -1483,8 +1334,8 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
                     else
                         old = entry.rawGet();
 
-                    final GridCacheOperation op = lockOnly ? NOOP : rmv ? DELETE :
-                        entryProcessor != null ? TRANSFORM : old != null ? UPDATE : CREATE;
+                    final GridCacheOperation op = rmv ? DELETE :
+                        entryProc != null ? TRANSFORM : old != null ? UPDATE : CREATE;
 
                     if (old != null && hasFilters && !filter(entry.context(), cacheKey, old, filter)) {
                         ret.set(
@@ -1499,7 +1350,7 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
                             if (optimistic() && serializable()) {
                                 txEntry = addEntry(op,
                                     old,
-                                    entryProcessor,
+                                    entryProc,
                                     invokeArgs,
                                     entry,
                                     expiryPlc,
@@ -1509,6 +1360,8 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
                                     drExpireTime,
                                     drVer,
                                     skipStore,
+                                    skipReadThrough,
+                                    keepBinaryInInterceptor,
                                     keepBinary,
                                     CU.isNearEnabled(cacheCtx));
                             }
@@ -1525,6 +1378,8 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
                                     -1L,
                                     null,
                                     skipStore,
+                                    skipReadThrough,
+                                    keepBinaryInInterceptor,
                                     keepBinary,
                                     CU.isNearEnabled(cacheCtx));
                             }
@@ -1551,7 +1406,7 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
 
                     txEntry = addEntry(op,
                         cVal,
-                        entryProcessor,
+                        entryProc,
                         invokeArgs,
                         entry,
                         expiryPlc,
@@ -1561,6 +1416,8 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
                         drExpireTime,
                         drVer,
                         skipStore,
+                        skipReadThrough,
+                        keepBinaryInInterceptor,
                         keepBinary,
                         CU.isNearEnabled(cacheCtx));
 
@@ -1588,7 +1445,8 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
                                         keepBinary,
                                         U.deploymentClassLoader(cctx.kernalContext(), deploymentLdrId)
                                     );
-                                } else
+                                }
+                                else
                                     ret.success(true);
                             }
                         }
@@ -1642,9 +1500,9 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
             }
         }
         else {
-            if (entryProcessor == null && txEntry.op() == TRANSFORM)
+            if (entryProc == null && txEntry.op() == TRANSFORM)
                 throw new IgniteCheckedException("Failed to enlist write value for key (cannot have update value in " +
-                    "transaction after EntryProcessor is applied): " + CU.value(cacheKey, cacheCtx, false));
+                    "transaction after EntryProcessor is applied): " + U.toStringSafe(cacheKey));
 
             GridCacheEntryEx entry = txEntry.cached();
 
@@ -1659,7 +1517,7 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
                     return loadMissed;
                 }
 
-                GridCacheOperation op = rmv ? DELETE : entryProcessor != null ? TRANSFORM :
+                GridCacheOperation op = rmv ? DELETE : entryProc != null ? TRANSFORM :
                     v != null ? UPDATE : CREATE;
 
                 CacheObject cVal = cacheCtx.toCacheObject(val);
@@ -1669,7 +1527,7 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
 
                 txEntry = addEntry(op,
                     cVal,
-                    entryProcessor,
+                    entryProc,
                     invokeArgs,
                     entry,
                     expiryPlc,
@@ -1679,6 +1537,8 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
                     drExpireTime,
                     drVer,
                     skipStore,
+                    skipReadThrough,
+                    keepBinaryInInterceptor,
                     keepBinary,
                     CU.isNearEnabled(cacheCtx));
 
@@ -1735,9 +1595,6 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
         final boolean retval,
         @Nullable final CacheEntryPredicate filter,
         boolean singleRmv) {
-        if (cacheCtx.mvccEnabled())
-            return mvccRemoveAllAsync0(cacheCtx, keys, retval, filter);
-
         try {
             checkUpdatesAllowed(cacheCtx);
         }
@@ -1764,7 +1621,7 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
 
         final Byte dataCenterId;
 
-        if (opCtx != null && opCtx.hasDataCenterId()) {
+        if (opCtx != null && opCtx.dataCenterId() != null) {
             assert drMap == null : drMap;
 
             dataCenterId = opCtx.dataCenterId();
@@ -1823,17 +1680,18 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
             entryTopVer,
             keys0,
             plc,
-            /*lookup map*/null,
-            /*invoke map*/null,
+            /*values*/null,
+            /*invoke values*/null,
             /*invoke arguments*/null,
             retval,
-            /*lock only*/false,
             filters,
             ret,
             enlisted,
             null,
             drMap,
             opCtx != null && opCtx.skipStore(),
+            opCtx != null && opCtx.skipReadThrough(),
+            opCtx != null && opCtx.keepBinaryInInterceptor(),
             singleRmv,
             keepBinary,
             opCtx != null && opCtx.recovery(),
@@ -1867,11 +1725,10 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
 
             IgniteInternalFuture<Boolean> fut = cacheCtx.cache().txLockAsync(enlisted,
                 timeout,
+                /*waitTimeout*/0,
                 this,
                 false,
                 retval,
-                isolation,
-                isInvalidate(),
                 -1L,
                 -1L);
 
@@ -1936,7 +1793,7 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
                                     true,
                                     keepBinary,
                                     U.deploymentClassLoader(cctx.kernalContext(), deploymentLdrId),
-                                    implicitRes.value(),
+                                    implicitRes.value(cacheCtx),
                                     implicitRes.success()
                                 );
                             }
@@ -1963,269 +1820,15 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
     }
 
     /**
-     * Internal method for remove operations in Mvcc mode.
-     *
-     * @param cacheCtx Cache context.
-     * @param keys Keys to remove.
-     * @param retval Flag indicating whether a value should be returned.
-     * @param filter Filter.
-     * @return Future for asynchronous remove.
-     */
-    @SuppressWarnings("unchecked")
-    private <K, V> IgniteInternalFuture<GridCacheReturn> mvccRemoveAllAsync0(
-        final GridCacheContext cacheCtx,
-        @Nullable final Collection<? extends K> keys,
-        final boolean retval,
-        @Nullable final CacheEntryPredicate filter
-    ) {
-        try {
-            MvccUtils.requestSnapshot(this);
-
-            beforeRemove(cacheCtx, retval, true);
-        }
-        catch (IgniteCheckedException e) {
-            return new GridFinishedFuture(e);
-        }
-
-        if (F.isEmpty(keys)) {
-            if (implicit()) {
-                try {
-                    commit();
-                }
-                catch (IgniteCheckedException e) {
-                    return new GridFinishedFuture<>(e);
-                }
-            }
-
-            return new GridFinishedFuture<>(new GridCacheReturn(localResult(), true));
-        }
-
-        init();
-
-        Set<KeyCacheObject> enlisted = new HashSet<>(keys.size());
-
-        try {
-            for (Object key : keys) {
-                if (isRollbackOnly())
-                    return new GridFinishedFuture<>(timedOut() ? timeoutException() : rollbackException());
-
-                if (key == null) {
-                    rollback();
-
-                    throw new NullPointerException("Null key.");
-                }
-
-                KeyCacheObject cacheKey = cacheCtx.toCacheKeyObject(key);
-
-                enlisted.add(cacheKey);
-            }
-
-        }
-        catch (IgniteCheckedException e) {
-            return new GridFinishedFuture(e);
-        }
-
-        return updateAsync(cacheCtx, new UpdateSourceIterator<KeyCacheObject>() {
-
-            private final Iterator<KeyCacheObject> it = enlisted.iterator();
-
-            @Override public EnlistOperation operation() {
-                return EnlistOperation.DELETE;
-            }
-
-            @Override public boolean hasNextX() throws IgniteCheckedException {
-                return it.hasNext();
-            }
-
-            @Override public KeyCacheObject nextX() throws IgniteCheckedException {
-                return it.next();
-            }
-        }, retval, filter, remainingTime(), true);
-    }
-
-    /**
-     * @param cacheCtx Cache context.
-     * @param cacheIds Involved cache ids.
-     * @param parts Partitions.
-     * @param schema Schema name.
-     * @param qry Query string.
-     * @param params Query parameters.
-     * @param flags Flags.
-     * @param pageSize Fetch page size.
-     * @param timeout Timeout.
-     * @return Operation future.
-     */
-    public IgniteInternalFuture<Long> updateAsync(GridCacheContext cacheCtx,
-        int[] cacheIds, int[] parts, String schema, String qry, Object[] params,
-        int flags, int pageSize, long timeout) {
-        try {
-            beforePut(cacheCtx, false, true);
-
-            return updateAsync(new GridNearTxQueryEnlistFuture(
-                cacheCtx,
-                this,
-                cacheIds,
-                parts,
-                schema,
-                qry,
-                params,
-                flags,
-                pageSize,
-                timeout));
-        }
-        catch (IgniteCheckedException e) {
-            return new GridFinishedFuture(e);
-        }
-        catch (RuntimeException e) {
-            onException();
-
-            throw e;
-        }
-    }
-
-    /**
-     * @param cacheCtx Cache context.
-     * @param it Entries iterator.
-     * @param pageSize Page size.
-     * @param timeout Timeout.
-     * @param sequential Sequential locking flag.
-     * @return Operation future.
-     */
-    public IgniteInternalFuture<Long> updateAsync(GridCacheContext cacheCtx,
-        UpdateSourceIterator<?> it, int pageSize, long timeout, boolean sequential) {
-        try {
-            beforePut(cacheCtx, false, true);
-
-            return updateAsync(new GridNearTxQueryResultsEnlistFuture(cacheCtx, this,
-                timeout, it, pageSize, sequential));
-        }
-        catch (IgniteCheckedException e) {
-            return new GridFinishedFuture(e);
-        }
-        catch (RuntimeException e) {
-            onException();
-
-            throw e;
-        }
-    }
-
-    /**
-     * Executes key-value update operation in Mvcc mode.
-     *
-     * @param cacheCtx Cache context.
-     * @param it Entries iterator.
-     * @param retval Return value flag.
-     * @param filter Filter.
-     * @param timeout Timeout.
-     * @param sequential Sequential locking flag.
-     * @return Operation future.
-     */
-    private IgniteInternalFuture<GridCacheReturn> updateAsync(GridCacheContext cacheCtx,
-        UpdateSourceIterator<?> it,
-        boolean retval,
-        @Nullable CacheEntryPredicate filter,
-        long timeout,
-        boolean sequential) {
-        try {
-            final CacheOperationContext opCtx = cacheCtx.operationContextPerCall();
-
-            final boolean keepBinary = opCtx != null && opCtx.isKeepBinary();
-
-            /* TODO: IGNITE-9688: 'sequential' is always true here which can slowdown bulk operations,
-             but possibly we can safely optimize this. */
-
-            GridNearTxEnlistFuture fut = new GridNearTxEnlistFuture(cacheCtx, this,
-                timeout, it, 0, sequential, filter, retval, keepBinary);
-
-            fut.init();
-
-            return nonInterruptable(new GridEmbeddedFuture<>(fut.chain(new CX1<IgniteInternalFuture<GridCacheReturn>, Boolean>() {
-                @Override public Boolean applyx(IgniteInternalFuture<GridCacheReturn> fut0) throws IgniteCheckedException {
-                    fut0.get();
-
-                    return true;
-                }
-            }), new PLC1<GridCacheReturn>(null) {
-                @Override protected GridCacheReturn postLock(GridCacheReturn ret) throws IgniteCheckedException {
-                    GridCacheReturn futRes = fut.get();
-
-                    assert futRes != null;
-
-                    mvccSnapshot.incrementOperationCounter();
-
-                    Object val = futRes.value();
-
-                    if (futRes.invokeResult() && val != null) {
-                        assert val instanceof Map;
-
-                        val = cacheCtx.unwrapInvokeResult((Map)val, keepBinary);
-                    }
-
-                    return new GridCacheReturn(
-                        cacheCtx,
-                        true,
-                        keepBinary,
-                        U.deploymentClassLoader(cctx.kernalContext(), deploymentLdrId),
-                        val,
-                        futRes.success()
-                    );
-                }
-            }));
-        }
-        catch (RuntimeException e) {
-            onException();
-
-            throw e;
-        }
-    }
-
-    /**
-     * Executes update query operation in Mvcc mode.
-     *
-     * @param fut Enlist future.
-     * @return Operation future.
-     */
-    private IgniteInternalFuture<Long> updateAsync(GridNearTxQueryAbstractEnlistFuture fut) {
-        try {
-            fut.init();
-
-            return nonInterruptable(new GridEmbeddedFuture<>(fut.chain(new CX1<IgniteInternalFuture<Long>, Boolean>() {
-                @Override public Boolean applyx(IgniteInternalFuture<Long> fut0) throws IgniteCheckedException {
-                    return fut0.get() != null;
-                }
-            }), new PLC1<Long>(null) {
-                @Override protected Long postLock(Long val) throws IgniteCheckedException {
-                    Long res = fut.get();
-
-                    assert mvccSnapshot != null;
-                    assert res != null;
-
-                    if (res > 0) {
-                        if (mvccSnapshot.operationCounter() == MvccUtils.MVCC_READ_OP_CNTR) {
-                            throw new IgniteCheckedException("The maximum limit of the number of statements allowed in" +
-                                " one transaction is reached. [max=" + mvccSnapshot.operationCounter() + ']');
-                        }
-
-                        mvccSnapshot.incrementOperationCounter();
-                    }
-
-                    return res;
-                }
-            }));
-        }
-        finally {
-            cctx.tm().resetContext();
-        }
-    }
-
-    /**
      * @param cacheCtx Cache context.
      * @param keys Keys to get.
      * @param deserializeBinary Deserialize binary flag.
      * @param skipVals Skip values flag.
      * @param keepCacheObjects Keep cache objects
      * @param skipStore Skip store flag.
-     * @param readRepair Read Repair flag.
+     * @param skipReadThrough Skip read-through cache store flag.
+     * @param keepBinaryInInterceptor Handle binary in interceptor operation flag.
+     * @param readRepairStrategy Read Repair strategy.
      * @return Future for this get.
      */
     @SuppressWarnings("unchecked")
@@ -2237,14 +1840,13 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
         final boolean skipVals,
         final boolean keepCacheObjects,
         final boolean skipStore,
+        final boolean skipReadThrough,
+        boolean keepBinaryInInterceptor,
         final boolean recovery,
-        final boolean readRepair,
+        final ReadRepairStrategy readRepairStrategy,
         final boolean needVer) {
         if (F.isEmpty(keys))
-            return new GridFinishedFuture<>(Collections.<K, V>emptyMap());
-
-        if (cacheCtx.mvccEnabled() && !isOperationAllowed(true))
-            return txTypeMismatchFinishFuture();
+            return new GridFinishedFuture<>(Collections.emptyMap());
 
         init();
 
@@ -2282,8 +1884,10 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
                     skipVals,
                     keepCacheObjects,
                     skipStore,
+                    skipReadThrough,
+                    keepBinaryInInterceptor,
                     recovery,
-                    readRepair,
+                    readRepairStrategy,
                     needVer);
             }
             catch (IgniteCheckedException e) {
@@ -2314,11 +1918,10 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
 
                 IgniteInternalFuture<Boolean> fut = cacheCtx.cache().txLockAsync(lockKeys,
                     timeout,
+                    /*waitTimeout*/0,
                     this,
                     true,
                     true,
-                    isolation,
-                    isInvalidate(),
                     createTtl,
                     accessTtl);
 
@@ -2433,75 +2036,68 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
                             }
                         }
 
-                        if (!missed.isEmpty() && cacheCtx.isLocal()) {
-                            AffinityTopologyVersion topVer = topologyVersionSnapshot();
+                        if (readRepairStrategy != null) { // Checking and repairing each locked entry (if necessary).
+                            // Providing the guarantee that all copies are updated when read repair operation is finished.
+                            syncMode(FULL_SYNC);
 
-                            if (topVer == null)
-                                topVer = entryTopVer;
-
-                            return checkMissed(cacheCtx,
-                                topVer != null ? topVer : topologyVersion(),
-                                retMap,
-                                missed,
-                                deserializeBinary,
-                                skipVals,
-                                keepCacheObjects,
-                                skipStore,
-                                recovery,
-                                readRepair,
-                                needVer,
-                                expiryPlc0);
-                        }
-
-                        if (readRepair) {
                             return new GridNearReadRepairFuture(
                                 topVer != null ? topVer : topologyVersion(),
                                 cacheCtx,
                                 keys,
+                                readRepairStrategy,
                                 !skipStore,
                                 taskName,
                                 deserializeBinary,
                                 recovery,
                                 cacheCtx.cache().expiryPolicy(expiryPlc0),
                                 GridNearTxLocal.this)
-                                .chain((fut) -> {
+                                .init()
+                                .chain(
+                                    (fut) -> {
                                         try {
-                                            // For every fixed entry.
+                                            // For every repaired entry.
                                             for (Map.Entry<KeyCacheObject, EntryGetResult> entry : fut.get().entrySet()) {
                                                 EntryGetResult getRes = entry.getValue();
+                                                KeyCacheObject key = entry.getKey();
 
-                                                enlistWrite(
+                                                enlistWrite( // Fixing inconsistency on commit.
                                                     cacheCtx,
                                                     entryTopVer,
-                                                    entry.getKey(),
-                                                    getRes.value(),
+                                                    key,
+                                                    getRes != null ? getRes.value() : null,
                                                     expiryPlc0,
                                                     null,
                                                     null,
                                                     false,
-                                                    false,
                                                     null,
                                                     null,
                                                     skipStore,
-                                                    false,
+                                                    skipReadThrough,
+                                                    keepBinaryInInterceptor,
                                                     !deserializeBinary,
                                                     recovery,
                                                     null);
 
-                                                // Rewriting fixed, initially filled by explicit lock operation.
-                                                cacheCtx.addResult(retMap,
-                                                    entry.getKey(),
-                                                    getRes.value(),
-                                                    skipVals,
-                                                    keepCacheObjects,
-                                                    deserializeBinary,
-                                                    false,
-                                                    getRes,
-                                                    getRes.version(),
-                                                    0,
-                                                    0,
-                                                    needVer,
-                                                    U.deploymentClassLoader(cctx.kernalContext(), deploymentLdrId));
+                                                // Rewriting repaired, initially filled by explicit lock operation.
+                                                if (getRes != null)
+                                                    cacheCtx.addResult(retMap,
+                                                        key,
+                                                        getRes.value(),
+                                                        skipVals,
+                                                        keepCacheObjects,
+                                                        deserializeBinary,
+                                                        false,
+                                                        null,
+                                                        getRes.version(),
+                                                        0,
+                                                        0,
+                                                        needVer,
+                                                        U.deploymentClassLoader(cctx.kernalContext(), deploymentLdrId));
+                                                else
+                                                    retMap.remove(keepCacheObjects ? key :
+                                                        cacheCtx.cacheObjectContext().unwrapBinaryIfNeeded(
+                                                            key, !deserializeBinary, false,
+                                                            U.deploymentClassLoader(cctx.kernalContext(), deploymentLdrId)));
                                             }
 
                                             return Collections.emptyMap();
@@ -2585,7 +2181,7 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
                         keepCacheObjects,
                         skipStore,
                         recovery,
-                        readRepair,
+                        readRepairStrategy,
                         needVer,
                         expiryPlc);
                 }
@@ -2611,7 +2207,9 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
      * @param skipVals Skip values flag.
      * @param keepCacheObjects Keep cache objects flag.
      * @param skipStore Skip store flag.
-     * @param recovery Recovery flag..
+     * @param skipReadThrough Skip read-through cache store flag.
+     * @param keepBinaryInInterceptor Handle binary in interceptor operation flag.
+     * @param recovery Recovery flag.
      * @return Enlisted keys.
      * @throws IgniteCheckedException If failed.
      */
@@ -2628,214 +2226,136 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
         boolean skipVals,
         boolean keepCacheObjects,
         boolean skipStore,
+        boolean skipReadThrough,
+        boolean keepBinaryInInterceptor,
         boolean recovery,
-        boolean readRepair,
+        ReadRepairStrategy readRepairStrategy,
         final boolean needVer
     ) throws IgniteCheckedException {
         assert !F.isEmpty(keys);
         assert keysCnt == keys.size();
 
-        try (TraceSurroundings ignored2 =
-                 MTC.support(context().kernalContext().tracing().create(TX_NEAR_ENLIST_READ, MTC.span()))) {
-            cacheCtx.checkSecurity(SecurityPermission.CACHE_READ);
+        cacheCtx.checkSecurity(SecurityPermission.CACHE_READ);
 
-            boolean single = keysCnt == 1;
+        boolean single = keysCnt == 1;
 
-            Collection<KeyCacheObject> lockKeys = null;
+        Collection<KeyCacheObject> lockKeys = null;
 
-            AffinityTopologyVersion topVer = entryTopVer != null ? entryTopVer : topologyVersion();
+        AffinityTopologyVersion topVer = entryTopVer != null ? entryTopVer : topologyVersion();
 
-            boolean needReadVer = (serializable() && optimistic()) || needVer;
+        boolean needReadVer = (serializable() && optimistic()) || needVer;
 
-            // In this loop we cover only read-committed or optimistic transactions.
-            // Transactions that are pessimistic and not read-committed are covered
-            // outside of this loop.
-            for (KeyCacheObject key : keys) {
-                if (isRollbackOnly())
-                    throw timedOut() ? timeoutException() : rollbackException();
+        // In this loop we cover only read-committed or optimistic transactions.
+        // Transactions that are pessimistic and not read-committed are covered
+        // outside of this loop.
+        for (KeyCacheObject key : keys) {
+            if (isRollbackOnly())
+                throw timedOut() ? timeoutException() : rollbackException();
 
-                if ((pessimistic() || needReadVer) && !readCommitted() && !skipVals)
-                    addActiveCache(cacheCtx, recovery);
+            if ((pessimistic() || needReadVer) && !readCommitted() && !skipVals)
+                addActiveCache(cacheCtx, recovery);
 
-                IgniteTxKey txKey = cacheCtx.txKey(key);
+            IgniteTxKey txKey = cacheCtx.txKey(key);
 
-                // Check write map (always check writes first).
-                IgniteTxEntry txEntry = entry(txKey);
+            // Check write map (always check writes first).
+            IgniteTxEntry txEntry = entry(txKey);
 
-                // Either non-read-committed or there was a previous write.
-                if (txEntry != null) {
-                    CacheObject val = txEntry.value();
+            // Either non-read-committed or there was a previous write.
+            if (txEntry != null) {
+                CacheObject val = txEntry.value();
 
-                    if (txEntry.hasValue()) {
-                        if (!F.isEmpty(txEntry.entryProcessors()))
-                            val = txEntry.applyEntryProcessors(val);
+                if (txEntry.hasValue()) {
+                    if (!F.isEmpty(txEntry.entryProcessors()))
+                        val = txEntry.applyEntryProcessors(val);
 
-                        if (val != null) {
-                            GridCacheVersion ver = null;
+                    if (val != null) {
+                        GridCacheVersion ver = null;
 
-                            if (needVer) {
-                                if (txEntry.op() != READ)
-                                    ver = IgniteTxEntry.GET_ENTRY_INVALID_VER_UPDATED;
-                                else {
-                                    ver = txEntry.entryReadVersion();
+                        if (needVer) {
+                            if (txEntry.op() != READ)
+                                ver = IgniteTxEntry.GET_ENTRY_INVALID_VER_UPDATED;
+                            else {
+                                ver = txEntry.entryReadVersion();
 
-                                    if (ver == null && pessimistic()) {
-                                        while (true) {
-                                            try {
-                                                GridCacheEntryEx cached = txEntry.cached();
+                                if (ver == null && pessimistic()) {
+                                    while (true) {
+                                        try {
+                                            GridCacheEntryEx cached = txEntry.cached();
 
-                                                ver = cached.isNear() ?
-                                                    ((GridNearCacheEntry)cached).dhtVersion() : cached.version();
+                                            ver = cached.isNear() ?
+                                                ((GridNearCacheEntry)cached).dhtVersion() : cached.version();
 
-                                                break;
-                                            }
-                                            catch (GridCacheEntryRemovedException ignored) {
-                                                txEntry.cached(entryEx(cacheCtx, txEntry.txKey(), topVer));
-                                            }
+                                            break;
+                                        }
+                                        catch (GridCacheEntryRemovedException ignored) {
+                                            txEntry.cached(entryEx(cacheCtx, txEntry.txKey(), topVer));
                                         }
                                     }
-
-                                    if (ver == null) {
-                                        assert optimistic() && repeatableRead() : this;
-
-                                        ver = IgniteTxEntry.GET_ENTRY_INVALID_VER_AFTER_GET;
-                                    }
                                 }
 
-                                assert ver != null;
+                                if (ver == null) {
+                                    assert optimistic() && repeatableRead() : this;
+
+                                    ver = IgniteTxEntry.GET_ENTRY_INVALID_VER_AFTER_GET;
+                                }
                             }
 
-                            cacheCtx.addResult(map, key, val, skipVals, keepCacheObjects, deserializeBinary, false,
-                                ver, 0, 0, U.deploymentClassLoader(cctx.kernalContext(), deploymentLdrId));
+                            assert ver != null;
                         }
-                    }
-                    else {
-                        assert txEntry.op() == TRANSFORM;
 
-                        while (true) {
-                            try {
-                                GridCacheVersion readVer = null;
-                                EntryGetResult getRes = null;
-
-                                Object transformClo =
-                                    (txEntry.op() == TRANSFORM &&
-                                        cctx.gridEvents().isRecordable(EVT_CACHE_OBJECT_READ)) ?
-                                        F.first(txEntry.entryProcessors()) : null;
-
-                                if (needVer) {
-                                    getRes = txEntry.cached().innerGetVersioned(
-                                        null,
-                                        this,
-                                        /*update-metrics*/true,
-                                        /*event*/!skipVals,
-                                        transformClo,
-                                        resolveTaskName(),
-                                        null,
-                                        txEntry.keepBinary(),
-                                        null);
-
-                                    if (getRes != null) {
-                                        val = getRes.value();
-                                        readVer = getRes.version();
-                                    }
-                                }
-                                else {
-                                    val = txEntry.cached().innerGet(
-                                        null,
-                                        this,
-                                        /*read-through*/false,
-                                        /*metrics*/true,
-                                        /*event*/!skipVals,
-                                        transformClo,
-                                        resolveTaskName(),
-                                        null,
-                                        txEntry.keepBinary());
-                                }
-
-                                if (val != null) {
-                                    if (!readCommitted() && !skipVals)
-                                        txEntry.readValue(val);
-
-                                    if (!F.isEmpty(txEntry.entryProcessors()))
-                                        val = txEntry.applyEntryProcessors(val);
-
-                                    cacheCtx.addResult(map,
-                                        key,
-                                        val,
-                                        skipVals,
-                                        keepCacheObjects,
-                                        deserializeBinary,
-                                        false,
-                                        getRes,
-                                        readVer,
-                                        0,
-                                        0,
-                                        needVer,
-                                        U.deploymentClassLoader(cctx.kernalContext(), deploymentLdrId));
-                                }
-                                else
-                                    missed.put(key, txEntry.cached().version());
-
-                                break;
-                            }
-                            catch (GridCacheEntryRemovedException ignored) {
-                                txEntry.cached(entryEx(cacheCtx, txEntry.txKey(), topVer));
-                            }
-                        }
+                        cacheCtx.addResult(map, key, val, skipVals, keepCacheObjects, deserializeBinary, false,
+                            ver, 0, 0, U.deploymentClassLoader(cctx.kernalContext(), deploymentLdrId));
                     }
                 }
-                // First time access within transaction.
                 else {
-                    if (lockKeys == null && !skipVals)
-                        lockKeys = single ? Collections.singleton(key) : new ArrayList<KeyCacheObject>(keysCnt);
-
-                    if (!single && !skipVals)
-                        lockKeys.add(key);
+                    assert txEntry.op() == TRANSFORM;
 
                     while (true) {
-                        GridCacheEntryEx entry = entryEx(cacheCtx, txKey, topVer);
-
                         try {
-                            GridCacheVersion ver = entry.version();
-
-                            CacheObject val = null;
                             GridCacheVersion readVer = null;
                             EntryGetResult getRes = null;
 
-                        if ((!pessimistic() || (readCommitted() && !skipVals)) && !readRepair) {
-                            IgniteCacheExpiryPolicy accessPlc =
-                                optimistic() ? accessPolicy(cacheCtx, txKey, expiryPlc) : null;
+                            Object transformClo =
+                                (txEntry.op() == TRANSFORM &&
+                                    cctx.gridEvents().isRecordable(EVT_CACHE_OBJECT_READ)) ?
+                                    F.first(txEntry.entryProcessors()) : null;
 
-                                if (needReadVer) {
-                                    getRes = primaryLocal(entry) ?
-                                        entry.innerGetVersioned(
-                                            null,
-                                            this,
-                                            /*metrics*/true,
-                                            /*event*/true,
-                                            null,
-                                            resolveTaskName(),
-                                            accessPlc,
-                                            !deserializeBinary,
-                                            null) : null;
+                            if (needVer) {
+                                getRes = txEntry.cached().innerGetVersioned(
+                                    null,
+                                    this,
+                                    /*update-metrics*/true,
+                                    /*event*/!skipVals,
+                                    transformClo,
+                                    resolveTaskName(),
+                                    null,
+                                    txEntry.keepBinary(),
+                                    null);
 
-                                    if (getRes != null) {
-                                        val = getRes.value();
-                                        readVer = getRes.version();
-                                    }
+                                if (getRes != null) {
+                                    val = getRes.value();
+                                    readVer = getRes.version();
                                 }
-                                else {
-                                    val = entry.innerGet(
-                                        null,
-                                        this,
-                                        /*read-through*/false,
-                                        /*metrics*/true,
-                                        /*event*/!skipVals,
-                                        null,
-                                        resolveTaskName(),
-                                        accessPlc,
-                                        !deserializeBinary);
-                                }
+                            }
+                            else {
+                                val = txEntry.cached().innerGet(
+                                    null,
+                                    this,
+                                    /*read-through*/false,
+                                    /*metrics*/true,
+                                    /*event*/!skipVals,
+                                    transformClo,
+                                    resolveTaskName(),
+                                    null,
+                                    txEntry.keepBinary());
+                            }
+
+                            if (val != null) {
+                                if (!readCommitted() && !skipVals)
+                                    txEntry.readValue(val);
+
+                                if (!F.isEmpty(txEntry.entryProcessors()))
+                                    val = txEntry.applyEntryProcessors(val);
 
                                 if (val != null) {
                                     cacheCtx.addResult(map,
@@ -2852,66 +2372,148 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
                                         needVer,
                                         U.deploymentClassLoader(cctx.kernalContext(), deploymentLdrId));
                                 }
-                                else
-                                    missed.put(key, ver);
                             }
                             else
-                                // We must wait for the lock in pessimistic mode.
-                                missed.put(key, ver);
+                                missed.put(key, txEntry.cached().version());
 
-                            if (!readCommitted() && !skipVals) {
-                                txEntry = addEntry(READ,
-                                    val,
-                                    null,
-                                    null,
-                                    entry,
-                                    expiryPlc,
-                                    null,
-                                    true,
-                                    -1L,
-                                    -1L,
-                                    null,
-                                    skipStore,
-                                    !deserializeBinary,
-                                    CU.isNearEnabled(cacheCtx));
-
-                                // As optimization, mark as checked immediately
-                                // for non-pessimistic if value is not null.
-                                if (val != null && !pessimistic()) {
-                                    txEntry.markValid();
-
-                                    if (needReadVer) {
-                                        assert readVer != null;
-
-                                        txEntry.entryReadVersion(readVer);
-                                    }
-                                }
-                            }
-
-                            break; // While.
+                            break;
                         }
                         catch (GridCacheEntryRemovedException ignored) {
-                            if (log.isDebugEnabled())
-                                log.debug("Got removed entry in transaction getAllAsync(..) (will retry): " + key);
-                        }
-                        finally {
-                            if (entry != null && readCommitted()) {
-                                if (cacheCtx.isNear()) {
-                                    if (cacheCtx.affinity().partitionBelongs(cacheCtx.localNode(), entry.partition(), topVer)) {
-                                        if (entry.markObsolete(xidVer))
-                                            cacheCtx.cache().removeEntry(entry);
-                                    }
-                                }
-                                else
-                                    entry.touch();
-                            }
+                            txEntry.cached(entryEx(cacheCtx, txEntry.txKey(), topVer));
                         }
                     }
                 }
             }
+            // First time access within transaction.
+            else {
+                if (lockKeys == null && !skipVals)
+                    lockKeys = single ? Collections.singleton(key) : new ArrayList<>(keysCnt);
 
-            return lockKeys != null ? lockKeys : Collections.<KeyCacheObject>emptyList();
+                if (!single && !skipVals)
+                    lockKeys.add(key);
+
+                while (true) {
+                    GridCacheEntryEx entry = entryEx(cacheCtx, txKey, topVer);
+
+                    try {
+                        GridCacheVersion ver = entry.version();
+
+                        CacheObject val = null;
+                        GridCacheVersion readVer = null;
+                        EntryGetResult getRes = null;
+
+                        if ((!pessimistic() || (readCommitted() && !skipVals)) &&
+                            readRepairStrategy == null) { // Read Repair must avoid local reads.
+                            IgniteCacheExpiryPolicy accessPlc =
+                                optimistic() ? accessPolicy(cacheCtx, txKey, expiryPlc) : null;
+
+                            if (needReadVer) {
+                                getRes = primaryLocal(entry) ?
+                                    entry.innerGetVersioned(
+                                        null,
+                                        this,
+                                        /*metrics*/true,
+                                        /*event*/true,
+                                        null,
+                                        resolveTaskName(),
+                                        accessPlc,
+                                        !deserializeBinary,
+                                        null) : null;
+
+                                if (getRes != null) {
+                                    val = getRes.value();
+                                    readVer = getRes.version();
+                                }
+                            }
+                            else {
+                                val = entry.innerGet(
+                                    null,
+                                    this,
+                                    /*read-through*/false,
+                                    /*metrics*/true,
+                                    /*event*/!skipVals,
+                                    null,
+                                    resolveTaskName(),
+                                    accessPlc,
+                                    !deserializeBinary);
+                            }
+
+                            if (val != null) {
+                                cacheCtx.addResult(map,
+                                    key,
+                                    val,
+                                    skipVals,
+                                    keepCacheObjects,
+                                    deserializeBinary,
+                                    false,
+                                    getRes,
+                                    readVer,
+                                    0,
+                                    0,
+                                    needVer,
+                                    U.deploymentClassLoader(cctx.kernalContext(), deploymentLdrId));
+                            }
+                            else
+                                missed.put(key, ver);
+                        }
+                        else
+                            // We must wait for the lock in pessimistic mode.
+                            missed.put(key, ver);
+
+                        if (!readCommitted() && !skipVals) {
+                            txEntry = addEntry(READ,
+                                val,
+                                null,
+                                null,
+                                entry,
+                                expiryPlc,
+                                null,
+                                true,
+                                -1L,
+                                -1L,
+                                null,
+                                skipStore,
+                                skipReadThrough,
+                                keepBinaryInInterceptor,
+                                !deserializeBinary,
+                                CU.isNearEnabled(cacheCtx));
+
+                            // As optimization, mark as checked immediately
+                            // for non-pessimistic if value is not null.
+                            if (val != null && !pessimistic()) {
+                                txEntry.markValid();
+
+                                if (needReadVer) {
+                                    assert readVer != null;
+
+                                    txEntry.entryReadVersion(readVer);
+                                }
+                            }
+                        }
+
+                        break; // While.
+                    }
+                    catch (GridCacheEntryRemovedException ignored) {
+                        if (log.isDebugEnabled())
+                            log.debug("Got removed entry in transaction getAllAsync(..) (will retry): " + key);
+                    }
+                    finally {
+                        if (entry != null && readCommitted()) {
+                            if (cacheCtx.isNear()) {
+                                if (cacheCtx.affinity().partitionBelongs(cacheCtx.localNode(), entry.partition(), topVer)) {
+                                    if (entry.markObsolete(xidVer))
+                                        cacheCtx.cache().removeEntry(entry);
+                                }
+                            }
+                            else
+                                entry.touch();
+                        }
+                    }
+                }
+            }
         }
+
+        return lockKeys != null ? lockKeys : Collections.<KeyCacheObject>emptyList();
     }
 
     /**
@@ -2942,74 +2544,70 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
         final boolean recovery,
         final ExpiryPolicy expiryPlc) {
         GridInClosure3<KeyCacheObject, Object, GridCacheVersion> c =
-            new GridInClosure3<KeyCacheObject, Object, GridCacheVersion>() {
-                @Override public void apply(KeyCacheObject key,
-                    @Nullable Object val,
-                    @Nullable GridCacheVersion loadVer) {
-                    if (log.isDebugEnabled())
-                        log.debug("Loaded value from remote node [key=" + key + ", val=" + val + ']');
+            (KeyCacheObject key, @Nullable Object val, @Nullable GridCacheVersion loadVer) -> {
+                if (log.isDebugEnabled())
+                    log.debug("Loaded value from remote node [key=" + key + ", val=" + val + ']');
 
-                    IgniteTxEntry e = entry(new IgniteTxKey(key, cacheCtx.cacheId()));
+                IgniteTxEntry e = entry(new IgniteTxKey(key, cacheCtx.cacheId()));
 
-                    assert e != null;
+                assert e != null;
 
-                    if (needReadVer) {
-                        assert loadVer != null;
+                if (needReadVer) {
+                    assert loadVer != null;
 
-                        e.entryReadVersion(singleRmv && val != null ? SER_READ_NOT_EMPTY_VER : loadVer);
-                    }
+                    e.entryReadVersion(singleRmv && val != null ? SER_READ_NOT_EMPTY_VER : loadVer);
+                }
 
-                    if (singleRmv) {
-                        assert !hasFilters && !retval;
-                        assert val == null || Boolean.TRUE.equals(val) : val;
+                if (singleRmv) {
+                    assert !hasFilters && !retval;
+                    assert val == null || Boolean.TRUE.equals(val) : val;
 
-                        ret.set(cacheCtx, null, val != null, keepBinary, U.deploymentClassLoader(cctx.kernalContext(), deploymentLdrId));
+                    ret.set(cacheCtx, null, val != null, keepBinary, U.deploymentClassLoader(cctx.kernalContext(), deploymentLdrId));
+                }
+                else {
+                    CacheObject cacheVal = cacheCtx.toCacheObject(val);
+
+                    if (e.op() == TRANSFORM) {
+                        GridCacheVersion ver;
+
+                        e.readValue(cacheVal);
+
+                        try {
+                            ver = e.cached().version();
+                        }
+                        catch (GridCacheEntryRemovedException ex) {
+                            assert optimistic() : e;
+
+                            if (log.isDebugEnabled())
+                                log.debug("Failed to get entry version: [msg=" + ex.getMessage() + ']');
+
+                            ver = null;
+                        }
+
+                        addInvokeResult(e, cacheVal, ret, ver);
                     }
                     else {
-                        CacheObject cacheVal = cacheCtx.toCacheObject(val);
+                        boolean success;
 
-                        if (e.op() == TRANSFORM) {
-                            GridCacheVersion ver;
+                        if (hasFilters) {
+                            success = isAll(e.context(), key, cacheVal, filter);
 
-                            e.readValue(cacheVal);
+                            if (!success) {
+                                e.value(cacheVal, false, false);
 
-                            try {
-                                ver = e.cached().version();
+                                e.op(READ);
                             }
-                            catch (GridCacheEntryRemovedException ex) {
-                                assert optimistic() : e;
-
-                                if (log.isDebugEnabled())
-                                    log.debug("Failed to get entry version: [msg=" + ex.getMessage() + ']');
-
-                                ver = null;
-                            }
-
-                            addInvokeResult(e, cacheVal, ret, ver);
                         }
-                        else {
-                            boolean success;
+                        else
+                            success = true;
 
-                            if (hasFilters) {
-                                success = isAll(e.context(), key, cacheVal, filter);
-
-                                if (!success) {
-                                    e.value(cacheVal, false, false);
-
-                                    e.op(READ);
-                                }
-                            }
-                            else
-                                success = true;
-
-                            ret.set(
-                                cacheCtx,
-                                cacheVal,
-                                success,
-                                keepBinary,
-                                U.deploymentClassLoader(cctx.kernalContext(), deploymentLdrId)
-                            );
-                        }
+                        ret.set(
+                            cacheCtx,
+                            cacheVal,
+                            success,
+                            keepBinary,
+                            U.deploymentClassLoader(cctx.kernalContext(), deploymentLdrId)
+                        );
                     }
                 }
             };
@@ -3018,22 +2616,14 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
             cacheCtx,
             topVer,
             readThrough,
-            /*async*/true,
             keys,
             /*skipVals*/singleRmv,
             needReadVer,
             keepBinary,
             recovery,
-            false,
+            null,
             expiryPlc,
             c);
-    }
-
-    /**
-     * @return Finished future with error message about tx type mismatch.
-     */
-    private static IgniteInternalFuture txTypeMismatchFinishFuture() {
-        return new GridFinishedFuture(new IgniteCheckedException(TX_TYPE_MISMATCH_ERR_MSG));
     }
 
     /**
@@ -3061,7 +2651,7 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
                         try {
                             txFut.get();
 
-                            Object res = implicitRes.value();
+                            Object res = implicitRes.value(cacheCtx);
 
                             if (implicitRes.invokeResult()) {
                                 assert res == null || res instanceof Map : implicitRes;
@@ -3121,26 +2711,24 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
     /**
      * @param cacheCtx Cache context.
      * @param readThrough Read through flag.
-     * @param async if {@code True}, then loading will happen in a separate thread.
      * @param keys Keys.
      * @param skipVals Skip values flag.
      * @param needVer If {@code true} version is required for loaded values.
      * @param c Closure to be applied for loaded values.
-     * @param readRepair Read Repair flag.
+     * @param readRepairStrategy Read Repair strategy.
      * @param expiryPlc Expiry policy.
      * @return Future with {@code True} value if loading took place.
      */
     private IgniteInternalFuture<Void> loadMissing(
-        final GridCacheContext cacheCtx,
+        final GridCacheContext<Object, Object> cacheCtx,
         AffinityTopologyVersion topVer,
         boolean readThrough,
-        boolean async,
         final Collection<KeyCacheObject> keys,
         final boolean skipVals,
         final boolean needVer,
         boolean keepBinary,
         boolean recovery,
-        boolean readRepair,
+        ReadRepairStrategy readRepairStrategy,
         final ExpiryPolicy expiryPlc,
         final GridInClosure3<KeyCacheObject, Object, GridCacheVersion> c
     ) {
@@ -3150,16 +2738,16 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
 
         if (cacheCtx.isNear()) {
             return cacheCtx.nearTx().txLoadAsync(this,
-                topVer,
-                keys,
-                readThrough,
-                needVer || !cacheCtx.config().isReadFromBackup() || (optimistic() && serializable() && readThrough),
-                /*deserializeBinary*/false,
-                recovery,
-                expiryPlc0,
-                skipVals,
-                needVer).chain(new C1<IgniteInternalFuture<Map<Object, Object>>, Void>() {
-                @Override public Void apply(IgniteInternalFuture<Map<Object, Object>> f) {
+                    topVer,
+                    keys,
+                    readThrough,
+                    needVer || !cacheCtx.config().isReadFromBackup() || (optimistic() && serializable() && readThrough),
+                    /*deserializeBinary*/false,
+                    recovery,
+                    expiryPlc0,
+                    skipVals,
+                    needVer)
+                .chain(f -> {
                     try {
                         Map<Object, Object> map = f.get();
 
@@ -3172,17 +2760,19 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
 
                         throw new GridClosureException(e);
                     }
-                }
-            });
+                });
         }
-        else if (cacheCtx.isColocated()) {
-            if (readRepair) {
+        // cacheCtx.isColocated() == true
+        else {
+            if (readRepairStrategy != null) {
                 return new GridNearReadRepairCheckOnlyFuture(
+                    topVer,
                     cacheCtx,
                     keys,
+                    readRepairStrategy,
                     readThrough,
                     taskName,
-                    false,
+                    !keepBinary,
                     recovery,
                     expiryPlc0,
                     skipVals,
@@ -3190,7 +2780,7 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
                     true,
                     this)
                     .multi()
-                    .chain((fut) -> {
+                    .chain(fut -> {
                         try {
                             Map<Object, Object> map = fut.get();
 
@@ -3227,22 +2817,19 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
                     needVer,
                     /*keepCacheObject*/true,
                     recovery,
-                    null,
                     label()
-                ).chain(new C1<IgniteInternalFuture<Object>, Void>() {
-                    @Override public Void apply(IgniteInternalFuture<Object> f) {
-                        try {
-                            Object val = f.get();
+                ).chain(f -> {
+                    try {
+                        Object val = f.get();
 
-                            processLoaded(key, val, needVer, skipVals, c);
+                        processLoaded(key, val, needVer, skipVals, c);
 
-                            return null;
-                        }
-                        catch (Exception e) {
-                            setRollbackOnly();
+                        return null;
+                    }
+                    catch (Exception e) {
+                        setRollbackOnly();
 
-                            throw new GridClosureException(e);
-                        }
+                        throw new GridClosureException(e);
                     }
                 });
             }
@@ -3259,188 +2846,22 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
                     skipVals,
                     needVer,
                     /*keepCacheObject*/true,
-                    label(),
-                    null
-                ).chain(new C1<IgniteInternalFuture<Map<Object, Object>>, Void>() {
-                    @Override public Void apply(IgniteInternalFuture<Map<Object, Object>> f) {
-                        try {
-                            Map<Object, Object> map = f.get();
-
-                            processLoaded(map, keys, needVer, c);
-
-                            return null;
-                        }
-                        catch (Exception e) {
-                            setRollbackOnly();
-
-                            throw new GridClosureException(e);
-                        }
-                    }
-                });
-            }
-        }
-        else {
-            assert cacheCtx.isLocal();
-
-            return localCacheLoadMissing(cacheCtx,
-                topVer,
-                readThrough,
-                async,
-                keys,
-                skipVals,
-                needVer,
-                keepBinary,
-                recovery,
-                expiryPlc,
-                c);
-        }
-    }
-
-    /**
-     * @param cacheCtx Cache context.
-     * @param readThrough Read through flag.
-     * @param async if {@code True}, then loading will happen in a separate thread.
-     * @param keys Keys.
-     * @param skipVals Skip values flag.
-     * @param needVer If {@code true} version is required for loaded values.
-     * @param c Closure to be applied for loaded values.
-     * @param expiryPlc Expiry policy.
-     * @return Future with {@code True} value if loading took place.
-     */
-    private IgniteInternalFuture<Void> localCacheLoadMissing(
-        final GridCacheContext cacheCtx,
-        final AffinityTopologyVersion topVer,
-        final boolean readThrough,
-        boolean async,
-        final Collection<KeyCacheObject> keys,
-        boolean skipVals,
-        boolean needVer,
-        boolean keepBinary,
-        boolean recovery,
-        final ExpiryPolicy expiryPlc,
-        final GridInClosure3<KeyCacheObject, Object, GridCacheVersion> c
-    ) {
-        assert cacheCtx.isLocal() : cacheCtx.name();
-
-        if (!readThrough || !cacheCtx.readThrough()) {
-            for (KeyCacheObject key : keys)
-                c.apply(key, null, SER_READ_EMPTY_ENTRY_VER);
-
-            return new GridFinishedFuture<>();
-        }
-
-        try {
-            IgniteCacheExpiryPolicy expiryPlc0 = optimistic() ?
-                accessPolicy(cacheCtx, keys) :
-                cacheCtx.cache().expiryPolicy(expiryPlc);
-
-            Map<KeyCacheObject, GridCacheVersion> misses = null;
-
-            for (KeyCacheObject key : keys) {
-                while (true) {
-                    IgniteTxEntry txEntry = entry(cacheCtx.txKey(key));
-
-                    GridCacheEntryEx entry = txEntry == null ? cacheCtx.cache().entryEx(key) :
-                        txEntry.cached();
-
-                    if (entry == null)
-                        continue;
-
+                    label()
+                ).chain(f -> {
                     try {
-                        EntryGetResult res = entry.innerGetVersioned(
-                            null,
-                            this,
-                            /*update-metrics*/!skipVals,
-                            /*event*/!skipVals,
-                            null,
-                            resolveTaskName(),
-                            expiryPlc0,
-                            txEntry == null ? keepBinary : txEntry.keepBinary(),
-                            null);
+                        Map<Object, Object> map = f.get();
 
-                        if (res == null) {
-                            if (misses == null)
-                                misses = new LinkedHashMap<>();
+                        processLoaded(map, keys, needVer, c);
 
-                            misses.put(key, entry.version());
-                        }
-                        else
-                            c.apply(key, skipVals ? true : res.value(), res.version());
-
-                        break;
+                        return null;
                     }
-                    catch (GridCacheEntryRemovedException ignore) {
-                        if (log.isDebugEnabled())
-                            log.debug("Got removed entry, will retry: " + key);
+                    catch (Exception e) {
+                        setRollbackOnly();
 
-                        if (txEntry != null)
-                            txEntry.cached(cacheCtx.cache().entryEx(key, topologyVersion()));
-                    }
-                }
-            }
-
-            if (misses != null) {
-                final Map<KeyCacheObject, GridCacheVersion> misses0 = misses;
-
-                cacheCtx.store().loadAll(this, misses.keySet(), new CI2<KeyCacheObject, Object>() {
-                    @Override public void apply(KeyCacheObject key, Object val) {
-                        GridCacheVersion ver = misses0.remove(key);
-
-                        assert ver != null : key;
-
-                        if (val != null) {
-                            CacheObject cacheVal = cacheCtx.toCacheObject(val);
-
-                            while (true) {
-                                GridCacheEntryEx entry = cacheCtx.cache().entryEx(key, topVer);
-
-                                try {
-                                    cacheCtx.shared().database().ensureFreeSpace(cacheCtx.dataRegion());
-
-                                    EntryGetResult verVal = entry.versionedValue(cacheVal,
-                                        ver,
-                                        null,
-                                        null,
-                                        null);
-
-                                    if (log.isDebugEnabled()) {
-                                        log.debug("Set value loaded from store into entry [" +
-                                            "oldVer=" + ver +
-                                            ", newVer=" + verVal.version() +
-                                            ", entry=" + entry + ']');
-                                    }
-
-                                    ver = verVal.version();
-
-                                    break;
-                                }
-                                catch (GridCacheEntryRemovedException ignore) {
-                                    if (log.isDebugEnabled())
-                                        log.debug("Got removed entry, (will retry): " + entry);
-                                }
-                                catch (IgniteCheckedException e) {
-                                    // Wrap errors (will be unwrapped).
-                                    throw new GridClosureException(e);
-                                }
-                            }
-                        }
-                        else
-                            ver = SER_READ_EMPTY_ENTRY_VER;
-
-                        c.apply(key, val, ver);
+                        throw new GridClosureException(e);
                     }
                 });
-
-                for (KeyCacheObject key : misses0.keySet())
-                    c.apply(key, null, SER_READ_EMPTY_ENTRY_VER);
             }
-
-            return new GridFinishedFuture<>();
-        }
-        catch (IgniteCheckedException e) {
-            setRollbackOnly();
-
-            return new GridFinishedFuture<>(e);
         }
     }
 
@@ -3540,108 +2961,6 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
         }
     }
 
-    /** {@inheritDoc} */
-    @Override public boolean queryEnlisted() {
-        if (!txState.mvccEnabled())
-            return false;
-        else if (qryEnlisted)
-            return true;
-        else if (mappings.single())
-            return !mappings.empty() && mappings.singleMapping().queryUpdate();
-        else
-            return mappings.mappings().stream().anyMatch(GridDistributedTxMapping::queryUpdate);
-    }
-
-    /**
-     * Requests version on coordinator.
-     *
-     * @return Future to wait for result.
-     */
-    public IgniteInternalFuture<MvccSnapshot> requestSnapshot() {
-        if (isRollbackOnly())
-            return new GridFinishedFuture<>(rollbackException());
-
-        MvccSnapshot mvccSnapshot0 = mvccSnapshot;
-
-        if (mvccSnapshot0 != null)
-            return new GridFinishedFuture<>(mvccSnapshot0);
-
-        MvccProcessor prc = cctx.coordinators();
-
-        MvccCoordinator crd = prc.currentCoordinator();
-
-        synchronized (this) {
-            this.crdVer = crd.version();
-        }
-
-        if (crd.local())
-            mvccSnapshot0 = prc.requestWriteSnapshotLocal();
-
-        if (mvccSnapshot0 == null) {
-            MvccSnapshotFuture fut = new MvccTxSnapshotFuture();
-
-            prc.requestWriteSnapshotAsync(crd, fut);
-
-            return fut;
-        }
-
-        GridFutureAdapter<MvccSnapshot> fut = new GridFutureAdapter<>();
-
-        onResponse0(mvccSnapshot0, fut);
-
-        return fut;
-    }
-
-    /** */
-    private synchronized void onResponse0(MvccSnapshot res, GridFutureAdapter<MvccSnapshot> fut) {
-        assert mvccSnapshot == null;
-
-        if (state() != ACTIVE) {
-            // The transaction were concurrently rolled back.
-            // We need to notify the coordinator about that.
-            assert isRollbackOnly();
-
-            cctx.coordinators().ackTxRollback(res);
-
-            fut.onDone(timedOut() ? timeoutException() : rollbackException());
-        }
-        else if (crdVer != res.coordinatorVersion()) {
-            setRollbackOnly();
-
-            fut.onDone(new IgniteTxRollbackCheckedException(
-                "Mvcc coordinator has been changed during request. " +
-                "Please retry on a stable topology."));
-        }
-        else
-            fut.onDone(mvccSnapshot = res);
-    }
-
-    /** {@inheritDoc} */
-    @Override public synchronized long onMvccCoordinatorChange(MvccCoordinator newCrd) {
-        if (isDone // Already finished.
-            || crdVer == 0 // Mvcc snapshot has not been requested yet or it's an non-mvcc transaction.
-            || newCrd.version() == crdVer) // Acceptable operations reordering.
-            return MVCC_TRACKER_ID_NA;
-
-        crdVer = newCrd.version();
-
-        if (mvccSnapshot == null)
-            return MVCC_TRACKER_ID_NA;
-
-        if (qryId == MVCC_TRACKER_ID_NA) {
-            long qryId0 = qryId = ID_CNTR.incrementAndGet();
-
-            finishFuture().listen(f -> cctx.coordinators().ackQueryDone(mvccSnapshot, qryId0));
-        }
-
-        return qryId;
-    }
-
-    /** {@inheritDoc} */
-    @Override public void mvccSnapshot(MvccSnapshot mvccSnapshot) {
-        throw new UnsupportedOperationException();
-    }
-
     /**
      * Adds key mapping to dht mapping.
      *
@@ -3675,7 +2994,7 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
     }
 
     /**
-     * Suspends transaction. It could be resumed later. Supported only for optimistic transactions.
+     * Suspends transaction. It could be resumed later.
      *
      * @throws IgniteCheckedException If the transaction is in an incorrect state, or timed out.
      */
@@ -3699,24 +3018,350 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
      * @throws IgniteCheckedException If the transaction is in an incorrect state, or timed out.
      */
     public void resume() throws IgniteCheckedException {
-        resume(true, Thread.currentThread().getId());
+        resume(Thread.currentThread().getId());
     }
 
     /**
      * Resumes transaction (possibly in another thread) if it was previously suspended.
      *
-     * @param checkTimeout Whether timeout should be checked.
      * @param threadId Thread id to restore.
      * @throws IgniteCheckedException If the transaction is in an incorrect state, or timed out.
      */
-    private void resume(boolean checkTimeout, long threadId) throws IgniteCheckedException {
+    private void resume(long threadId) throws IgniteCheckedException {
         if (log.isDebugEnabled())
             log.debug("Resume near local tx: " + this);
 
         synchronized (this) {
-            checkValid(checkTimeout);
+            checkValid(true);
 
             cctx.tm().resumeTx(this, threadId);
+        }
+    }
+
+    /**
+     * Creates savepoint for a transaction.
+     *
+     * @param name      Savepoint name.
+     * @param overwrite Whether to overwrite an existing savepoint with the same name.
+     * @throws IgniteCheckedException If the transaction is in an incorrect state,
+     *                                or savepoint with the given name already exists and {@code overwrite} is {@code false}.
+     */
+    public void savepoint(String name, boolean overwrite) throws IgniteCheckedException {
+        A.notNull(name, "name");
+
+        synchronized (this) {
+            checkValid();
+
+            if (implicit())
+                throw new IgniteCheckedException(SAVEPOINTS_EXPLICIT_TX_ONLY);
+
+            ListIterator<TxSavepoint> spIter = findSavepoint(name);
+
+            if (spIter != null) {
+                if (overwrite)
+                    spIter.remove();
+                else {
+                    throw new TransactionException("Savepoint \"" + name + "\" already exists. " +
+                        "Use savepoint(name, true) to overwrite it.");
+                }
+            }
+
+            if (savepoints == null)
+                savepoints = new ArrayList<>();
+
+            savepoints.add(new TxSavepoint(name, savepointState()));
+        }
+    }
+
+    /**
+     * Rolls back transaction changes to the specified savepoint.
+     *
+     * @param name Savepoint name.
+     * @throws IgniteCheckedException If the transaction is in an incorrect state,
+     *                                or savepoint with the given name does not exist.
+     */
+    public void rollbackToSavepoint(String name) throws IgniteCheckedException {
+        A.notNull(name, "name");
+
+        synchronized (this) {
+            checkValid();
+
+            if (implicit())
+                throw new IgniteCheckedException(SAVEPOINTS_EXPLICIT_TX_ONLY);
+
+            ListIterator<TxSavepoint> spIter = findSavepoint(name);
+
+            if (spIter == null)
+                throw new TransactionException("Savepoint does not exist [name=" + name + ']');
+
+            TxSavepoint savepoint = spIter.next();
+
+            rollbackToSavepoint(savepoint);
+
+            while (spIter.hasNext()) {
+                spIter.next();
+                spIter.remove();
+            }
+        }
+    }
+
+    /**
+     * Releases savepoint.
+     *
+     * @param name Savepoint name.
+     * @throws IgniteCheckedException If failed.
+     */
+    public void releaseSavepoint(String name) throws IgniteCheckedException {
+        A.notNull(name, "name");
+
+        synchronized (this) {
+            checkValid();
+
+            if (savepoints == null)
+                return;
+
+            ListIterator<TxSavepoint> spIter = findSavepoint(name);
+
+            if (spIter != null) {
+                spIter.remove();
+
+                while (spIter.hasNext()) {
+                    spIter.next();
+                    spIter.remove();
+                }
+            }
+        }
+    }
+
+    /**
+     * @return Current transaction state snapshot.
+     */
+    private Map<IgniteTxKey, TxSavepointEntryState> savepointState() {
+        Map<IgniteTxKey, TxSavepointEntryState> res = new LinkedHashMap<>();
+
+        for (IgniteTxEntry entry : allEntries())
+            res.put(entry.txKey(), new TxSavepointEntryState(entry, entry.copy()));
+
+        return res;
+    }
+
+    /**
+     * @param name Savepoint name.
+     * @return Iterator positioned on the found savepoint, or {@code null} if no savepoint exists.
+     */
+    @Nullable private ListIterator<TxSavepoint> findSavepoint(String name) {
+        if (savepoints == null)
+            return null;
+
+        ListIterator<TxSavepoint> iter = savepoints.listIterator(savepoints.size());
+
+        while (iter.hasPrevious()) {
+            TxSavepoint sp = iter.previous();
+
+            if (sp.name.equals(name))
+                return iter;
+        }
+
+        return null;
+    }
+
+    /**
+     * @param savepoint Savepoint.
+     */
+    private void rollbackToSavepoint(TxSavepoint savepoint) {
+        assert savepoint != null;
+
+        Map<IgniteTxKey, TxSavepointEntryState> savepointState = savepoint.entries;
+
+        Collection<IgniteTxEntry> curEntries = new ArrayList<>(allEntries());
+        Collection<IgniteTxEntry> entriesToUnlock = new ArrayList<>();
+
+        for (IgniteTxEntry curEntry : curEntries) {
+            if (!savepointState.containsKey(curEntry.txKey())) {
+                txState().removeEntry(curEntry.txKey());
+                removeEntryMappings(curEntry);
+                entriesToUnlock.add(curEntry);
+            }
+        }
+
+        for (Map.Entry<IgniteTxKey, TxSavepointEntryState> e : savepointState.entrySet()) {
+            IgniteTxEntry curEntry = entry(e.getKey());
+            TxSavepointEntryState state = e.getValue();
+
+            if (curEntry == null) {
+                curEntry = state.entry;
+                txState().addEntry(curEntry);
+            }
+
+            boolean unlockAfterRestore = curEntry.locked() && !state.snapshot.locked();
+
+            curEntry.restoreFrom(state.snapshot);
+
+            if (unlockAfterRestore)
+                entriesToUnlock.add(curEntry);
+        }
+
+        if (pessimistic())
+            unlockTxEntries(entriesToUnlock);
+    }
+
+    /**
+     * Removes entry from all node mappings used by the transaction.
+     *
+     * @param entry Entry.
+     */
+    private void removeEntryMappings(IgniteTxEntry entry) {
+        removeEntryFromMappings(entry);
+        removeEntryFromMappings(entry, dhtMap);
+        removeEntryFromMappings(entry, nearMap);
+    }
+
+    /**
+     * Removes transaction entries and releases their acquired transactional locks.
+     *
+     * @param entries Entries to remove and unlock.
+     */
+    public void removeAndUnlockTxEntries(Collection<IgniteTxEntry> entries) {
+        if (F.isEmpty(entries))
+            return;
+
+        for (IgniteTxEntry entry : entries) {
+            txState().removeEntry(entry.txKey());
+            removeEntryMappings(entry);
+        }
+
+        unlockTxEntries(entries);
+    }
+
+    /**
+     * @param entry Entry.
+     */
+    private void removeEntryFromMappings(IgniteTxEntry entry) {
+        if (mappings.single()) {
+            GridDistributedTxMapping mapping = mappings.singleMapping();
+
+            if (mapping != null && mapping.removeEntry(entry) && mapping.empty())
+                mappings.remove(mapping.primary().id());
+
+            return;
+        }
+
+        Collection<GridDistributedTxMapping> mappings0 = mappings.mappings();
+
+        if (F.isEmpty(mappings0))
+            return;
+
+        for (GridDistributedTxMapping mapping : new ArrayList<>(mappings0)) {
+            if (mapping.removeEntry(entry) && mapping.empty())
+                mappings.remove(mapping.primary().id());
+        }
+    }
+
+    /**
+     * @param entry Entry.
+     * @param map Mappings.
+     */
+    private void removeEntryFromMappings(IgniteTxEntry entry, Map<UUID, GridDistributedTxMapping> map) {
+        for (Map.Entry<UUID, GridDistributedTxMapping> mapEntry : map.entrySet()) {
+            GridDistributedTxMapping mapping = mapEntry.getValue();
+
+            if (mapping.removeEntry(entry) && mapping.empty())
+                map.remove(mapEntry.getKey(), mapping);
+        }
+    }
+
+    /**
+     * Unlocks entries if lock was acquired after the savepoint.
+     *
+     * @param entries Entries to unlock.
+     */
+    private void unlockTxEntries(Collection<IgniteTxEntry> entries) {
+        if (F.isEmpty(entries))
+            return;
+
+        Map<GridCacheContext<?, ?>, Collection<KeyCacheObject>> nearKeys = new HashMap<>();
+        Map<GridCacheContext<?, ?>, Collection<KeyCacheObject>> colocatedLocKeys = new HashMap<>();
+        Map<GridCacheContext<?, ?>, Map<UUID, Collection<KeyCacheObject>>> colocatedRmtKeys = new HashMap<>();
+
+        for (IgniteTxEntry entry : entries) {
+            GridCacheContext<?, ?> cacheCtx = entry.context();
+
+            if (cacheCtx == null || entry.key() == null)
+                continue;
+
+            if (cacheCtx.cache().isNear())
+                nearKeys.computeIfAbsent(cacheCtx, k -> new ArrayList<>()).add(entry.key());
+            else if (cacheCtx.cache().isColocated()) {
+                UUID nodeId = entry.nodeId();
+
+                if (nodeId == null) {
+                    ClusterNode primary = cacheCtx.affinity().primaryByKey(entry.key(), topologyVersion());
+
+                    if (primary == null)
+                        continue;
+
+                    nodeId = primary.id();
+                }
+
+                if (cctx.localNodeId().equals(nodeId))
+                    colocatedLocKeys.computeIfAbsent(cacheCtx, k -> new ArrayList<>()).add(entry.key());
+                else {
+                    colocatedRmtKeys
+                        .computeIfAbsent(cacheCtx, k -> new HashMap<>())
+                        .computeIfAbsent(nodeId, k -> new ArrayList<>())
+                        .add(entry.key());
+                }
+            }
+        }
+
+        for (Map.Entry<GridCacheContext<?, ?>, Collection<KeyCacheObject>> e : nearKeys.entrySet()) {
+            e.getKey().nearTx().removeLocksForSavepoint(
+                xidVersion(),
+                e.getValue()
+            );
+        }
+
+        for (Map.Entry<GridCacheContext<?, ?>, Collection<KeyCacheObject>> e : colocatedLocKeys.entrySet()) {
+            e.getKey().dhtTx().removeLocks(
+                cctx.localNodeId(),
+                xidVersion(),
+                e.getValue(),
+                false,
+                true
+            );
+        }
+
+        for (Map.Entry<GridCacheContext<?, ?>, Map<UUID, Collection<KeyCacheObject>>> byCache : colocatedRmtKeys.entrySet()) {
+            GridCacheContext<?, ?> cacheCtx = byCache.getKey();
+
+            for (Map.Entry<UUID, Collection<KeyCacheObject>> byNode : byCache.getValue().entrySet()) {
+                UUID nodeId = byNode.getKey();
+                Collection<KeyCacheObject> keys = byNode.getValue();
+
+                if (F.isEmpty(keys))
+                    continue;
+
+                ClusterNode node = cctx.discovery().node(nodeId);
+
+                if (node == null)
+                    continue;
+
+                GridNearUnlockRequest req = new GridNearUnlockRequest(cacheCtx.cacheId(), keys.size());
+
+                req.version(xidVersion());
+                req.forSavepoint(true);
+
+                for (KeyCacheObject key : keys)
+                    req.addKey(key);
+
+                try {
+                    // Best-effort asynchronous unlock.
+                    cacheCtx.io().send(node, req, cacheCtx.ioPolicy());
+                }
+                catch (IgniteCheckedException ex) {
+                    U.error(log, "Failed to send savepoint unlock request [node=" + nodeId + ", keys=" + keys + ']', ex);
+                }
+            }
         }
     }
 
@@ -3798,8 +3443,8 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
     void readyNearLocks(GridDistributedTxMapping mapping,
         Collection<GridCacheVersion> pendingVers,
         Collection<GridCacheVersion> committedVers,
-        Collection<GridCacheVersion> rolledbackVers)
-    {
+        Collection<GridCacheVersion> rolledbackVers
+    ) {
         assert mapping.hasNearCacheEntries() : mapping;
 
         // Process writes, then reads.
@@ -3825,10 +3470,10 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
         GridCacheVersion dhtVer,
         Collection<GridCacheVersion> pendingVers,
         Collection<GridCacheVersion> committedVers,
-        Collection<GridCacheVersion> rolledbackVers)
-    {
+        Collection<GridCacheVersion> rolledbackVers
+    ) {
         while (true) {
-            GridCacheContext cacheCtx = txEntry.cached().context();
+            GridCacheContext<?, ?> cacheCtx = txEntry.cached().context();
 
             assert cacheCtx.isNear();
 
@@ -3914,6 +3559,10 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
 
                 U.warn(log, "Set transaction invalidation flag to true due to error [tx=" + this + ", err=" + err + ']');
             }
+
+            // Treat heuristic exception as critical.
+            if (X.hasCause(e, IgniteTxHeuristicCheckedException.class))
+                cctx.kernalContext().failure().process(new FailureContext(FailureType.CRITICAL_ERROR, e));
         }
 
         if (err != null) {
@@ -3951,13 +3600,13 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
      * @return Amount of time in milliseconds.
      */
     public long systemTimeCurrent() {
-        long systemTime0 = systemTime.get();
+        long sysTime0 = sysTime.get();
 
-        long systemStartTime0 = systemStartTime.get();
+        long sysStartTime0 = sysStartTime.get();
 
-        long t = systemStartTime0 == 0 ? 0 : (System.nanoTime() - systemStartTime0);
+        long t = sysStartTime0 == 0 ? 0 : (System.nanoTime() - sysStartTime0);
 
-        return U.nanosToMillis(systemTime0 + t);
+        return U.nanosToMillis(sysTime0 + t);
     }
 
     /** {@inheritDoc} */
@@ -3971,13 +3620,13 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
             if (!commitOrRollbackTime.compareAndSet(0, System.nanoTime() - commitOrRollbackStartTime.get()))
                 return res;
 
-            long systemTimeMillis = U.nanosToMillis(this.systemTime.get());
+            long sysTimeMillis = U.nanosToMillis(sysTime.get());
             long totalTimeMillis = System.currentTimeMillis() - startTime();
 
             // In some cases totalTimeMillis can be less than systemTimeMillis, as they are calculated with different precision.
-            long userTimeMillis = Math.max(totalTimeMillis - systemTimeMillis, 0);
+            long userTimeMillis = Math.max(totalTimeMillis - sysTimeMillis, 0);
 
-            cctx.txMetrics().onNearTxComplete(systemTimeMillis, userTimeMillis);
+            cctx.txMetrics().onNearTxComplete(sysTimeMillis, userTimeMillis);
 
             boolean willBeSkipped = txDumpsThrottling == null || txDumpsThrottling.skipCurrent();
 
@@ -3992,7 +3641,7 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
                     && ThreadLocalRandom.current().nextDouble() <= transactionTimeDumpSamplesCoefficient;
 
                 if (randomlyChosen || isLong) {
-                    String txDump = completedTransactionDump(state, systemTimeMillis, userTimeMillis, isLong);
+                    String txDump = completedTransactionDump(state, sysTimeMillis, userTimeMillis, isLong);
 
                     if (isLong)
                         log.warning(txDump);
@@ -4013,27 +3662,27 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
      * Builds dump string for completed transaction.
      *
      * @param state Transaction state.
-     * @param systemTimeMillis System time in milliseconds.
+     * @param sysTimeMillis System time in milliseconds.
      * @param userTimeMillis User time in milliseconds.
      * @param isLong Whether the dumped transaction is long running or not.
      * @return Dump string.
      */
     private String completedTransactionDump(
         TransactionState state,
-        long systemTimeMillis,
+        long sysTimeMillis,
         long userTimeMillis,
         boolean isLong
     ) {
         long cacheOperationsTimeMillis =
-            U.nanosToMillis(systemTime.get() - prepareTime.get() - commitOrRollbackTime.get());
+            U.nanosToMillis(sysTime.get() - prepareTime.get() - commitOrRollbackTime.get());
 
         GridStringBuilder warning = new GridStringBuilder(isLong ? "Long transaction time dump " : "Transaction time dump ")
             .a("[startTime=")
             .a(IgniteUtils.DEBUG_DATE_FMT.format(Instant.ofEpochMilli(startTime)))
             .a(", totalTime=")
-            .a(systemTimeMillis + userTimeMillis)
+            .a(sysTimeMillis + userTimeMillis)
             .a(", systemTime=")
-            .a(systemTimeMillis)
+            .a(sysTimeMillis)
             .a(", userTime=")
             .a(userTimeMillis)
             .a(", cacheOperationsTime=")
@@ -4086,13 +3735,8 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
             if (!PREP_FUT_UPD.compareAndSet(this, null, fut))
                 return prepFut;
 
-            if (trackTimeout) {
-                prepFut.listen(new IgniteInClosure<IgniteInternalFuture<?>>() {
-                    @Override public void apply(IgniteInternalFuture<?> f) {
-                        GridNearTxLocal.this.removeTimeoutHandler();
-                    }
-                });
-            }
+            if (trackTimeout)
+                prepFut.listen(this::removeTimeoutHandler);
 
             if (timeout == -1) {
                 fut.onDone(this, timeoutException());
@@ -4111,6 +3755,11 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
 
         fut.prepare();
 
+        // In case of one phase commit move state one step forward to prohibit tx rollback on timeout after send message
+        // to remote node.
+        if (onePhaseCommit)
+            state(PREPARED);
+
         return fut;
     }
 
@@ -4122,12 +3771,12 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
     }
 
     /**
-     * @param awaitLastFuture If true - method will wait until transaction finish every action started before.
+     * @param awaitLastFut If true - method will wait until transaction finish every action started before.
      * @throws IgniteCheckedException If failed.
      */
-    public final void prepare(boolean awaitLastFuture) throws IgniteCheckedException {
-        if (awaitLastFuture)
-            txState().awaitLastFuture(cctx);
+    public final void prepare(boolean awaitLastFut) throws IgniteCheckedException {
+        if (awaitLastFut)
+            txState().awaitLastFuture();
 
         prepareNearTxLocal().get();
     }
@@ -4165,37 +3814,38 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
                 // Properly finish prepFut in case of unchecked error.
                 assert prepareFut != null; // Prep future must be set.
 
-                ((GridNearTxPrepareFutureAdapter)prepFut).onDone(t);
+                ((GridFutureAdapter<IgniteInternalTx>)prepFut).onDone(t);
             }
 
-            prepareFut.listen(new CI1<IgniteInternalFuture<?>>() {
-                @Override public void apply(IgniteInternalFuture<?> f) {
-                    // These values should not be changed after set once.
-                    prepareTime.compareAndSet(0, System.nanoTime() - prepareStartTime.get());
+            prepareFut.listen(f -> {
+                // These values should not be changed after set once.
+                prepareTime.compareAndSet(0, System.nanoTime() - prepareStartTime.get());
 
-                    commitOrRollbackStartTime.compareAndSet(0, System.nanoTime());
+                commitOrRollbackStartTime.compareAndSet(0, System.nanoTime());
 
-                    try {
-                        // Make sure that here are no exceptions.
-                        f.get();
+                if (!onePhaseCommit)
+                    incrementalSnapshotId(cctx.snapshotMgr().incrementalSnapshotId());
 
-                        fut.finish(true, true, false);
-                    }
-                    catch (Error | RuntimeException e) {
-                        COMMIT_ERR_UPD.compareAndSet(GridNearTxLocal.this, null, e);
+                try {
+                    // Make sure that here are no exceptions.
+                    f.get();
 
-                        fut.finish(false, true, false);
+                    fut.finish(true, true, false);
+                }
+                catch (Error | RuntimeException e) {
+                    COMMIT_ERR_UPD.compareAndSet(GridNearTxLocal.this, null, e);
 
-                        throw e;
-                    }
-                    catch (IgniteCheckedException e) {
-                        COMMIT_ERR_UPD.compareAndSet(GridNearTxLocal.this, null, e);
+                    fut.finish(false, true, false);
 
-                        if (!(e instanceof NodeStoppingException))
-                            fut.finish(false, true, true);
-                        else
-                            fut.onNodeStop(e);
-                    }
+                    throw e;
+                }
+                catch (IgniteCheckedException e) {
+                    COMMIT_ERR_UPD.compareAndSet(GridNearTxLocal.this, null, e);
+
+                    if (!(e instanceof NodeStoppingException))
+                        fut.finish(false, true, true);
+                    else
+                        fut.onNodeStop(e);
                 }
             });
         }
@@ -4261,8 +3911,6 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
         if (!FINISH_FUT_UPD.compareAndSet(this, null, fut = finishFuture(fastFinish = clearThreadMap && fastFinish(), false)))
             return chainFinishFuture(finishFut, false, clearThreadMap, onTimeout);
 
-        rollbackFuture(fut);
-
         if (!fastFinish) {
             if (prepFut == null || prepFut.isDone()) {
                 try {
@@ -4308,10 +3956,8 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
      * @return Transaction commit future.
      */
     private NearTxFinishFuture finishFuture(boolean fast, boolean commit) {
-        NearTxFinishFuture fut = fast ? new GridNearTxFastFinishFuture(this, commit) :
+        return fast ? new GridNearTxFastFinishFuture(this, commit) :
             new GridNearTxFinishFuture<>(cctx, this, commit);
-
-        return mvccSnapshot != null ? new GridNearTxFinishAndAckFuture(fut) : fut;
     }
 
     /** {@inheritDoc} */
@@ -4335,41 +3981,37 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
             if (!commit) {
                 final GridNearTxFinishFuture rollbackFut = new GridNearTxFinishFuture<>(cctx, this, false);
 
-                fut.listen(new IgniteInClosure<IgniteInternalFuture<IgniteInternalTx>>() {
-                    @Override public void apply(IgniteInternalFuture<IgniteInternalTx> fut0) {
-                        if (FINISH_FUT_UPD.compareAndSet(tx, fut, rollbackFut)) {
-                            switch (tx.state()) {
-                                case COMMITTED:
-                                    if (log.isDebugEnabled())
-                                        log.debug("Failed to rollback, transaction is already committed: " + tx);
+                fut.listen(() -> {
+                    if (FINISH_FUT_UPD.compareAndSet(tx, fut, rollbackFut)) {
+                        switch (tx.state()) {
+                            case COMMITTED:
+                                if (log.isDebugEnabled())
+                                    log.debug("Failed to rollback, transaction is already committed: " + tx);
 
-                                    // Fall-through.
+                                // Fall-through.
 
-                                case ROLLED_BACK:
-                                    rollbackFut.forceFinish();
+                            case ROLLED_BACK:
+                                rollbackFut.forceFinish();
 
-                                    assert rollbackFut.isDone() : rollbackFut;
+                                assert rollbackFut.isDone() : rollbackFut;
 
-                                    break;
+                                break;
 
-                                default: // First finish attempt was unsuccessful. Try again.
-                                    rollbackFut.finish(false, clearThreadMap, onTimeout);
+                            default: // First finish attempt was unsuccessful. Try again.
+                                rollbackFut.finish(false, clearThreadMap, onTimeout);
+                        }
+                    }
+                    else {
+                        finishFut.listen(() -> {
+                            try {
+                                finishFut.get();
+
+                                rollbackFut.markInitialized();
                             }
-                        }
-                        else {
-                            finishFut.listen(new IgniteInClosure<IgniteInternalFuture<IgniteInternalTx>>() {
-                                @Override public void apply(IgniteInternalFuture<IgniteInternalTx> fut) {
-                                    try {
-                                        fut.get();
-
-                                        rollbackFut.markInitialized();
-                                    }
-                                    catch (IgniteCheckedException e) {
-                                        rollbackFut.onDone(e);
-                                    }
-                                }
-                            });
-                        }
+                            catch (IgniteCheckedException e) {
+                                rollbackFut.onDone(e);
+                            }
+                        });
                     }
                 });
 
@@ -4378,15 +4020,13 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
             else {
                 final GridFutureAdapter<IgniteInternalTx> fut0 = new GridFutureAdapter<>();
 
-                fut.listen(new IgniteInClosure<IgniteInternalFuture<IgniteInternalTx>>() {
-                    @Override public void apply(IgniteInternalFuture<IgniteInternalTx> fut) {
-                        if (timedOut())
-                            fut0.onDone(new IgniteTxTimeoutCheckedException("Failed to commit transaction, " +
-                                "transaction is concurrently rolled back on timeout: " + tx));
-                        else
-                            fut0.onDone(new IgniteTxRollbackCheckedException("Failed to commit transaction, " +
-                                "transaction is concurrently rolled back: " + tx));
-                    }
+                fut.listen(() -> {
+                    if (timedOut())
+                        fut0.onDone(new IgniteTxTimeoutCheckedException("Failed to commit transaction, " +
+                            "transaction is concurrently rolled back on timeout: " + tx));
+                    else
+                        fut0.onDone(new IgniteTxRollbackCheckedException("Failed to commit transaction, " +
+                            "transaction is concurrently rolled back: " + tx));
                 });
 
                 return fut0;
@@ -4400,8 +4040,7 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
      * @return {@code True} if 'fast finish' path can be used for transaction completion.
      */
     private boolean fastFinish() {
-        return !queryEnlisted() && writeMap().isEmpty()
-            && ((optimistic() && !serializable()) || readMap().isEmpty());
+        return writeMap().isEmpty() && ((optimistic() && !serializable()) || readMap().isEmpty());
     }
 
     /**
@@ -4432,7 +4071,7 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
             this,
             timeout,
             0,
-            Collections.<IgniteTxKey, GridCacheVersion>emptyMap(),
+            Collections.emptyList(),
             req.last(),
             needReturnValue() && implicit());
 
@@ -4473,11 +4112,6 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
         // Do not create finish future if there are no remote nodes.
         if (F.isEmpty(dhtMap) && F.isEmpty(nearMap)) {
             IgniteInternalFuture fut = prep != null ? prep : new GridFinishedFuture<>(this);
-
-            if (fut.isDone())
-                cctx.tm().mvccFinish(this);
-            else
-                fut.listen(f -> cctx.tm().mvccFinish(this));
 
             return fut;
         }
@@ -4595,7 +4229,10 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
      * @param accessTtl Access ttl.
      * @param <K> Key type.
      * @param skipStore Skip store flag.
+     * @param skipReadThrough Skip read-through cache store flag.
+     * @param keepBinaryInInterceptor Handle binary in interceptor operation flag.
      * @param keepBinary Keep binary flag.
+     * @param waitTimeout Lock wait timeout.
      * @return Future with respond.
      */
     public <K> IgniteInternalFuture<GridCacheReturn> lockAllAsync(GridCacheContext cacheCtx,
@@ -4605,7 +4242,10 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
         long createTtl,
         long accessTtl,
         boolean skipStore,
-        boolean keepBinary) {
+        boolean skipReadThrough,
+        boolean keepBinaryInInterceptor,
+        boolean keepBinary,
+        long waitTimeout) {
         assert pessimistic();
 
         try {
@@ -4632,55 +4272,38 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
 
         IgniteInternalFuture<Boolean> fut = cacheCtx.colocated().lockAllAsyncInternal(keys,
             timeout,
+            waitTimeout,
             this,
-            isInvalidate(),
             read,
             retval,
-            isolation,
             createTtl,
             accessTtl,
-            CU.empty0(),
             skipStore,
+            skipReadThrough,
+            keepBinaryInInterceptor,
             keepBinary);
 
         return new GridEmbeddedFuture<>(
             fut,
-            new PLC1<GridCacheReturn>(ret, false) {
-                @Override protected GridCacheReturn postLock(GridCacheReturn ret) {
-                    if (log.isDebugEnabled())
-                        log.debug("Acquired transaction lock on keys: " + keys);
+            new PLC1<GridCacheReturn>(ret, false, !CU.isWaitTimeoutExpiresFirst(waitTimeout, timeout)) {
+                @Override protected GridCacheReturn postLock(GridCacheReturn ret) throws IgniteCheckedException {
+                    assert fut.error() == null : "Lock future completed with an error: " + fut.error();
+
+                    boolean success = Boolean.TRUE.equals(fut.get());
+
+                    ret.success(success);
+
+                    if (log.isDebugEnabled()) {
+                        if (ret.success())
+                            log.debug("Successfully acquired transaction lock on keys: " + keys);
+                        else
+                            log.debug("Failed to acquire transaction lock on keys: " + keys);
+                    }
 
                     return ret;
                 }
             }
         );
-    }
-
-    /** {@inheritDoc} */
-    @Override protected GridCacheEntryEx entryEx(GridCacheContext cacheCtx, IgniteTxKey key) {
-        if (cacheCtx.isColocated()) {
-            IgniteTxEntry txEntry = entry(key);
-
-            if (txEntry == null)
-                return cacheCtx.colocated().entryExx(key.key(), topologyVersion(), true);
-
-            GridCacheEntryEx cached = txEntry.cached();
-
-            assert cached != null;
-
-            if (cached.detached())
-                return cached;
-
-            if (cached.obsoleteVersion() != null) {
-                cached = cacheCtx.colocated().entryExx(key.key(), topologyVersion(), true);
-
-                txEntry.cached(cached);
-            }
-
-            return cached;
-        }
-        else
-            return cacheCtx.cache().entryEx(key.key());
     }
 
     /** {@inheritDoc} */
@@ -4795,7 +4418,7 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
 
                 for (Map.Entry<IgniteTxKey, IgniteCacheExpiryPolicy> e : accessMap.entrySet()) {
                     if (e.getValue().entries() != null) {
-                        GridCacheContext cctx0 = cctx.cacheContext(e.getKey().cacheId());
+                        GridCacheContext<?, ?> cctx0 = cctx.cacheContext(e.getKey().cacheId());
 
                         if (cctx0.isNear())
                             cctx0.near().dht().sendTtlUpdateRequest(e.getValue());
@@ -4852,20 +4475,6 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
     }
 
     /**
-     * @return {@code true} if this transaction does not have type flag set or it matches invoking operation,
-     * {@code false} otherwise.
-     */
-    public boolean isOperationAllowed(boolean mvccOp) {
-        if (this.mvccOp == null) {
-            this.mvccOp = mvccOp;
-
-            return true;
-        }
-
-        return this.mvccOp == mvccOp;
-    }
-
-    /**
      * @return Public API proxy.
      */
     public TransactionProxy proxy() {
@@ -4894,7 +4503,7 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
      * @param skipVals Skip values flag.
      * @param keepCacheObjects Keep cache objects flag.
      * @param skipStore Skip store flag.
-     * @param readRepair Read Repair flag.
+     * @param readRepairStrategy Read Repair strategy.
      * @param expiryPlc Expiry policy.
      * @return Loaded key-value pairs.
      */
@@ -4908,7 +4517,7 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
         final boolean keepCacheObjects,
         final boolean skipStore,
         final boolean recovery,
-        final boolean readRepair,
+        final ReadRepairStrategy readRepairStrategy,
         final boolean needVer,
         final ExpiryPolicy expiryPlc
     ) {
@@ -4917,99 +4526,93 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
 
         final boolean needReadVer = (serializable() && optimistic()) || needVer;
 
-        return new GridEmbeddedFuture<>(
-            new C2<Void, Exception, Map<K, V>>() {
-                @Override public Map<K, V> apply(Void v, Exception e) {
-                    if (e != null)
-                        throw new GridClosureException(e);
+        return new GridEmbeddedFuture<>((Void v, Exception e) -> {
+            if (e != null)
+                throw new GridClosureException(e);
 
-                    if (isRollbackOnly()) {
-                        if (timedOut())
-                            throw new GridClosureException(new IgniteTxTimeoutCheckedException(
-                                "Transaction has been timed out: " + GridNearTxLocal.this));
-                        else
-                            throw new GridClosureException(new IgniteTxRollbackCheckedException(
-                                "Transaction has been rolled back: " + GridNearTxLocal.this));
-                    }
+            if (isRollbackOnly()) {
+                if (timedOut())
+                    throw new GridClosureException(new IgniteTxTimeoutCheckedException(
+                        "Transaction has been timed out: " + GridNearTxLocal.this));
+                else
+                    throw new GridClosureException(new IgniteTxRollbackCheckedException(
+                        "Transaction has been rolled back: " + GridNearTxLocal.this));
+            }
 
-                    return map;
-                }
-            },
+            return map;
+        },
             loadMissing(
                 cacheCtx,
                 topVer,
                 !skipStore,
-                false,
                 missedMap.keySet(),
                 skipVals,
                 needReadVer,
                 !deserializeBinary,
                 recovery,
-                readRepair,
+                readRepairStrategy,
                 expiryPlc,
-                new GridInClosure3<KeyCacheObject, Object, GridCacheVersion>() {
-                    @Override public void apply(KeyCacheObject key, Object val, GridCacheVersion loadVer) {
-                        CacheObject cacheVal = cacheCtx.toCacheObject(val);
+                (KeyCacheObject key, Object val, GridCacheVersion loadVer) -> {
+                    CacheObject cacheVal = cacheCtx.toCacheObject(val);
 
-                        CacheObject visibleVal = cacheVal;
+                    CacheObject visibleVal = cacheVal;
 
-                        IgniteTxKey txKey = cacheCtx.txKey(key);
+                    IgniteTxKey txKey = cacheCtx.txKey(key);
 
-                        IgniteTxEntry txEntry = entry(txKey);
+                    IgniteTxEntry txEntry = entry(txKey);
 
-                        if (txEntry != null) {
-                            if (!readCommitted())
-                                txEntry.readValue(cacheVal);
+                    if (txEntry != null) {
+                        if (!readCommitted())
+                            txEntry.readValue(cacheVal);
 
-                            if (!F.isEmpty(txEntry.entryProcessors()))
-                                visibleVal = txEntry.applyEntryProcessors(visibleVal);
+                        if (!F.isEmpty(txEntry.entryProcessors()))
+                            visibleVal = txEntry.applyEntryProcessors(visibleVal);
+                    }
+
+                    assert txEntry != null || readCommitted() || skipVals;
+
+                    GridCacheEntryEx e = txEntry == null ? entryEx(cacheCtx, txKey, topVer) : txEntry.cached();
+
+                    if (readCommitted() || skipVals) {
+                        e.touch();
+
+                        if (visibleVal != null) {
+                            cacheCtx.addResult(map,
+                                key,
+                                visibleVal,
+                                skipVals,
+                                keepCacheObjects,
+                                deserializeBinary,
+                                false,
+                                needVer ? loadVer : null,
+                                0,
+                                0,
+                                U.deploymentClassLoader(cctx.kernalContext(), deploymentLdrId));
+                        }
+                    }
+                    else {
+                        assert txEntry != null;
+
+                        txEntry.setAndMarkValid(cacheVal);
+
+                        if (needReadVer) {
+                            assert loadVer != null;
+
+                            txEntry.entryReadVersion(loadVer);
                         }
 
-                        assert txEntry != null || readCommitted() || skipVals;
-
-                        GridCacheEntryEx e = txEntry == null ? entryEx(cacheCtx, txKey, topVer) : txEntry.cached();
-
-                        if (readCommitted() || skipVals) {
-                            e.touch();
-
-                            if (visibleVal != null) {
-                                cacheCtx.addResult(map,
-                                    key,
-                                    visibleVal,
-                                    skipVals,
-                                    keepCacheObjects,
-                                    deserializeBinary,
-                                    false,
-                                    needVer ? loadVer : null,
-                                    0,
-                                    0,
-                                    U.deploymentClassLoader(cctx.kernalContext(), deploymentLdrId));
-                            }
-                        }
-                        else {
-                            assert txEntry != null;
-
-                            txEntry.setAndMarkValid(cacheVal);
-
-                            if (needReadVer) {
-                                assert loadVer != null;
-
-                                txEntry.entryReadVersion(loadVer);
-                            }
-
-                            if (visibleVal != null) {
-                                cacheCtx.addResult(map,
-                                    key,
-                                    visibleVal,
-                                    skipVals,
-                                    keepCacheObjects,
-                                    deserializeBinary,
-                                    false,
-                                    needVer ? loadVer : null,
-                                    0,
-                                    0,
-                                    U.deploymentClassLoader(cctx.kernalContext(), deploymentLdrId));
-                            }
+                        if (visibleVal != null) {
+                            cacheCtx.addResult(map,
+                                key,
+                                visibleVal,
+                                skipVals,
+                                keepCacheObjects,
+                                deserializeBinary,
+                                false,
+                                needVer ? loadVer : null,
+                                0,
+                                0,
+                                U.deploymentClassLoader(cctx.kernalContext(), deploymentLdrId));
                         }
                     }
                 })
@@ -5068,18 +4671,12 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
     /**
      * @param cacheCtx Cache context.
      * @param retval Return value flag.
-     * @param mvccOp SQL operation flag.
      * @throws IgniteCheckedException If failed.
      */
-    private void beforePut(GridCacheContext cacheCtx, boolean retval, boolean mvccOp) throws IgniteCheckedException {
-        assert !mvccOp || cacheCtx.mvccEnabled();
-
+    private void beforePut(GridCacheContext cacheCtx, boolean retval) throws IgniteCheckedException {
         checkUpdatesAllowed(cacheCtx);
 
         cacheCtx.checkSecurity(SecurityPermission.CACHE_PUT);
-
-        if (cacheCtx.mvccEnabled() && !isOperationAllowed(mvccOp))
-            throw new IgniteCheckedException(TX_TYPE_MISMATCH_ERR_MSG);
 
         if (retval)
             needReturnValue(true);
@@ -5087,28 +4684,6 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
         checkValid();
 
         init();
-    }
-
-    /**
-     * @param cacheCtx Cache context.
-     * @param retval Return value flag.
-     * @param mvccOp SQL operation flag.
-     * @throws IgniteCheckedException If failed.
-     */
-    private void beforeRemove(GridCacheContext cacheCtx, boolean retval, boolean mvccOp) throws IgniteCheckedException {
-        assert !mvccOp || cacheCtx.mvccEnabled();
-
-        checkUpdatesAllowed(cacheCtx);
-
-        cacheCtx.checkSecurity(SecurityPermission.CACHE_REMOVE);
-
-        if (cacheCtx.mvccEnabled() && !isOperationAllowed(mvccOp))
-            throw new IgniteCheckedException(TX_TYPE_MISMATCH_ERR_MSG);
-
-        if (retval)
-            needReturnValue(true);
-
-        checkValid();
     }
 
     /**
@@ -5141,6 +4716,24 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
      */
     public void threadId(long threadId) {
         this.threadId = threadId;
+    }
+
+    /**
+     * Starts tracking tx as timeout object.
+     */
+    public void initTimeoutHandler() throws TransactionTimeoutException {
+        if (timeout() > 0 && !implicit()) {
+            if (remainingTime() == -1L) {
+                onTimeout();
+
+                cctx.tm().clearThreadMap(this);
+
+                throw new TransactionTimeoutException(
+                    "Failed to start transaction. Transaction is timed out during initialization.");
+            }
+            else
+                trackTimeout = cctx.time().addTimeoutObject(this);
+        }
     }
 
     /**
@@ -5178,15 +4771,13 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
         }
 
         if (proceed || (state() == MARKED_ROLLBACK)) {
-            cctx.kernalContext().closure().runLocalSafe(new GridPlainRunnable() {
-                @Override public void run() {
-                    // Note: if rollback asynchronously on timeout should not clear thread map
-                    // since thread started tx still should be able to see this tx.
-                    rollbackNearTxLocalAsync(false, true);
+            cctx.kernalContext().closure().runLocalSafe(() -> {
+                // Note: if rollback asynchronously on timeout should not clear thread map
+                // since thread started tx still should be able to see this tx.
+                rollbackNearTxLocalAsync(false, true);
 
-                    U.warn(log, "The transaction was forcibly rolled back because a timeout is reached: " +
-                        CU.txString(GridNearTxLocal.this));
-                }
+                U.warn(log, "The transaction was forcibly rolled back because a timeout is reached: " +
+                    CU.txString(GridNearTxLocal.this));
             });
         }
         else {
@@ -5206,17 +4797,53 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
     public void enterSystemSection() {
         // Setting systemStartTime only if it equals 0, otherwise it means that we are already in system section
         // and should do nothing.
-        systemStartTime.compareAndSet(0, System.nanoTime());
+        sysStartTime.compareAndSet(0, System.nanoTime());
     }
 
     /**
      * Leaves the section when system time for this transaction is counted.
      */
     public void leaveSystemSection() {
-        long systemStartTime0 = systemStartTime.getAndSet(0);
+        long sysStartTime0 = sysStartTime.getAndSet(0);
 
-        if (systemStartTime0 > 0)
-            systemTime.addAndGet(System.nanoTime() - systemStartTime0);
+        if (sysStartTime0 > 0)
+            sysTime.addAndGet(System.nanoTime() - sysStartTime0);
+    }
+
+    /** Savepoint descriptor. */
+    private static class TxSavepoint {
+        /** Name. */
+        private final String name;
+
+        /** Entry states by key. */
+        private final Map<IgniteTxKey, TxSavepointEntryState> entries;
+
+        /**
+         * @param name Name.
+         * @param entries Entry states by key.
+         */
+        private TxSavepoint(String name, Map<IgniteTxKey, TxSavepointEntryState> entries) {
+            this.name = name;
+            this.entries = entries;
+        }
+    }
+
+    /** Entry state captured in a savepoint. */
+    private static class TxSavepointEntryState {
+        /** Entry reference from transaction state at savepoint creation time. */
+        private final IgniteTxEntry entry;
+
+        /** Snapshot of entry state. */
+        private final IgniteTxEntry snapshot;
+
+        /**
+         * @param entry Entry reference.
+         * @param snapshot Snapshot.
+         */
+        private TxSavepointEntryState(IgniteTxEntry entry, IgniteTxEntry snapshot) {
+            this.entry = entry;
+            this.snapshot = snapshot;
+        }
     }
 
     /**
@@ -5258,30 +4885,14 @@ public class GridNearTxLocal extends GridDhtTxLocalAdapter implements GridTimeou
         /**
          * @param t Argument.
          * @return Result.
-         * @throws IgniteCheckedException If failed.
          */
-        abstract T finish(T t) throws IgniteCheckedException;
-    }
-
-    /** */
-    private class MvccTxSnapshotFuture extends MvccSnapshotFuture {
-        /** {@inheritDoc} */
-        @Override public void onResponse(MvccSnapshot res) {
-            onResponse0(res, this);
-        }
-
-        /** {@inheritDoc} */
-        @Override public void onError(IgniteCheckedException err) {
-            setRollbackOnly();
-
-            super.onError(err);
-        }
+        abstract T finish(T t);
     }
 
     /** {@inheritDoc} */
     @Override public String toString() {
         return S.toString(GridNearTxLocal.class, this,
-            "thread", IgniteUtils.threadName(threadId),
+            "thread", IgniteThread.resolveName(threadId),
             "mappings", mappings,
             "super", super.toString());
     }

@@ -17,31 +17,15 @@
 
 package org.apache.ignite.internal.processors.cache.distributed.dht;
 
-import java.io.Externalizable;
-import java.nio.ByteBuffer;
-import java.util.ArrayList;
 import java.util.BitSet;
-import java.util.Collections;
-import java.util.List;
-import java.util.Map;
 import java.util.UUID;
-import org.apache.ignite.IgniteCheckedException;
-import org.apache.ignite.internal.GridDirectCollection;
-import org.apache.ignite.internal.GridDirectTransient;
+import org.apache.ignite.internal.Order;
 import org.apache.ignite.internal.processors.affinity.AffinityTopologyVersion;
-import org.apache.ignite.internal.processors.cache.GridCacheContext;
-import org.apache.ignite.internal.processors.cache.GridCacheSharedContext;
 import org.apache.ignite.internal.processors.cache.KeyCacheObject;
 import org.apache.ignite.internal.processors.cache.distributed.GridDistributedLockRequest;
 import org.apache.ignite.internal.processors.cache.version.GridCacheVersion;
-import org.apache.ignite.internal.util.GridLeanMap;
-import org.apache.ignite.internal.util.tostring.GridToStringExclude;
-import org.apache.ignite.internal.util.tostring.GridToStringInclude;
 import org.apache.ignite.internal.util.typedef.internal.S;
 import org.apache.ignite.lang.IgniteUuid;
-import org.apache.ignite.plugin.extensions.communication.MessageCollectionItemType;
-import org.apache.ignite.plugin.extensions.communication.MessageReader;
-import org.apache.ignite.plugin.extensions.communication.MessageWriter;
 import org.apache.ignite.transactions.TransactionIsolation;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -50,50 +34,36 @@ import org.jetbrains.annotations.Nullable;
  * DHT lock request.
  */
 public class GridDhtLockRequest extends GridDistributedLockRequest {
-    /** */
-    private static final long serialVersionUID = 0L;
-
-    /** Near keys to lock. */
-    @GridToStringInclude
-    @GridDirectCollection(KeyCacheObject.class)
-    private List<KeyCacheObject> nearKeys;
-
     /** Invalidate reader flags. */
-    private BitSet invalidateEntries;
+    @Order(0)
+    BitSet invalidateEntries;
 
     /** Mini future ID. */
-    private IgniteUuid miniId;
-
-    /** Owner mapped version, if any. */
-    @GridToStringInclude
-    @GridDirectTransient
-    private Map<KeyCacheObject, GridCacheVersion> owned;
-
-    /** Array of keys from {@link #owned}. Used during marshalling and unmarshalling. */
-    @GridToStringExclude
-    private KeyCacheObject[] ownedKeys;
-
-    /** Array of values from {@link #owned}. Used during marshalling and unmarshalling. */
-    @GridToStringExclude
-    private GridCacheVersion[] ownedValues;
+    @Order(1)
+    IgniteUuid miniId;
 
     /** Topology version. */
-    private AffinityTopologyVersion topVer;
+    @Order(2)
+    AffinityTopologyVersion topVer;
 
     /** Task name hash. */
-    private int taskNameHash;
+    @Order(3)
+    int taskNameHash;
 
     /** Indexes of keys needed to be preloaded. */
-    private BitSet preloadKeys;
+    @Order(4)
+    BitSet preloadKeys;
 
     /** TTL for read operation. */
-    private long accessTtl;
+    @Order(5)
+    long accessTtl;
 
     /** Transaction label. */
-    private String txLbl;
+    @Order(6)
+    String txLbl;
 
     /**
-     * Empty constructor required for {@link Externalizable}.
+     * Empty constructor.
      */
     public GridDhtLockRequest() {
         // No-op.
@@ -114,15 +84,15 @@ public class GridDhtLockRequest extends GridDistributedLockRequest {
      * @param isInvalidate Invalidation flag.
      * @param timeout Lock timeout.
      * @param dhtCnt DHT count.
-     * @param nearCnt Near count.
      * @param txSize Expected transaction size.
      * @param taskNameHash Task name hash code.
      * @param accessTtl TTL for read operation.
      * @param skipStore Skip store flag.
      * @param storeUsed Cache store used flag.
      * @param keepBinary Keep binary flag.
-     * @param addDepInfo Deployment info flag.
      * @param txLbl Transaction label.
+     * @param skipReadThrough Skip read-through cache store flag.
+     * @param keepBinaryInInterceptor Handle binary in interceptor operation flag.
      */
     public GridDhtLockRequest(
         int cacheId,
@@ -139,14 +109,14 @@ public class GridDhtLockRequest extends GridDistributedLockRequest {
         boolean isInvalidate,
         long timeout,
         int dhtCnt,
-        int nearCnt,
         int txSize,
         int taskNameHash,
         long accessTtl,
         boolean skipStore,
+        boolean skipReadThrough,
+        boolean keepBinaryInInterceptor,
         boolean storeUsed,
         boolean keepBinary,
-        boolean addDepInfo,
         String txLbl
     ) {
         super(cacheId,
@@ -160,18 +130,18 @@ public class GridDhtLockRequest extends GridDistributedLockRequest {
             isolation,
             isInvalidate,
             timeout,
-            dhtCnt == 0 ? nearCnt : dhtCnt,
+            dhtCnt,
             txSize,
             skipStore,
-            keepBinary,
-            addDepInfo);
+            skipReadThrough,
+            keepBinaryInInterceptor,
+            keepBinary);
 
         this.topVer = topVer;
 
         storeUsed(storeUsed);
 
-        nearKeys = nearCnt == 0 ? Collections.<KeyCacheObject>emptyList() : new ArrayList<KeyCacheObject>(nearCnt);
-        invalidateEntries = new BitSet(dhtCnt == 0 ? nearCnt : dhtCnt);
+        invalidateEntries = new BitSet(dhtCnt);
 
         assert miniId != null;
 
@@ -180,13 +150,6 @@ public class GridDhtLockRequest extends GridDistributedLockRequest {
         this.accessTtl = accessTtl;
 
         this.txLbl = txLbl;
-    }
-
-    /**
-     * @return Near node ID.
-     */
-    public UUID nearNodeId() {
-        return nodeId();
     }
 
     /**
@@ -204,40 +167,15 @@ public class GridDhtLockRequest extends GridDistributedLockRequest {
     }
 
     /**
-     * Adds a Near key.
-     *
-     * @param key Key.
-     * @param ctx Context.
-     * @throws IgniteCheckedException If failed.
-     */
-    public void addNearKey(KeyCacheObject key, GridCacheSharedContext ctx)
-        throws IgniteCheckedException {
-        nearKeys.add(key);
-    }
-
-    /**
-     * @return Near keys.
-     */
-    public List<KeyCacheObject> nearKeys() {
-        return nearKeys == null ? Collections.<KeyCacheObject>emptyList() : nearKeys;
-    }
-
-    /**
      * Adds a DHT key.
      *
      * @param key Key.
      * @param invalidateEntry Flag indicating whether node should attempt to invalidate reader.
-     * @param ctx Context.
-     * @throws IgniteCheckedException If failed.
      */
-    public void addDhtKey(
-        KeyCacheObject key,
-        boolean invalidateEntry,
-        GridCacheContext ctx
-    ) throws IgniteCheckedException {
+    public void addDhtKey(KeyCacheObject key, boolean invalidateEntry) {
         invalidateEntries.set(idx, invalidateEntry);
 
-        addKeyBytes(key, false, ctx);
+        addKeyBytes(key, false);
     }
 
     /**
@@ -258,27 +196,6 @@ public class GridDhtLockRequest extends GridDistributedLockRequest {
      */
     public boolean needPreloadKey(int idx) {
         return preloadKeys != null && preloadKeys.get(idx);
-    }
-
-    /**
-     * Sets owner and its mapped version.
-     *
-     * @param key Key.
-     * @param ownerMapped Owner mapped version.
-     */
-    public void owned(KeyCacheObject key, GridCacheVersion ownerMapped) {
-        if (owned == null)
-            owned = new GridLeanMap<>(3);
-
-        owned.put(key, ownerMapped);
-    }
-
-    /**
-     * @param key Key.
-     * @return Owner and its mapped versions.
-     */
-    @Nullable public GridCacheVersion owned(KeyCacheObject key) {
-        return owned == null ? null : owned.get(key);
     }
 
     /**
@@ -308,231 +225,6 @@ public class GridDhtLockRequest extends GridDistributedLockRequest {
      */
     @Nullable public String txLabel() {
         return txLbl;
-    }
-
-    /** {@inheritDoc} */
-    @Override public void prepareMarshal(GridCacheSharedContext ctx) throws IgniteCheckedException {
-        super.prepareMarshal(ctx);
-
-        prepareMarshalCacheObjects(nearKeys, ctx.cacheContext(cacheId));
-
-        if (owned != null && ownedKeys == null) {
-            ownedKeys = new KeyCacheObject[owned.size()];
-            ownedValues = new GridCacheVersion[ownedKeys.length];
-
-            int i = 0;
-
-            for (Map.Entry<KeyCacheObject, GridCacheVersion> entry : owned.entrySet()) {
-                ownedKeys[i] = entry.getKey();
-                ownedValues[i] = entry.getValue();
-                i++;
-            }
-        }
-    }
-
-    /** {@inheritDoc} */
-    @Override public void finishUnmarshal(GridCacheSharedContext ctx, ClassLoader ldr) throws IgniteCheckedException {
-        super.finishUnmarshal(ctx, ldr);
-
-        finishUnmarshalCacheObjects(nearKeys, ctx.cacheContext(cacheId), ldr);
-
-        if (ownedKeys != null) {
-            owned = new GridLeanMap<>(ownedKeys.length);
-
-            for (int i = 0; i < ownedKeys.length; i++) {
-                ownedKeys[i].finishUnmarshal(ctx.cacheContext(cacheId).cacheObjectContext(), ldr);
-                owned.put(ownedKeys[i], ownedValues[i]);
-            }
-
-            ownedKeys = null;
-            ownedValues = null;
-        }
-    }
-
-    /** {@inheritDoc} */
-    @Override public boolean writeTo(ByteBuffer buf, MessageWriter writer) {
-        writer.setBuffer(buf);
-
-        if (!super.writeTo(buf, writer))
-            return false;
-
-        if (!writer.isHeaderWritten()) {
-            if (!writer.writeHeader(directType(), fieldsCount()))
-                return false;
-
-            writer.onHeaderWritten();
-        }
-
-        switch (writer.state()) {
-            case 21:
-                if (!writer.writeLong("accessTtl", accessTtl))
-                    return false;
-
-                writer.incrementState();
-
-            case 22:
-                if (!writer.writeBitSet("invalidateEntries", invalidateEntries))
-                    return false;
-
-                writer.incrementState();
-
-            case 23:
-                if (!writer.writeIgniteUuid("miniId", miniId))
-                    return false;
-
-                writer.incrementState();
-
-            case 24:
-                if (!writer.writeCollection("nearKeys", nearKeys, MessageCollectionItemType.MSG))
-                    return false;
-
-                writer.incrementState();
-
-            case 25:
-                if (!writer.writeObjectArray("ownedKeys", ownedKeys, MessageCollectionItemType.MSG))
-                    return false;
-
-                writer.incrementState();
-
-            case 26:
-                if (!writer.writeObjectArray("ownedValues", ownedValues, MessageCollectionItemType.MSG))
-                    return false;
-
-                writer.incrementState();
-
-            case 27:
-                if (!writer.writeBitSet("preloadKeys", preloadKeys))
-                    return false;
-
-                writer.incrementState();
-
-            case 28:
-                if (!writer.writeInt("taskNameHash", taskNameHash))
-                    return false;
-
-                writer.incrementState();
-
-            case 29:
-                if (!writer.writeAffinityTopologyVersion("topVer", topVer))
-                    return false;
-
-                writer.incrementState();
-
-            case 30:
-                if (!writer.writeString("txLbl", txLbl))
-                    return false;
-
-                writer.incrementState();
-
-        }
-
-        return true;
-    }
-
-    /** {@inheritDoc} */
-    @Override public boolean readFrom(ByteBuffer buf, MessageReader reader) {
-        reader.setBuffer(buf);
-
-        if (!reader.beforeMessageRead())
-            return false;
-
-        if (!super.readFrom(buf, reader))
-            return false;
-
-        switch (reader.state()) {
-            case 21:
-                accessTtl = reader.readLong("accessTtl");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 22:
-                invalidateEntries = reader.readBitSet("invalidateEntries");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 23:
-                miniId = reader.readIgniteUuid("miniId");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 24:
-                nearKeys = reader.readCollection("nearKeys", MessageCollectionItemType.MSG);
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 25:
-                ownedKeys = reader.readObjectArray("ownedKeys", MessageCollectionItemType.MSG, KeyCacheObject.class);
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 26:
-                ownedValues = reader.readObjectArray("ownedValues", MessageCollectionItemType.MSG, GridCacheVersion.class);
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 27:
-                preloadKeys = reader.readBitSet("preloadKeys");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 28:
-                taskNameHash = reader.readInt("taskNameHash");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 29:
-                topVer = reader.readAffinityTopologyVersion("topVer");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-            case 30:
-                txLbl = reader.readString("txLbl");
-
-                if (!reader.isLastRead())
-                    return false;
-
-                reader.incrementState();
-
-        }
-
-        return reader.afterMessageRead(GridDhtLockRequest.class);
-    }
-
-    /** {@inheritDoc} */
-    @Override public short directType() {
-        return 30;
-    }
-
-    /** {@inheritDoc} */
-    @Override public byte fieldsCount() {
-        return 31;
     }
 
     /** {@inheritDoc} */

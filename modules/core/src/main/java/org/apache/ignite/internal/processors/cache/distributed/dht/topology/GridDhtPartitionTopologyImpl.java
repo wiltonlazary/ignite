@@ -27,8 +27,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Set;
-import java.util.TreeSet;
 import java.util.UUID;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.stream.Collectors;
 import org.apache.ignite.IgniteCheckedException;
@@ -36,13 +36,14 @@ import org.apache.ignite.IgniteException;
 import org.apache.ignite.IgniteLogger;
 import org.apache.ignite.cluster.ClusterNode;
 import org.apache.ignite.events.DiscoveryEvent;
-import org.apache.ignite.events.EventType;
 import org.apache.ignite.internal.IgniteInterruptedCheckedException;
 import org.apache.ignite.internal.managers.discovery.DiscoCache;
 import org.apache.ignite.internal.pagemem.wal.record.RollbackRecord;
 import org.apache.ignite.internal.processors.affinity.AffinityAssignment;
 import org.apache.ignite.internal.processors.affinity.AffinityTopologyVersion;
 import org.apache.ignite.internal.processors.cache.CacheGroupContext;
+import org.apache.ignite.internal.processors.cache.CacheGroupRecoveryState;
+import org.apache.ignite.internal.processors.cache.ExchangeActions;
 import org.apache.ignite.internal.processors.cache.ExchangeDiscoveryEvents;
 import org.apache.ignite.internal.processors.cache.GridCacheContext;
 import org.apache.ignite.internal.processors.cache.GridCacheSharedContext;
@@ -61,6 +62,7 @@ import org.apache.ignite.internal.util.GridAtomicLong;
 import org.apache.ignite.internal.util.GridLongList;
 import org.apache.ignite.internal.util.GridPartitionStateMap;
 import org.apache.ignite.internal.util.StripedCompositeReadWriteLock;
+import org.apache.ignite.internal.util.future.GridCompoundFuture;
 import org.apache.ignite.internal.util.tostring.GridToStringExclude;
 import org.apache.ignite.internal.util.typedef.F;
 import org.apache.ignite.internal.util.typedef.X;
@@ -82,6 +84,7 @@ import static org.apache.ignite.internal.processors.cache.distributed.dht.topolo
 import static org.apache.ignite.internal.processors.cache.distributed.dht.topology.GridDhtPartitionState.MOVING;
 import static org.apache.ignite.internal.processors.cache.distributed.dht.topology.GridDhtPartitionState.OWNING;
 import static org.apache.ignite.internal.processors.cache.distributed.dht.topology.GridDhtPartitionState.RENTING;
+import static org.apache.ignite.internal.util.lang.ClusterNodeFunc.nodeIds;
 
 /**
  * Partition topology.
@@ -137,7 +140,7 @@ public class GridDhtPartitionTopologyImpl implements GridDhtPartitionTopology {
     private volatile boolean stopping;
 
     /** A future that will be completed when topology with version topVer will be ready to use. */
-    private volatile GridDhtTopologyFuture topReadyFut;
+    private volatile GridDhtPartitionsExchangeFuture topReadyFut;
 
     /** */
     private final GridAtomicLong updateSeq = new GridAtomicLong(1);
@@ -264,7 +267,7 @@ public class GridDhtPartitionTopologyImpl implements GridDhtPartitionTopology {
 
     /** {@inheritDoc} */
     @Override public void updateTopologyVersion(
-        GridDhtTopologyFuture exchFut,
+        GridDhtPartitionsExchangeFuture exchFut,
         @NotNull DiscoCache discoCache,
         long updSeq,
         boolean stopping
@@ -350,9 +353,8 @@ public class GridDhtPartitionTopologyImpl implements GridDhtPartitionTopology {
 
     /** {@inheritDoc} */
     @Override public boolean initPartitionsWhenAffinityReady(AffinityTopologyVersion affVer,
-        GridDhtPartitionsExchangeFuture exchFut)
-        throws IgniteInterruptedCheckedException
-    {
+        GridDhtPartitionsExchangeFuture exchFut
+    ) throws IgniteInterruptedCheckedException {
         boolean needRefresh;
 
         ctx.database().checkpointReadLock();
@@ -466,6 +468,8 @@ public class GridDhtPartitionTopologyImpl implements GridDhtPartitionTopology {
             else {
                 // If preloader is disabled, then we simply clear out
                 // the partitions this node is not responsible for.
+                GridCompoundFuture<Void, Void> grpRentFut = new GridCompoundFuture<>();
+
                 for (int p = 0; p < partitions; p++) {
                     GridDhtLocalPartition locPart = localPartition0(p, affVer, false, true);
 
@@ -476,7 +480,7 @@ public class GridDhtPartitionTopologyImpl implements GridDhtPartitionTopology {
                             GridDhtPartitionState state = locPart.state();
 
                             if (state.active()) {
-                                locPart.rent();
+                                grpRentFut.add(locPart.rent());
 
                                 updateSeq = updateLocal(p, locPart.state(), updateSeq, affVer);
 
@@ -501,6 +505,8 @@ public class GridDhtPartitionTopologyImpl implements GridDhtPartitionTopology {
                         updateLocal(p, locPart.state(), updateSeq, affVer);
                     }
                 }
+
+                logEvictionResults(grpRentFut, "rebalancing is disabled (partitions do not belong to affinity)");
             }
         }
 
@@ -596,7 +602,8 @@ public class GridDhtPartitionTopologyImpl implements GridDhtPartitionTopology {
 
                 long updateSeq = this.updateSeq.incrementAndGet();
 
-                cntrMap.clear();
+                if (exchFut.exchangeType() == ALL && !exchFut.rebalanced())
+                    cntrMap.clear();
 
                 initializeFullMap(updateSeq);
 
@@ -699,10 +706,7 @@ public class GridDhtPartitionTopologyImpl implements GridDhtPartitionTopology {
      * @param updateSeq Update sequence to initialize full map.
      */
     private void initializeFullMap(long updateSeq) {
-        if (!(topReadyFut instanceof GridDhtPartitionsExchangeFuture))
-            return;
-
-        GridDhtPartitionsExchangeFuture exchFut = (GridDhtPartitionsExchangeFuture) topReadyFut;
+        GridDhtPartitionsExchangeFuture exchFut = topReadyFut;
 
         boolean grpStarted = exchFut.cacheGroupAddedOnExchange(grp.groupId(), grp.receivedFrom());
 
@@ -781,7 +785,6 @@ public class GridDhtPartitionTopologyImpl implements GridDhtPartitionTopology {
         ctx.database().checkpointReadLock();
 
         try {
-
             lock.writeLock().lock();
 
             try {
@@ -806,6 +809,8 @@ public class GridDhtPartitionTopologyImpl implements GridDhtPartitionTopology {
 
                 // Skip partition updates in case of not real exchange.
                 if (!ctx.localNode().isClient() && exchFut.exchangeType() == ALL) {
+                    GridCompoundFuture<Void, Void> grpRentFut = new GridCompoundFuture<>();
+
                     for (int p = 0; p < partitions; p++) {
                         GridDhtLocalPartition locPart = localPartition0(p, topVer, false, true);
 
@@ -837,7 +842,7 @@ public class GridDhtPartitionTopologyImpl implements GridDhtPartitionTopology {
                                 GridDhtPartitionState state = locPart.state();
 
                                 if (state == MOVING) {
-                                    locPart.rent();
+                                    grpRentFut.add(locPart.rent());
 
                                     updateSeq = updateLocal(p, locPart.state(), updateSeq, topVer);
 
@@ -851,6 +856,8 @@ public class GridDhtPartitionTopologyImpl implements GridDhtPartitionTopology {
                             }
                         }
                     }
+
+                    logEvictionResults(grpRentFut, "MOVING partitions do not belong to affinity");
                 }
 
                 AffinityAssignment aff = grp.affinity().readyAffinity(topVer);
@@ -923,7 +930,7 @@ public class GridDhtPartitionTopologyImpl implements GridDhtPartitionTopology {
                 loc.updateCounter(updCntr);
 
             // Create a partition in lost state.
-            if (lostParts != null && lostParts.contains(p))
+            if (F.contains(lostParts, p))
                 loc.markLost();
         }
 
@@ -984,8 +991,6 @@ public class GridDhtPartitionTopologyImpl implements GridDhtPartitionTopology {
         if (!create)
             return null;
 
-        boolean created = false;
-
         ctx.database().checkpointReadLock();
 
         try {
@@ -1033,8 +1038,6 @@ public class GridDhtPartitionTopologyImpl implements GridDhtPartitionTopology {
                         loc.resetUpdateCounter();
 
                     this.updateSeq.incrementAndGet();
-
-                    created = true;
                 }
             }
             finally {
@@ -1081,10 +1084,33 @@ public class GridDhtPartitionTopologyImpl implements GridDhtPartitionTopology {
     }
 
     /** {@inheritDoc} */
+    @Override public int localPartitionsNumber() {
+        int num = 0;
+
+        for (int i = 0; i < locParts.length(); i++) {
+            GridDhtLocalPartition part = locParts.get(i);
+
+            if (part != null && part.state().active())
+                num++;
+        }
+
+        return num;
+    }
+
+    /** {@inheritDoc} */
     @Override public Iterable<GridDhtLocalPartition> currentLocalPartitions() {
-        return new Iterable<GridDhtLocalPartition>() {
+        return new Iterable<>() {
             @Override public Iterator<GridDhtLocalPartition> iterator() {
-                return new CurrentPartitionsIterator();
+                return new CurrentPartitionsIterator(0);
+            }
+        };
+    }
+
+    /** {@inheritDoc} */
+    @Override public Iterable<GridDhtLocalPartition> shiftedCurrentLocalPartitions() {
+        return new Iterable<>() {
+            @Override public Iterator<GridDhtLocalPartition> iterator() {
+                return new CurrentPartitionsIterator(ThreadLocalRandom.current().nextInt(locParts.length()));
             }
         };
     }
@@ -1279,7 +1305,7 @@ public class GridDhtPartitionTopologyImpl implements GridDhtPartitionTopology {
         GridDhtPartitionState state,
         GridDhtPartitionState... states
     ) {
-        Collection<UUID> allIds = F.nodeIds(discoCache.cacheGroupAffinityNodes(grp.groupId()));
+        Collection<UUID> allIds = nodeIds(discoCache.cacheGroupAffinityNodes(grp.groupId()));
 
         lock.readLock().lock();
 
@@ -1589,18 +1615,20 @@ public class GridDhtPartitionTopologyImpl implements GridDhtPartitionTopology {
                     if (lostParts != null) {
                         this.lostParts = new HashSet<>(lostParts);
 
-                        for (Integer part : lostParts) {
-                            GridDhtLocalPartition locPart = localPartition(part);
+                        if (exchFut != null && !exchFut.activateCluster()) {
+                            for (Integer part : lostParts) {
+                                GridDhtLocalPartition locPart = localPartition(part);
 
-                            // EVICTED partitions should not be marked directly as LOST, or
-                            // part.clearFuture lifecycle will be broken after resetting.
-                            // New partition should be created instead.
-                            if (locPart != null && locPart.state() != EVICTED) {
-                                locPart.markLost();
+                                // EVICTED partitions should not be marked directly as LOST, or
+                                // part.clearFuture lifecycle will be broken after resetting.
+                                // New partition should be created instead.
+                                if (locPart != null && locPart.state() != EVICTED) {
+                                    locPart.markLost();
 
-                                GridDhtPartitionMap locMap = partMap.get(ctx.localNodeId());
+                                    GridDhtPartitionMap locMap = partMap.get(ctx.localNodeId());
 
-                                locMap.put(part, LOST);
+                                    locMap.put(part, LOST);
+                                }
                             }
                         }
                     }
@@ -1721,7 +1749,8 @@ public class GridDhtPartitionTopologyImpl implements GridDhtPartitionTopology {
                 }
 
                 return changed;
-            } finally {
+            }
+            finally {
                 lock.writeLock().unlock();
             }
         }
@@ -1748,17 +1777,17 @@ public class GridDhtPartitionTopologyImpl implements GridDhtPartitionTopology {
                         U.nanosToMillis(acquiredNanos - nowNanos) + ']');
             }
 
-            if (stopping)
+            if (stopping && !isDeactivationInProgress(topReadyFut))
                 return;
 
             for (int i = 0; i < cntrMap.size(); i++) {
                 int pId = cntrMap.partitionAt(i);
 
-                long initialUpdateCntr = cntrMap.initialUpdateCounterAt(i);
+                long initUpdateCntr = cntrMap.initialUpdateCounterAt(i);
                 long updateCntr = cntrMap.updateCounterAt(i);
 
                 if (this.cntrMap.updateCounter(pId) < updateCntr) {
-                    this.cntrMap.initialUpdateCounter(pId, initialUpdateCntr);
+                    this.cntrMap.initialUpdateCounter(pId, initUpdateCntr);
                     this.cntrMap.updateCounter(pId, updateCntr);
                 }
             }
@@ -1784,7 +1813,7 @@ public class GridDhtPartitionTopologyImpl implements GridDhtPartitionTopology {
                         U.nanosToMillis(acquiredNanos - nowNanos) + ']');
             }
 
-            if (stopping)
+            if (stopping && !isDeactivationInProgress(topReadyFut))
                 return;
 
             for (int i = 0; i < locParts.length(); i++) {
@@ -1824,6 +1853,20 @@ public class GridDhtPartitionTopologyImpl implements GridDhtPartitionTopology {
                         part.release();
                 }
             }
+        }
+        finally {
+            lock.writeLock().unlock();
+        }
+    }
+
+    /** {@inheritDoc} */
+    @Override public void applyRecoveryData(CacheGroupRecoveryState grpState) {
+        lock.writeLock().lock();
+
+        try {
+            restoreLostPartitions(grpState);
+
+            detectPartitionLossDuringInactivity(grpState);
         }
         finally {
             lock.writeLock().unlock();
@@ -2012,8 +2055,7 @@ public class GridDhtPartitionTopologyImpl implements GridDhtPartitionTopology {
         lock.writeLock().lock();
 
         try {
-            assert !(topReadyFut instanceof GridDhtPartitionsExchangeFuture) ||
-                assignment.topologyVersion().equals(((GridDhtPartitionsExchangeFuture)topReadyFut).context().events().topologyVersion());
+            assert assignment.topologyVersion().equals(topReadyFut.context().events().topologyVersion());
 
             readyTopVer = lastTopChangeVer = assignment.topologyVersion();
 
@@ -2119,7 +2161,7 @@ public class GridDhtPartitionTopologyImpl implements GridDhtPartitionTopology {
             return;
 
         if (FAST_DIFF_REBUILD) {
-            Collection<UUID> affNodes = F.nodeIds(ctx.discovery().cacheGroupAffinityNodes(grp.groupId(),
+            Collection<UUID> affNodes = nodeIds(ctx.discovery().cacheGroupAffinityNodes(grp.groupId(),
                 affAssignment.topologyVersion()));
 
             for (Map.Entry<Integer, Set<UUID>> e : diffFromAffinity.entrySet()) {
@@ -2174,30 +2216,16 @@ public class GridDhtPartitionTopologyImpl implements GridDhtPartitionTopology {
                 if (node2part == null)
                     return false;
 
-                // Do not trigger lost partition events on activation.
-                DiscoveryEvent discoEvt = fut.activateCluster() ? null : fut.firstEvent();
-
-                final GridClusterStateProcessor state = grp.shared().kernalContext().state();
-
-                boolean isInMemoryCluster = CU.isInMemoryCluster(
-                    grp.shared().kernalContext().discovery().allNodes(),
-                    grp.shared().kernalContext().marshallerContext().jdkMarshaller(),
-                    U.resolveClassLoader(grp.shared().kernalContext().config())
-                );
-
-                boolean compatibleWithIgnorePlc = isInMemoryCluster
-                    && state.isBaselineAutoAdjustEnabled() && state.baselineAutoAdjustTimeout() == 0L;
-
                 // Calculate how data loss is handled.
-                boolean safe = grp.config().getPartitionLossPolicy() != IGNORE || !compatibleWithIgnorePlc;
+                boolean isLossIgnored = isParitionLossIgnored();
 
-                int parts = grp.affinity().partitions();
-
-                Set<Integer> recentlyLost = null;
+                Set<Integer> recentlyLost = fut.activateCluster() && !F.isEmpty(lostParts)
+                    ? new HashSet<>(lostParts)
+                    : new HashSet<>();
 
                 boolean changed = false;
 
-                for (int part = 0; part < parts; part++) {
+                for (int part = 0; part < grp.affinity().partitions(); part++) {
                     boolean lost = F.contains(lostParts, part);
 
                     if (!lost) {
@@ -2215,27 +2243,10 @@ public class GridDhtPartitionTopologyImpl implements GridDhtPartitionTopology {
                         if (!hasOwner) {
                             lost = true;
 
-                            // Do not detect and record lost partition in IGNORE mode.
-                            if (safe) {
-                                if (lostParts == null)
-                                    lostParts = new TreeSet<>();
+                            if (!isLossIgnored) {
+                                registerLostPartition(part);
 
-                                lostParts.add(part);
-
-                                if (discoEvt != null) {
-                                    if (recentlyLost == null)
-                                        recentlyLost = new HashSet<>();
-
-                                    recentlyLost.add(part);
-
-                                    if (grp.eventRecordable(EventType.EVT_CACHE_REBALANCE_PART_DATA_LOST)) {
-                                        grp.addRebalanceEvent(part,
-                                            EVT_CACHE_REBALANCE_PART_DATA_LOST,
-                                            discoEvt.eventNode(),
-                                            discoEvt.type(),
-                                            discoEvt.timestamp());
-                                    }
-                                }
+                                recentlyLost.add(part);
                             }
                         }
                     }
@@ -2249,7 +2260,7 @@ public class GridDhtPartitionTopologyImpl implements GridDhtPartitionTopology {
 
                             final GridDhtPartitionState prevState = locPart.state();
 
-                            changed = safe ? locPart.markLost() : locPart.own();
+                            changed = isLossIgnored ? locPart.own() : locPart.markLost();
 
                             if (changed) {
                                 long updSeq = updateSeq.incrementAndGet();
@@ -2270,17 +2281,12 @@ public class GridDhtPartitionTopologyImpl implements GridDhtPartitionTopology {
                             GridDhtPartitionState p0 = entry.getValue().get(part);
 
                             if (p0 != null && p0 != EVICTED)
-                                entry.getValue().put(part, safe ? LOST : OWNING);
+                                entry.getValue().put(part, isLossIgnored ? OWNING : LOST);
                         }
                     }
                 }
 
-                if (recentlyLost != null) {
-                    U.warn(log, "Detected lost partitions" + (!safe ? " (will ignore)" : "")
-                        + " [grp=" + grp.cacheOrGroupName()
-                        + ", parts=" + S.compact(recentlyLost)
-                        + ", topVer=" + resTopVer + "]");
-                }
+                recordPartitionLossEvents(fut, recentlyLost, isLossIgnored);
 
                 return changed;
             }
@@ -2341,7 +2347,7 @@ public class GridDhtPartitionTopologyImpl implements GridDhtPartitionTopology {
         lock.readLock().lock();
 
         try {
-            return lostParts == null ? Collections.<Integer>emptySet() : new HashSet<>(lostParts);
+            return lostParts == null ? Collections.emptySet() : new HashSet<>(lostParts);
         }
         finally {
             lock.readLock().unlock();
@@ -2367,7 +2373,7 @@ public class GridDhtPartitionTopologyImpl implements GridDhtPartitionTopology {
         ctx.database().checkpointReadLock();
 
         try {
-            Map<UUID, Set<Integer>> addToWaitGroups = new HashMap<>();
+            Map<UUID, Set<Integer>> addToWaitGrps = new HashMap<>();
 
             lock.writeLock().lock();
 
@@ -2427,7 +2433,7 @@ public class GridDhtPartitionTopologyImpl implements GridDhtPartitionTopology {
                     UUID nodeId = entry.getKey();
                     Set<Integer> rebalancedParts = entry.getValue();
 
-                    addToWaitGroups.put(nodeId, new HashSet<>(rebalancedParts));
+                    addToWaitGrps.put(nodeId, new HashSet<>(rebalancedParts));
 
                     if (!rebalancedParts.isEmpty()) {
                         Set<Integer> historical = rebalancedParts.stream()
@@ -2442,8 +2448,17 @@ public class GridDhtPartitionTopologyImpl implements GridDhtPartitionTopology {
                             + ", readyTopVer=" + readyTopVer
                             + ", topVer=" + exchFut.initialVersion()
                             + ", nodeId=" + nodeId
-                            + ", partsFull=" + S.compact(rebalancedParts)
-                            + ", partsHistorical=" + S.compact(historical) + "]");
+                            + ", partsFull=" + S.toStringSortedDistinct(rebalancedParts)
+                            + ", partsHistorical=" + S.toStringSortedDistinct(historical) + "]");
+                    }
+                }
+
+                if (lostParts != null) {
+                    for (Integer lostPart : lostParts) {
+                        for (GridDhtPartitionMap partMap : node2part.values()) {
+                            if (partMap.containsKey(lostPart))
+                                partMap.put(lostPart, LOST);
+                        }
                     }
                 }
 
@@ -2455,7 +2470,7 @@ public class GridDhtPartitionTopologyImpl implements GridDhtPartitionTopology {
 
             List<List<ClusterNode>> ideal = ctx.affinity().affinity(groupId()).idealAssignmentRaw();
 
-            for (Map.Entry<UUID, Set<Integer>> entry : addToWaitGroups.entrySet()) {
+            for (Map.Entry<UUID, Set<Integer>> entry : addToWaitGrps.entrySet()) {
                 // Add to wait groups to ensure late assignment switch after all partitions are rebalanced.
                 for (Integer part : entry.getValue()) {
                     ctx.cache().context().affinity().addToWaitGroup(
@@ -2532,6 +2547,8 @@ public class GridDhtPartitionTopologyImpl implements GridDhtPartitionTopology {
 
         UUID locId = ctx.localNodeId();
 
+        GridCompoundFuture<Void, Void> grpRentFut = new GridCompoundFuture<>();
+
         for (int p = 0; p < locParts.length(); p++) {
             GridDhtLocalPartition part = locParts.get(p);
 
@@ -2545,13 +2562,13 @@ public class GridDhtPartitionTopologyImpl implements GridDhtPartitionTopology {
                 continue;
 
             List<ClusterNode> nodes = nodes(p, aff.topologyVersion(), OWNING);
-            Collection<UUID> nodeIds = F.nodeIds(nodes);
+            Collection<UUID> nodeIds = nodeIds(nodes);
 
             // If all affinity nodes are owners, then evict partition from local node.
-            if (nodeIds.containsAll(F.nodeIds(affNodes))) {
+            if (nodeIds.containsAll(nodeIds(affNodes))) {
                 GridDhtPartitionState state0 = part.state();
 
-                part.rent();
+                grpRentFut.add(part.rent());
 
                 updateSeq = updateLocal(part.id(), part.state(), updateSeq, aff.topologyVersion());
 
@@ -2580,7 +2597,7 @@ public class GridDhtPartitionTopologyImpl implements GridDhtPartitionTopology {
                         if (locId.equals(n.id())) {
                             GridDhtPartitionState state0 = part.state();
 
-                            part.rent();
+                            grpRentFut.add(part.rent());
 
                             updateSeq = updateLocal(part.id(), part.state(), updateSeq, aff.topologyVersion());
 
@@ -2600,6 +2617,8 @@ public class GridDhtPartitionTopologyImpl implements GridDhtPartitionTopology {
                 }
             }
         }
+
+        logEvictionResults(grpRentFut, "partitions no longer belong to affinity");
 
         return hasEvictedPartitions;
     }
@@ -2764,16 +2783,19 @@ public class GridDhtPartitionTopologyImpl implements GridDhtPartitionTopology {
                         try {
                             if (reserved && locPart.state() == MOVING)
                                 own(locPart);
-                        } finally {
+                        }
+                        finally {
                             if (reserved)
                                 locPart.release();
                         }
                     }
                 }
-            } finally {
+            }
+            finally {
                 lock.writeLock().unlock();
             }
-        } finally {
+        }
+        finally {
             ctx.database().checkpointReadUnlock();
         }
     }
@@ -2814,11 +2836,9 @@ public class GridDhtPartitionTopologyImpl implements GridDhtPartitionTopology {
 
                 part.clearDeferredDeletes();
 
-                List<GridDhtLocalPartition> parts = localPartitions();
-
                 boolean renting = false;
 
-                for (GridDhtLocalPartition part0 : parts) {
+                for (GridDhtLocalPartition part0 : currentLocalPartitions()) {
                     if (part0.state() == RENTING) {
                         renting = true;
 
@@ -2882,9 +2902,7 @@ public class GridDhtPartitionTopologyImpl implements GridDhtPartitionTopology {
                                 long gapStart = gaps.get(j * 2);
                                 long gapStop = gaps.get(j * 2 + 1);
 
-                                if (part.group().persistenceEnabled() &&
-                                    part.group().walEnabled() &&
-                                    !part.group().mvccEnabled()) {
+                                if (part.group().persistenceEnabled() && part.group().walEnabled()) {
                                     // Rollback record tracks applied out-of-order updates while finalizeUpdateCounters
                                     // return gaps (missing updates). The code below transforms gaps to updates.
                                     RollbackRecord rec = new RollbackRecord(part.group().groupId(), part.id(),
@@ -3240,6 +3258,96 @@ public class GridDhtPartitionTopologyImpl implements GridDhtPartitionTopology {
         // No-op.
     }
 
+    /** */
+    private void restoreLostPartitions(CacheGroupRecoveryState grpState) {
+        grpState.lostPartitions().forEach(this::registerLostPartition);
+    }
+
+    /** */
+    private void detectPartitionLossDuringInactivity(CacheGroupRecoveryState grpState) {
+        Set<Integer> recoveryZeroParts = grpState.zeroUpdateCounterPartitions();
+
+        Set<Integer> detectedLostParts = new HashSet<>();
+
+        for (int zeroPart : cntrMap.zeroUpdateCounterPartitions()) {
+            if (!recoveryZeroParts.contains(zeroPart))
+                detectedLostParts.add(zeroPart);
+        }
+
+        detectedLostParts.forEach(this::registerLostPartition);
+
+        if (!detectedLostParts.isEmpty()) {
+            U.warn(log, "Some partitions data was not restored from the PDS during cluster activation, but were present" +
+                " at the time of previous cluster deactivation. This may be due to the Ignite PDS folder being" +
+                " cleared/temered on all primary and backup nodes for the specified partitions during cluster inactivity." +
+                " [cacheGroup=" + grp.cacheOrGroupName() + ", partIds=" + S.toStringSortedDistinct(detectedLostParts) + ']');
+        }
+    }
+
+    /** */
+    private boolean registerLostPartition(int partId) {
+        assert lock.isWriteLockedByCurrentThread();
+
+        if (lostParts == null)
+            lostParts = new HashSet<>();
+
+        return lostParts.add(partId);
+    }
+
+    /** */
+    private boolean isParitionLossIgnored() {
+        GridClusterStateProcessor state = grp.shared().kernalContext().state();
+
+        boolean isInMemoryCluster = CU.isInMemoryCluster(
+            grp.shared().kernalContext().discovery().allNodes(),
+            grp.shared().kernalContext().marshallerContext().jdkMarshaller(),
+            U.resolveClassLoader(grp.shared().kernalContext().config())
+        );
+
+        boolean isIgnorePlcSupported = isInMemoryCluster
+            && state.isBaselineAutoAdjustEnabled()
+            && state.baselineAutoAdjustTimeout() == 0L;
+
+        return isIgnorePlcSupported && grp.config().getPartitionLossPolicy() == IGNORE;
+    }
+
+    /** */
+    private void recordPartitionLossEvents(
+        @Nullable GridDhtPartitionsExchangeFuture fut,
+        Collection<Integer> recentlyLost,
+        boolean isLossIgnored
+    ) {
+        if (fut == null || F.isEmpty(recentlyLost))
+            return;
+
+        if (grp.eventRecordable(EVT_CACHE_REBALANCE_PART_DATA_LOST)) {
+            DiscoveryEvent discoEvt = fut.firstEvent();
+
+            for (Integer part : recentlyLost) {
+                grp.addRebalanceEvent(part,
+                    EVT_CACHE_REBALANCE_PART_DATA_LOST,
+                    discoEvt.eventNode(),
+                    discoEvt.type(),
+                    discoEvt.timestamp());
+            }
+        }
+
+        U.warn(log, "Detected lost partitions" + (isLossIgnored ? " (will ignore)" : "")
+            + " [grp=" + grp.cacheOrGroupName()
+            + ", parts=" + S.toStringSortedDistinct(recentlyLost)
+            + ", topVer=" + fut.context().events().topologyVersion() + "]");
+    }
+
+    /** */
+    private boolean isDeactivationInProgress(GridDhtPartitionsExchangeFuture exchFut) {
+        if (exchFut == null)
+            return false;
+
+        ExchangeActions exchangeActions = exchFut.exchangeActions();
+
+        return exchangeActions != null && exchangeActions.deactivate();
+    }
+
     /**
      * Collects states of local partitions.
      *
@@ -3266,9 +3374,47 @@ public class GridDhtPartitionTopologyImpl implements GridDhtPartitionTopology {
     }
 
     /**
+     * Prints eviction results to the log.
+     *
+     * @param grpRentFut Group rent future.
+     * @param reason Eviction reason.
+     */
+    private void logEvictionResults(GridCompoundFuture<Void, Void> grpRentFut, String reason) {
+        grpRentFut.markInitialized();
+
+        grpRentFut.listen(() -> {
+            Collection<GridDhtLocalPartition.RentFuture> futs =
+                F.viewReadOnly(grpRentFut.futures(), f -> (GridDhtLocalPartition.RentFuture)f);
+
+            if (futs.isEmpty())
+                return;
+
+            Collection<Integer> evicted = F.viewReadOnly(futs, GridDhtLocalPartition.RentFuture::partitionId, f -> f.error() == null);
+            Collection<Integer> failed = F.viewReadOnly(futs, GridDhtLocalPartition.RentFuture::partitionId, f -> f.error() != null);
+
+            boolean allEvicted = failed.isEmpty();
+
+            String msg = "Eviction completed" +
+                (allEvicted ? " successfully" : " with failures (some partitions failed to evict)") +
+                " [grp=" + grp.cacheOrGroupName() + ", reason='" + reason + "'" +
+                ", evictedPartsCount=" + evicted.size() + ", evictedParts=" + S.toStringSortedDistinct(evicted) +
+                (allEvicted ? "" : ", nonEvictedPartsCount=" + failed.size() +
+                ", nonEvictedParts=" + S.toStringSortedDistinct(failed)) + "]";
+
+            if (allEvicted)
+                log.info(msg);
+            else
+                log.warning(msg);
+        });
+    }
+
+    /**
      * Iterator over current local partitions.
      */
     private class CurrentPartitionsIterator implements Iterator<GridDhtLocalPartition> {
+        /** Shift index. */
+        private final int shiftIdx;
+
         /** Next index. */
         private int nextIdx;
 
@@ -3276,9 +3422,11 @@ public class GridDhtPartitionTopologyImpl implements GridDhtPartitionTopology {
         private GridDhtLocalPartition nextPart;
 
         /**
-         * Constructor
+         * @param shiftIdx Shift start index for {@link #locParts} to reduce partitions contention.
          */
-        private CurrentPartitionsIterator() {
+        private CurrentPartitionsIterator(int shiftIdx) {
+            this.shiftIdx = shiftIdx;
+
             advance();
         }
 
@@ -3286,8 +3434,10 @@ public class GridDhtPartitionTopologyImpl implements GridDhtPartitionTopology {
          * Try to advance to next partition.
          */
         private void advance() {
-            while (nextIdx < locParts.length()) {
-                GridDhtLocalPartition part = locParts.get(nextIdx);
+            int len = locParts.length();
+
+            while (nextIdx < len) {
+                GridDhtLocalPartition part = locParts.get((shiftIdx + nextIdx) % len);
 
                 if (part != null && part.state().active()) {
                     nextPart = part;

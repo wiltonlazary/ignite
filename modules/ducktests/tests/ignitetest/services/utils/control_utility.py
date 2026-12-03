@@ -26,8 +26,8 @@ from typing import NamedTuple
 from ducktape.cluster.remoteaccount import RemoteCommandError
 
 from ignitetest.services.utils.auth import get_credentials, is_auth_enabled
+from ignitetest.services.utils.ignite_spec import envs_to_exports
 from ignitetest.services.utils.ssl.ssl_params import get_ssl_params, is_ssl_enabled, IGNITE_ADMIN_ALIAS
-from ignitetest.services.utils.jmx_utils import JmxClient
 from ignitetest.utils.version import V_2_11_0
 
 
@@ -151,11 +151,15 @@ class ControlUtility:
 
         assert ('no issues found.' in data), data
 
-    def idle_verify(self):
+    def idle_verify(self, cache_names=None):
         """
         Idle verify.
         """
-        data = self.__run("--cache idle_verify")
+
+        if cache_names is None:
+            data = self.__run("--cache idle_verify")
+        else:
+            data = self.__run(f"--cache idle_verify {cache_names}")
 
         if self._cluster.config.version < V_2_11_0:
             msg = 'idle_verify check has finished, no conflicts have been found.'
@@ -163,6 +167,7 @@ class ControlUtility:
             msg = 'The check procedure has finished, no conflicts have been found.'
 
         assert (msg in data), data
+        return data
 
     def idle_verify_dump(self, node=None):
         """
@@ -171,9 +176,108 @@ class ControlUtility:
         """
         data = self.__run("--cache idle_verify --dump", node=node)
 
-        assert ('VisorIdleVerifyDumpTask successfully' in data), data
+        assert ('IdleVerifyDumpTask successfully' in data), data
 
         return re.search(r'/.*.txt', data).group(0)
+
+    def cache_distribution(self, node_id=None, cache_names=None, user_attributes=None):
+        """
+        Prints partition distribution.
+
+        :param node_id: Node id to get distribution for, all nodes if None.
+        :param cache_names: Cache name, or list of cache names, all caches if None.
+        :param user_attributes: Node attribute name or list of names to add to the output
+                                (e.g. "IGNITE_DATA_CENTER_ID").
+        :return: CacheDistribution.
+        """
+        if isinstance(cache_names, str):
+            cache_names = [cache_names]
+
+        if isinstance(user_attributes, str):
+            user_attributes = [user_attributes]
+
+        cmd = f"--cache distribution {node_id if node_id else 'null'}"
+
+        if cache_names:
+            cmd += f" {','.join(cache_names)}"
+
+        if user_attributes:
+            cmd += f" --user-attributes {','.join(user_attributes)}"
+
+        result = self.__run(cmd)
+
+        return self.__parse_cache_distribution(result, user_attributes)
+
+    @staticmethod
+    def __parse_cache_distribution(output, user_attributes=None):
+        group_pattern = re.compile(r"\[next group: id=(?P<group_id>-?\d+), name=(?P<name>[^\]]+)\]")
+
+        # Column header, carrying the attribute names after nodeAddresses, e.g.
+        # [groupId,...,nodeAddresses,IGNITE_DATA_CENTER_ID].
+        header_pattern = re.compile(
+            r"^\[groupId,partition,nodeId,primary,state,updateCounter,partitionSize,nodeAddresses"
+            r"(?P<attr_names>(?:,[^,\]]*)*)\]$")
+
+        # Trailing attribute values appear after nodeAddresses, comma-separated, in the iteration
+        # order of the node's attribute map as deserialized in the control.sh JVM - which is
+        # neither the --user-attributes order nor alphabetical. CacheDistributionTaskResult#print()
+        # builds the header from the keys of that very map and each row from its values, so the
+        # header is the only reliable source of the names. Every requested attribute is always put
+        # (CacheDistributionTask), so a value missing on a node prints as an empty field rather
+        # than shifting the columns.
+        row_pattern = re.compile(r"(?P<group_id>-?\d+),"
+                                 r"(?P<partition>\d+),"
+                                 r"(?P<node_id>[0-9a-fA-F]+),"
+                                 r"(?P<primary>[PB]),"
+                                 r"(?P<state>[A-Z_]+),"
+                                 r"(?P<update_counter>\d+),"
+                                 r"(?P<partition_size>\d+),"
+                                 r"\[(?P<node_addresses>[^\]]*)\]"
+                                 r"(?:,(?P<attr_values>.*))?$")
+
+        groups = {}
+        cur_group = None
+        attr_names = []
+
+        for line in output.splitlines():
+            line = line.strip()
+
+            match = header_pattern.match(line)
+            if match:
+                attr_names = [name.strip() for name in match.group("attr_names").split(",") if name.strip()]
+
+                assert not user_attributes or sorted(attr_names) == sorted(user_attributes), \
+                    f"Requested user attributes are missing from the distribution output " \
+                    f"[requested={sorted(user_attributes)}, reported={sorted(attr_names)}]"
+
+                continue
+
+            match = group_pattern.search(line)
+            if match:
+                cur_group = CacheGroupDistribution(group_id=int(match.group("group_id")),
+                                                   name=match.group("name"),
+                                                   partitions={})
+                groups[cur_group.name] = cur_group
+                continue
+
+            match = row_pattern.match(line)
+            if match and cur_group is not None:
+                attrs = {}
+                if attr_names and match.group("attr_values") is not None:
+                    values = [v.strip() for v in match.group("attr_values").split(",")]
+                    attrs = dict(zip(attr_names, values))
+
+                copy = PartitionCopy(node_id=match.group("node_id"),
+                                     primary=match.group("primary") == "P",
+                                     state=match.group("state"),
+                                     update_counter=int(match.group("update_counter")),
+                                     partition_size=int(match.group("partition_size")),
+                                     node_addresses=[a.strip() for a in match.group("node_addresses").split(",") if a],
+                                     user_attributes=attrs)
+
+                cur_group.partitions.setdefault(int(match.group("partition")), []).append(copy)
+
+        return CacheDistribution(groups=groups)
 
     def check_consistency(self, args):
         """
@@ -182,6 +286,7 @@ class ControlUtility:
         data = self.__run(f"--consistency {args} --enable-experimental")
 
         assert ('Command [CONSISTENCY] finished with code: 0' in data), data
+        return data
 
     def snapshot_create(self, snapshot_name: str, timeout_sec: int = 60):
         """
@@ -197,21 +302,84 @@ class ControlUtility:
 
         while datetime.now() < delta_time:
             for node in self._cluster.nodes:
-                mbean = JmxClient(node).find_mbean('.*name=snapshot')
+                mbean = node.metric_registry_mbean('snapshot')
 
-                if snapshot_name != next(mbean.LastSnapshotName):
+                if snapshot_name != mbean.value("LastSnapshotName", ""):
                     continue
 
-                start_time = int(next(mbean.LastSnapshotStartTime))
-                end_time = int(next(mbean.LastSnapshotEndTime))
-                err_msg = next(mbean.LastSnapshotErrorMessage)
+                start_time = int(mbean.value("LastSnapshotStartTime"))
+                end_time = int(mbean.value("LastSnapshotEndTime"))
+                err_msg = mbean.value("LastSnapshotErrorMessage")
 
                 if (start_time < end_time) and (err_msg == ''):
-                    assert snapshot_name == next(mbean.LastSnapshotName)
+                    assert snapshot_name == mbean.value("LastSnapshotName")
                     return
 
         raise TimeoutError(f'Failed to wait for the snapshot operation to complete: '
                            f'snapshot_name={snapshot_name} in {timeout_sec} seconds.')
+
+    def snapshot_check(self, snapshot_name: str):
+        """
+        Check snapshot.
+        :param snapshot_name: Name of snapshot.
+        """
+        res = self.__run(f"--snapshot check {snapshot_name}")
+
+        assert "The check procedure has finished, no conflicts have been found." in res
+
+        return res
+
+    def start_performance_statistics(self):
+        """
+        Start performance statistics collecting in the cluster.
+        """
+        output = self.__performance_statistics_cmd("start")
+
+        assert "Started." in output
+
+        return output
+
+    def stop_performance_statistics(self):
+        """
+        Stop performance statistics collecting in the cluster.
+        """
+        output = self.__performance_statistics_cmd("stop")
+
+        assert "Stopped." in output
+
+        return output
+
+    def rotate_performance_statistics(self):
+        """
+        Rotate performance statistics collecting in the cluster.
+        """
+        output = self.__performance_statistics_cmd("rotate")
+
+        assert "Rotated." in output
+
+        return output
+
+    def is_performance_statistics_enabled(self):
+        """
+        Check status of performance statistics collecting in the cluster.
+        """
+        output = self.__performance_statistics_cmd("status")
+
+        assert "Enabled." in output or "Disabled." in output
+
+        return "Enabled." in output
+
+    def run(self, cmd, node=None):
+        """
+        Run arbitrary control.sh subcommand.
+        :param cmd: Command line parameters for the control.sh.
+        :param node: Node to run the control.sh on.
+        :return: Output of the commands as a string.
+        """
+        return self.__run(cmd, node)
+
+    def __performance_statistics_cmd(self, sub_command):
+        return self.__run(f"--performance-statistics {sub_command}")
 
     @staticmethod
     def __tx_command(**kwargs):
@@ -252,7 +420,8 @@ class ControlUtility:
     @staticmethod
     def __parse_tx_info(output):
         tx_info_pattern = re.compile(
-            "Near XID version: (?P<xid_full>GridCacheVersion \\[topVer=\\d+, order=\\d+, nodeOrder=\\d+\\])\\n\\s+"
+            "Near XID version: "
+            "(?P<xid_full>GridCacheVersion \\[topVer=\\d+, order=\\d+, nodeOrder=\\d+(, dataCenterId=\\d+)?\\])\\n\\s+"
             "Near XID version \\(UUID\\): (?P<xid>[^\\s]+)\\n\\s+"
             "Isolation: (?P<isolation>[^\\s]+)\\n\\s+"
             "Concurrency: (?P<concurrency>[^\\s]+)\\n\\s+"
@@ -288,10 +457,11 @@ class ControlUtility:
         tx_pattern = re.compile(
             "Tx: \\[xid=(?P<xid>[^\\s]+), "
             "label=(?P<label>[^\\s]+), state=(?P<state>[^\\s]+), "
-            "startTime=(?P<start_time>\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}.\\d{3}), duration=(?P<duration>\\d+), "
+            "startTime=(?P<start_time>\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}.\\d{3}), "
+            "duration=(?P<duration>\\d+)( sec)?, "
             "isolation=(?P<isolation>[^\\s]+), concurrency=(?P<concurrency>[^\\s]+), "
             "topVer=AffinityTopologyVersion \\[topVer=(?P<top_ver>\\d+), minorTopVer=(?P<minor_top_ver>\\d+)\\], "
-            "timeout=(?P<timeout>\\d+), size=(?P<size>\\d+), dhtNodes=\\[(?P<dht_nodes>.*)\\], "
+            "timeout=(?P<timeout>\\d+)( sec)?, size=(?P<size>\\d+), dhtNodes=\\[(?P<dht_nodes>.*)\\], "
             "nearXid=(?P<near_xid>[^\\s]+), parentNodeIds=\\[(?P<parent_nodes>.*)\\]\\]")
 
         str_fields = ['xid', 'label', 'state', 'isolation', 'concurrency', 'near_xid']
@@ -313,10 +483,12 @@ class ControlUtility:
     def __parse_cluster_state(output):
         state_pattern = re.compile("Cluster state: (?P<cluster_state>[^\\s]+)")
         topology_pattern = re.compile("Current topology version: (?P<topology_version>\\d+)")
-        baseline_pattern = re.compile("Consistent(Id|ID)=(?P<consistent_id>[^\\s]+)"
-                                      "(,\\sA(ddress|DDRESS)=(?P<address>[^\\s]+))?"
-                                      ",\\sS(tate|TATE)=(?P<state>[^\\s]+)"
+        baseline_pattern = re.compile("Consistent(Id|ID)=(?P<consistent_id>[^\\s,]+)"
+                                      "(,\\sA(ddress|DDRESS)=(?P<address>[^\\s,]+))?"
+                                      ",\\sS(tate|TATE)=(?P<state>[^\\s,]+)"
                                       "(,\\sOrder=(?P<order>\\d+))?")
+
+        coordinator_pattern = re.compile("\\(Coordinator: [^)]*Order=(?P<order>\\d+)\\)")
 
         match = state_pattern.search(output)
         state = match.group("cluster_state") if match else None
@@ -332,7 +504,16 @@ class ControlUtility:
                                 order=int(match.group("order")) if match.group("order") else None)
             baseline.append(node)
 
-        return ClusterState(state=state, topology_version=topology, baseline=baseline)
+        coordinator = None
+
+        match = coordinator_pattern.search(output)
+
+        if match:
+            order = int(match.group("order"))
+
+            coordinator = next((node for node in baseline if node.order == order), None)
+
+        return ClusterState(state=state, topology_version=topology, baseline=baseline, coordinator=coordinator)
 
     def __run(self, cmd, node=None):
         if node is None:
@@ -362,7 +543,19 @@ class ControlUtility:
         auth = ""
         if hasattr(self, "username"):
             auth = f" --user {self.username} --password {self.password} "
-        return self._cluster.script(f"{self.BASE_COMMAND} --host {node_ip} {cmd} {ssl} {auth}")
+
+        return "%s %s" % \
+               (envs_to_exports(self.envs()),
+                self._cluster.script(f"{self.BASE_COMMAND} --host {node_ip} {cmd} {ssl} {auth}"))
+
+    def envs(self):
+        """
+        :return: environment set.
+        """
+        return {
+            'EXCLUDE_TEST_CLASSES': 'true',
+            'CONTROL_JVM_OPTS': '-Dlog4j.configurationFile=file:' + self._cluster.log_config_file
+        }
 
     @staticmethod
     def __parse_output(raw_output):
@@ -397,6 +590,7 @@ class ClusterState(NamedTuple):
     state: str
     topology_version: int
     baseline: list
+    coordinator: BaselineNode = None
 
 
 class TxInfo(NamedTuple):
@@ -434,6 +628,35 @@ class TxVerboseInfo(NamedTuple):
     caches: dict
     cache_groups: dict
     states: list
+
+
+class PartitionCopy(NamedTuple):
+    """
+    Single copy (primary or backup) of a partition on a node.
+    """
+    node_id: str
+    primary: bool
+    state: str
+    update_counter: int
+    partition_size: int
+    node_addresses: list
+    user_attributes: dict
+
+
+class CacheGroupDistribution(NamedTuple):
+    """
+    Distribution of a single cache group: partition id -> list of PartitionCopy.
+    """
+    group_id: int
+    name: str
+    partitions: dict
+
+
+class CacheDistribution(NamedTuple):
+    """
+    Distribution info for all printed cache groups: group name -> CacheGroupDistribution.
+    """
+    groups: dict
 
 
 class ControlUtilityError(RemoteCommandError):

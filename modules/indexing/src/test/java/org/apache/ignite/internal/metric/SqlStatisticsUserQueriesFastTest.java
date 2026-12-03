@@ -27,9 +27,9 @@ import javax.cache.CacheException;
 import org.apache.ignite.IgniteCache;
 import org.apache.ignite.cache.query.SqlFieldsQuery;
 import org.apache.ignite.cache.query.SqlQuery;
-import org.apache.ignite.internal.processors.query.RunningQueryManager;
+import org.apache.ignite.internal.processors.query.IgniteSQLException;
+import org.apache.ignite.internal.processors.query.running.RunningQueryManager;
 import org.apache.ignite.testframework.GridTestUtils;
-import org.apache.ignite.transactions.TransactionDuplicateKeyException;
 import org.junit.Test;
 
 import static org.apache.ignite.internal.util.IgniteUtils.resolveIgnitePath;
@@ -146,8 +146,8 @@ public class SqlStatisticsUserQueriesFastTest extends UserQueriesTestBase {
         assertMetricsIncrementedOnlyOnReducer(() -> GridTestUtils.assertThrowsAnyCause(
             log,
             () -> cache.query(new SqlFieldsQuery("INSERT INTO TAB VALUES(5, 'I will NOT be inserted')")).getAll(),
-            TransactionDuplicateKeyException.class,
-            "Duplicate key during INSERT"),
+            IgniteSQLException.class,
+            "Failed to INSERT some keys because they are already in cache"),
             "failed");
     }
 
@@ -280,16 +280,13 @@ public class SqlStatisticsUserQueriesFastTest extends UserQueriesTestBase {
             "success");
     }
 
-    /**
-     * Check general failure metric if local select failed.
-     *
-     */
+    /** Check general failure metric if local select failed. */
     @Test
     public void testLocalSelectFailed() {
         assertMetricsIncrementedOnlyOnReducer(() -> GridTestUtils.assertThrows(
             log,
             () -> cache.query(new SqlFieldsQuery("SELECT * FROM TAB WHERE ID = failFunction()").setLocal(true)).getAll(),
-            CacheException.class,
+            IgniteSQLException.class,
             null),
             "failed");
     }

@@ -34,13 +34,15 @@ import org.apache.ignite.internal.pagemem.wal.record.delta.DataPageInsertFragmen
 import org.apache.ignite.internal.pagemem.wal.record.delta.DataPageInsertRecord;
 import org.apache.ignite.internal.pagemem.wal.record.delta.DataPageRemoveRecord;
 import org.apache.ignite.internal.pagemem.wal.record.delta.DataPageUpdateRecord;
+import org.apache.ignite.internal.processors.cache.eviction.paged.PageEvictionTracker;
 import org.apache.ignite.internal.processors.cache.persistence.DataRegion;
 import org.apache.ignite.internal.processors.cache.persistence.DataRegionMetricsImpl;
 import org.apache.ignite.internal.processors.cache.persistence.Storable;
 import org.apache.ignite.internal.processors.cache.persistence.diagnostic.pagelocktracker.PageLockTrackerManager;
-import org.apache.ignite.internal.processors.cache.persistence.evict.PageEvictionTracker;
+import org.apache.ignite.internal.processors.cache.persistence.pagemem.PageMemoryEx;
 import org.apache.ignite.internal.processors.cache.persistence.tree.io.AbstractDataPageIO;
 import org.apache.ignite.internal.processors.cache.persistence.tree.io.DataPagePayload;
+import org.apache.ignite.internal.processors.cache.persistence.tree.io.DataPageUpdateResult;
 import org.apache.ignite.internal.processors.cache.persistence.tree.io.PageIO;
 import org.apache.ignite.internal.processors.cache.persistence.tree.reuse.LongListReuseBag;
 import org.apache.ignite.internal.processors.cache.persistence.tree.reuse.ReuseBag;
@@ -90,7 +92,7 @@ public abstract class AbstractFreeList<T extends Storable> extends PagesList imp
     private final int MIN_SIZE_FOR_DATA_PAGE;
 
     /** */
-    private final PageHandler<T, Boolean> updateRow = new UpdateRowHandler();
+    private final PageHandler<T, Boolean> updateSinglePageRow = new UpdateSinglePageRowHandler();
 
     /** */
     private final DataRegionMetricsImpl memMetrics;
@@ -104,7 +106,7 @@ public abstract class AbstractFreeList<T extends Storable> extends PagesList imp
     /**
      *
      */
-    private final class UpdateRowHandler extends PageHandler<T, Boolean> {
+    private final class UpdateSinglePageRowHandler extends PageHandler<T, Boolean> {
         /** {@inheritDoc} */
         @Override public Boolean run(
             int cacheId,
@@ -115,34 +117,59 @@ public abstract class AbstractFreeList<T extends Storable> extends PagesList imp
             Boolean walPlc,
             T row,
             int itemId,
-            IoStatisticsHolder statHolder)
-            throws IgniteCheckedException {
+            IoStatisticsHolder statHolder
+        ) throws IgniteCheckedException {
             AbstractDataPageIO<T> io = (AbstractDataPageIO<T>)iox;
 
             int rowSize = row.size();
 
-            boolean updated = io.updateRow(pageAddr, itemId, pageSize(), null, row, rowSize);
+            boolean updated = io.updateRow(pageAddr, itemId, pageSize(), row, rowSize);
 
             evictionTracker.touchPage(pageId);
 
-            if (updated && needWalDeltaRecord(pageId, page, walPlc)) {
-                // TODO This record must contain only a reference to a logical WAL record with the actual data.
-                byte[] payload = new byte[rowSize];
+            if (updated) {
+                statHolder.trackPageRemoveData(rowSize);
+                statHolder.trackPageInsertData(rowSize);
 
-                DataPagePayload data = io.readPayload(pageAddr, itemId, pageSize());
+                if (needWalDeltaRecord(pageId, page, walPlc)) {
+                    // TODO IGNITE-5829 This record must contain only a reference to a logical WAL record with the actual data.
+                    byte[] payload = new byte[rowSize];
 
-                assert data.payloadSize() == rowSize;
+                    DataPagePayload data = io.readPayload(pageAddr, itemId, pageSize());
 
-                PageUtils.getBytes(pageAddr, data.offset(), payload, 0, rowSize);
+                    assert data.payloadSize() == rowSize;
 
-                wal.log(new DataPageUpdateRecord(
-                    cacheId,
-                    pageId,
-                    itemId,
-                    payload));
+                    PageUtils.getBytes(pageAddr, data.offset(), payload, 0, rowSize);
+
+                    wal.log(new DataPageUpdateRecord(
+                        cacheId,
+                        pageId,
+                        itemId,
+                        payload));
+                }
             }
 
             return updated;
+        }
+    }
+
+    /** Current state (for last processed page) of partially written row. */
+    private final class PartiallyWritten {
+        /** */
+        private final T row;
+
+        /** */
+        private long nextLink;
+
+        /** */
+        private int written;
+
+        /** */
+        private boolean modified;
+
+        /** */
+        public PartiallyWritten(T row) {
+            this.row = row;
         }
     }
 
@@ -164,9 +191,9 @@ public abstract class AbstractFreeList<T extends Storable> extends PagesList imp
             Boolean walPlc,
             T row,
             int written,
-            IoStatisticsHolder statHolder)
-            throws IgniteCheckedException {
-            written = addRow(pageId, page, pageAddr, iox, row, written);
+            IoStatisticsHolder statHolder
+        ) throws IgniteCheckedException {
+            written = addRow(pageId, page, pageAddr, iox, row, written, statHolder);
 
             putPage(((AbstractDataPageIO)iox).getFreeSpace(pageAddr), pageId, page, pageAddr, statHolder);
 
@@ -180,6 +207,7 @@ public abstract class AbstractFreeList<T extends Storable> extends PagesList imp
          * @param iox IO.
          * @param row Row to write.
          * @param written Written size.
+         * @param statHolder IO statistics holder.
          * @return Number of bytes written, {@link #COMPLETE} if the row was fully written.
          * @throws IgniteCheckedException If failed.
          */
@@ -189,9 +217,12 @@ public abstract class AbstractFreeList<T extends Storable> extends PagesList imp
             long pageAddr,
             PageIO iox,
             T row,
-            int written)
-            throws IgniteCheckedException {
+            int written,
+            IoStatisticsHolder statHolder
+        ) throws IgniteCheckedException {
             AbstractDataPageIO<T> io = (AbstractDataPageIO<T>)iox;
+
+            long lastLink = row.link();
 
             int rowSize = row.size();
             int oldFreeSpace = io.getFreeSpace(pageAddr);
@@ -202,8 +233,19 @@ public abstract class AbstractFreeList<T extends Storable> extends PagesList imp
             written = (written == 0 && oldFreeSpace >= rowSize) ? addRowFull(pageId, page, pageAddr, io, row, rowSize) :
                 addRowFragment(pageId, page, pageAddr, io, row, written, rowSize);
 
+            // A non-head fragment (the row is not complete after the fragment write) always occupies the whole
+            // initially empty page (see takePage), so a page can be shared between rows only as a head fragment page.
+            // Deadlock freedom of the fragmented row lock coupling (see updateFragmentedRow) relies on this.
+            assert written == rowSize || io.getDirectCount(pageAddr) == 1 :
+                "Non-head fragment is written to a shared page [pageId=" + U.hexLong(pageId) +
+                    ", items=" + io.getDirectCount(pageAddr) + ']';
+
             if (written == rowSize)
                 evictionTracker.touchPage(pageId);
+
+            evictionTracker.trackFragmentPage(pageId, lastLink, written == rowSize);
+
+            statHolder.trackPageInsertData(oldFreeSpace - io.getFreeSpace(pageAddr));
 
             // Avoid boxing with garbage generation for usual case.
             return written == rowSize ? COMPLETE : written;
@@ -320,12 +362,12 @@ public abstract class AbstractFreeList<T extends Storable> extends PagesList imp
             Boolean walPlc,
             GridCursor<T> cur,
             int written,
-            IoStatisticsHolder statHolder)
-            throws IgniteCheckedException {
+            IoStatisticsHolder statHolder
+        ) throws IgniteCheckedException {
             AbstractDataPageIO<T> io = (AbstractDataPageIO<T>)iox;
 
             // Fill the page up to the end.
-            while (written != COMPLETE || (!evictionTracker.evictionRequired() && cur.next())) {
+            while (written != COMPLETE || cur.next()) {
                 T row = cur.get();
 
                 if (written == COMPLETE) {
@@ -337,11 +379,9 @@ public abstract class AbstractFreeList<T extends Storable> extends PagesList imp
                         break;
                 }
 
-                written = writeRowHnd.addRow(pageId, page, pageAddr, io, row, written);
+                written = writeRowHnd.addRow(pageId, page, pageAddr, io, row, written, statHolder);
 
                 assert written == COMPLETE;
-
-                evictionTracker.touchPage(pageId);
             }
 
             writeRowHnd.putPage(io.getFreeSpace(pageAddr), pageId, page, pageAddr, statHolder);
@@ -375,8 +415,8 @@ public abstract class AbstractFreeList<T extends Storable> extends PagesList imp
             Boolean walPlc,
             ReuseBag reuseBag,
             int itemId,
-            IoStatisticsHolder statHolder)
-            throws IgniteCheckedException {
+            IoStatisticsHolder statHolder
+        ) throws IgniteCheckedException {
             AbstractDataPageIO<T> io = (AbstractDataPageIO<T>)iox;
 
             int oldFreeSpace = io.getFreeSpace(pageAddr);
@@ -415,6 +455,8 @@ public abstract class AbstractFreeList<T extends Storable> extends PagesList imp
                 else if (putIsNeeded)
                     put(null, pageId, page, pageAddr, newBucket, statHolder);
             }
+
+            statHolder.trackPageRemoveData(newFreeSpace - oldFreeSpace);
 
             // For common case boxed 0L will be cached inside of Long, so no garbage will be produced.
             return nextLink;
@@ -476,6 +518,11 @@ public abstract class AbstractFreeList<T extends Storable> extends PagesList imp
         this.pageListCacheLimit = pageListCacheLimit;
 
         init(metaPageId, initNew);
+    }
+
+    /** {@inheritDoc} */
+    @Override public int getPageFreeSpace(int bucket) {
+        return bucket << shift;
     }
 
     /**
@@ -602,6 +649,9 @@ public abstract class AbstractFreeList<T extends Storable> extends PagesList imp
      * Rows are sequentially added to the page as long as there is enough free space on it. If the row is large then
      * those fragments that occupy the whole memory page are written to other pages, and the remainder is added to the
      * current one.
+     * <p>
+     * The space of the whole batch is reserved upfront, before any page lock is taken: the eviction is not allowed
+     * under a page write lock.
      *
      * @param rows Rows.
      * @param statHolder Statistics holder to track IO operations.
@@ -610,44 +660,83 @@ public abstract class AbstractFreeList<T extends Storable> extends PagesList imp
     @Override public void insertDataRows(Collection<T> rows,
         IoStatisticsHolder statHolder) throws IgniteCheckedException {
         try {
-            GridCursor<T> cur = new GridCursorIteratorWrapper<>(rows.iterator());
+            // Best-effort: rows of a batch (e.g. of rebalancing) can not be safely refused.
+            long reserved = evictionTracker.reserveEnabled() ? evictionTracker.reserve(batchSize(rows), true) : 0;
 
-            int written = COMPLETE;
+            try {
+                GridCursor<T> cur = new GridCursorIteratorWrapper<>(rows.iterator());
 
-            while (written != COMPLETE || cur.next()) {
-                T row = cur.get();
+                int written = COMPLETE;
 
-                // If eviction is required - free up memory before locking the next page.
-                while (evictionTracker.evictionRequired()) {
-                    evictionTracker.evictDataPage();
+                while (written != COMPLETE || cur.next()) {
+                    T row = cur.get();
 
-                    memMetrics.updateEvictionRate();
+                    if (written == COMPLETE) {
+                        written = writeWholePages(row, statHolder);
+
+                        continue;
+                    }
+
+                    AbstractDataPageIO initIo = null;
+
+                    long pageId = takePage(row.size() - written, row, statHolder);
+
+                    if (pageId == 0L) {
+                        pageId = allocateDataPage(row.partition());
+
+                        initIo = row.ioVersions().latest();
+                    }
+
+                    written = write(pageId, writeRowsHnd, initIo, cur, written, FAIL_I, statHolder);
+
+                    assert written != FAIL_I; // We can't fail here.
                 }
-
-                if (written == COMPLETE) {
-                    written = writeWholePages(row, statHolder);
-
-                    continue;
-                }
-
-                AbstractDataPageIO initIo = null;
-
-                long pageId = takePage(row.size() - written, row, statHolder);
-
-                if (pageId == 0L) {
-                    pageId = allocateDataPage(row.partition());
-
-                    initIo = row.ioVersions().latest();
-                }
-
-                written = write(pageId, writeRowsHnd, initIo, cur, written, FAIL_I, statHolder);
-
-                assert written != FAIL_I; // We can't fail here.
+            }
+            finally {
+                evictionTracker.releaseReserved(reserved);
             }
         }
         catch (RuntimeException e) {
             throw new CorruptedFreeListException("Failed to insert data rows", e, grpId);
         }
+    }
+
+    /**
+     * Computes the size of a batch of rows as they are packed into data pages: the fragments that occupy the whole
+     * page take pages of their own, the remainders of the rows share pages. The same estimate is used for a batch of
+     * an atomic cache, see {@code GridDhtAtomicCache#reserveBatchSpace}.
+     *
+     * @param rows Rows.
+     * @return Size of the batch in bytes.
+     * @throws IgniteCheckedException If failed.
+     */
+    private long batchSize(Collection<T> rows) throws IgniteCheckedException {
+        // Filled pages and the space taken in the last page.
+        long pages = 0;
+
+        long lastPage = 0;
+
+        for (T row : rows) {
+            int size = row.size();
+
+            pages += size / MIN_SIZE_FOR_DATA_PAGE;
+
+            // 1/64 of a page covers the row overhead and the free list bucket step.
+            long part = size % MIN_SIZE_FOR_DATA_PAGE + pageMem.pageSize() / 64;
+
+            if (lastPage > 0 && lastPage + part > MIN_SIZE_FOR_DATA_PAGE) {
+                pages++;
+
+                lastPage = 0;
+            }
+
+            lastPage += part;
+        }
+
+        if (lastPage > 0)
+            pages++;
+
+        return pages * MIN_SIZE_FOR_DATA_PAGE;
     }
 
     /**
@@ -743,83 +832,210 @@ public abstract class AbstractFreeList<T extends Storable> extends PagesList imp
         return PageIdUtils.changePartitionId(pageId, row.partition());
     }
 
-    /**
-     * @param row Row.
-     * @param reusedPageId Reused page id.
-     * @param statHolder Statistics holder to track IO operations.
-     * @return Prepared page id.
-     *
-     * @see PagesList#initReusedPage(long, long, long, int, byte, PageIO)
-     */
-    private long initReusedPage(T row, long reusedPageId, IoStatisticsHolder statHolder) throws IgniteCheckedException {
-        long reusedPage = acquirePage(reusedPageId, statHolder);
+    /** {@inheritDoc} */
+    @Override public void updateDataRow(
+        T oldRow,
+        T newRow,
+        IoStatisticsHolder statHolder
+    ) throws IgniteCheckedException {
+        long link = oldRow.link();
+        int size = newRow.size();
+
+        assert link != 0;
+        assert oldRow.size() == size :
+            "Unexpected row size on update [oldSize=" + oldRow.size() + ", newSize=" + size + ']';
+
         try {
-            long reusedPageAddr = writeLock(reusedPageId, reusedPage);
+            long pageId = PageIdUtils.pageId(link);
+            int itemId = PageIdUtils.itemId(link);
 
-            assert reusedPageAddr != 0;
+            if (size <= pageSize() - AbstractDataPageIO.MIN_DATA_PAGE_OVERHEAD) {
+                Boolean updated = write(pageId, updateSinglePageRow, newRow, itemId, null, statHolder);
 
-            try {
-                return initReusedPage(reusedPageId, reusedPage, reusedPageAddr,
-                    row.partition(), PageIdAllocator.FLAG_DATA, row.ioVersions().latest());
+                assert updated != null; // Can't fail here.
+
+                if (updated)
+                    return;
+
+                // Fallback if row is fragmented.
             }
-            finally {
-                writeUnlock(reusedPageId, reusedPage, reusedPageAddr, true);
+
+            PartiallyWritten updateRes = updateFragmentedRow(link, newRow, statHolder);
+
+            statHolder.trackPageRemoveData(size);
+            statHolder.trackPageInsertData(size);
+
+            assert updateRes.written == size :
+                "Unexpected written row size [written=" + updateRes.written + ", rowSize=" + size + ']';
+
+            assert updateRes.nextLink == 0 :
+                "Unexpected next page link [nextLink=" + Long.toHexString(updateRes.nextLink) + ']';
+        }
+        catch (AssertionError e) {
+            throw corruptedFreeListException(e);
+        }
+        catch (IgniteCheckedException | Error e) {
+            throw e;
+        }
+        catch (Throwable t) {
+            throw new CorruptedFreeListException("Failed to update data row", t, grpId);
+        }
+    }
+
+    /**
+     * Updates fragmented row in-place.
+     * <p>
+     * Fragments are updated in the order of fragment links (from the head fragment to the tail one) using lock
+     * coupling: the write lock on the next fragment page is acquired before the write lock on the current fragment
+     * page is released. Readers of fragmented rows traverse fragments in the same order with the same lock coupling
+     * (see {@code CacheDataRowAdapter#doInitFromLink}), so a concurrent update can neither overtake a reader in the
+     * middle of the row nor be overtaken by it, and every reader observes either the entirely old or the entirely new
+     * row.
+     * <p>
+     * Lock coupling is deadlock-free: a page can be shared between rows only as a head fragment page, since non-head
+     * fragments always occupy the whole page (see {@link #takePage}, {@code WriteRowHandler#addRow}), and the head
+     * page is never requested while a lock on another page of the same or another row is held.
+     *
+     * @param link Row link.
+     * @param row Row with the new data.
+     * @param statHolder Statistics holder.
+     * @return Final state of the update.
+     * @throws IgniteCheckedException If failed.
+     */
+    private PartiallyWritten updateFragmentedRow(
+        long link, T row,
+        IoStatisticsHolder statHolder
+    ) throws IgniteCheckedException {
+        PartiallyWritten state = new PartiallyWritten(row);
+
+        int size = row.size();
+
+        long pageId = PageIdUtils.pageId(link);
+        int itemId = PageIdUtils.itemId(link);
+        long page = 0L;
+        long pageAddr = 0L;
+        boolean dirty = false;
+
+        try {
+            page = acquirePage(pageId, statHolder);
+            pageAddr = lockFragmentPage(pageId, page, link);
+
+            while (true) {
+                updateFragmentPage(pageId, page, pageAddr, pageIoRslvr.resolve(pageAddr), state, itemId);
+
+                dirty = state.modified;
+
+                assert PageIO.getCrc(pageAddr) == 0; // See PageHandler#writePage.
+
+                if (state.written >= size)
+                    return state;
+
+                assert state.nextLink != 0L : "Unexpected end of the fragmented row [link=" + U.hexLong(link) +
+                    ", written=" + state.written + ", rowSize=" + size + ']';
+
+                long nextPageId = PageIdUtils.pageId(state.nextLink);
+                int nextItemId = PageIdUtils.itemId(state.nextLink);
+
+                // Lock coupling: acquire the write lock on the next fragment page before releasing the current one.
+                long nextPage = acquirePage(nextPageId, statHolder);
+                long nextPageAddr;
+
+                try {
+                    nextPageAddr = lockFragmentPage(nextPageId, nextPage, state.nextLink);
+                }
+                catch (Throwable t) {
+                    releasePage(nextPageId, nextPage);
+
+                    throw t;
+                }
+
+                try {
+                    writeUnlock(pageId, page, pageAddr, null, dirty);
+                    releasePage(pageId, page);
+                }
+                finally {
+                    pageId = nextPageId;
+                    itemId = nextItemId;
+                    page = nextPage;
+                    pageAddr = nextPageAddr;
+                    dirty = false;
+                }
             }
         }
         finally {
-            releasePage(reusedPageId, reusedPage);
+            if (pageAddr != 0L)
+                writeUnlock(pageId, page, pageAddr, null, dirty);
+
+            if (page != 0L)
+                releasePage(pageId, page);
         }
     }
 
-    /** {@inheritDoc} */
-    @Override public boolean updateDataRow(long link, T row,
-        IoStatisticsHolder statHolder) throws IgniteCheckedException {
-        assert link != 0;
+    /**
+     * Acquires the write lock on the fragment page of the live (referenced from the data tree) row.
+     *
+     * @param pageId Page ID.
+     * @param page Page pointer.
+     * @param link Fragment link (for diagnostics).
+     * @return Page address.
+     */
+    private long lockFragmentPage(long pageId, long page, long link) {
+        long pageAddr = writeLock(pageId, page);
 
-        try {
-            long pageId = PageIdUtils.pageId(link);
-            int itemId = PageIdUtils.itemId(link);
+        // Pages of the live row can't be recycled, so the lock can't fail here.
+        assert pageAddr != 0L : "Failed to lock fragment page of the live row [link=" + U.hexLong(link) +
+            ", tag=" + PageIdUtils.tag(pageId) + ']';
 
-            Boolean updated = write(pageId, updateRow, row, itemId, null, statHolder);
-
-            assert updated != null; // Can't fail here.
-
-            return updated;
-        }
-        catch (AssertionError e) {
-            throw corruptedFreeListException(e);
-        }
-        catch (IgniteCheckedException | Error e) {
-            throw e;
-        }
-        catch (Throwable t) {
-            throw new CorruptedFreeListException("Failed to update data row", t, grpId);
-        }
+        return pageAddr;
     }
 
-    /** {@inheritDoc} */
-    @Override public <S, R> R updateDataRow(long link, PageHandler<S, R> pageHnd, S arg,
-        IoStatisticsHolder statHolder) throws IgniteCheckedException {
-        assert link != 0;
+    /**
+     * Updates locked fragment page of the row.
+     *
+     * @param pageId Page ID.
+     * @param page Page pointer.
+     * @param pageAddr Page address.
+     * @param iox Page IO
+     * @param fragment Partially written fragment state.
+     * @param itemId Item ID.
+     */
+    private void updateFragmentPage(
+        long pageId,
+        long page,
+        long pageAddr,
+        PageIO iox,
+        PartiallyWritten fragment,
+        int itemId
+    ) throws IgniteCheckedException {
+        AbstractDataPageIO<T> io = (AbstractDataPageIO<T>)iox;
 
-        try {
-            long pageId = PageIdUtils.pageId(link);
-            int itemId = PageIdUtils.itemId(link);
+        boolean walEnabled = wal != null && !wal.pageRecordsDisabled(grpId, pageId);
+        // Never need payload for in-memory. For persistence need payload if wal is enabled and need to compare
+        // page to mark it dirty if it's not dirty yet even if wal is disabled.
+        boolean needPayload = pageMem instanceof PageMemoryEx && (walEnabled || !pageMem.isDirty(grpId, pageId, page));
 
-            R updRes = write(pageId, pageHnd, arg, itemId, null, statHolder);
+        DataPageUpdateResult updateRes = io.updateRowFragment(pageMem, pageAddr, itemId, pageSize(),
+            fragment.row, fragment.written, needPayload);
 
-            assert updRes != null; // Can't fail here.
+        evictionTracker.touchPage(pageId);
 
-            return updRes;
+        if (updateRes != null) {
+            if (updateRes.modifiedPayload() != null && walEnabled && needWalDeltaRecord(pageId, page, null)) {
+                wal.log(new DataPageUpdateRecord(
+                    grpId,
+                    pageId,
+                    itemId,
+                    updateRes.modifiedPayload()));
+            }
+
+            fragment.modified = !needPayload || updateRes.modifiedPayload() != null;
+            fragment.nextLink = updateRes.nextLink();
+            fragment.written += updateRes.payloadSize();
         }
-        catch (AssertionError e) {
-            throw corruptedFreeListException(e);
-        }
-        catch (IgniteCheckedException | Error e) {
-            throw e;
-        }
-        catch (Throwable t) {
-            throw new CorruptedFreeListException("Failed to update data row", t, grpId);
+        else {
+            fragment.modified = true;
+            fragment.nextLink = 0L;
+            fragment.written = fragment.row.size();
         }
     }
 

@@ -33,17 +33,20 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import javax.cache.configuration.Factory;
 import org.apache.ignite.IgniteCheckedException;
+import org.apache.ignite.IgniteException;
 import org.apache.ignite.IgniteLogger;
 import org.apache.ignite.cache.query.BulkLoadContextCursor;
 import org.apache.ignite.cache.query.FieldsQueryCursor;
 import org.apache.ignite.cache.query.QueryCancelledException;
 import org.apache.ignite.cluster.ClusterNode;
+import org.apache.ignite.configuration.TransactionConfiguration;
+import org.apache.ignite.internal.IgniteInternalFuture;
 import org.apache.ignite.internal.IgniteInterruptedCheckedException;
 import org.apache.ignite.internal.IgniteVersionUtils;
 import org.apache.ignite.internal.ThinProtocolFeature;
 import org.apache.ignite.internal.binary.BinaryContext;
 import org.apache.ignite.internal.binary.BinaryTypeImpl;
-import org.apache.ignite.internal.binary.BinaryWriterExImpl;
+import org.apache.ignite.internal.binary.BinaryWriterEx;
 import org.apache.ignite.internal.jdbc.thin.JdbcThinPartitionAwarenessMappingGroup;
 import org.apache.ignite.internal.processors.affinity.AffinityAssignment;
 import org.apache.ignite.internal.processors.affinity.AffinityTopologyVersion;
@@ -53,23 +56,25 @@ import org.apache.ignite.internal.processors.cache.DynamicCacheDescriptor;
 import org.apache.ignite.internal.processors.cache.GridCacheContext;
 import org.apache.ignite.internal.processors.cache.QueryCursorImpl;
 import org.apache.ignite.internal.processors.cache.binary.CacheObjectBinaryProcessorImpl;
-import org.apache.ignite.internal.processors.cache.mvcc.MvccUtils;
 import org.apache.ignite.internal.processors.cache.query.IgniteQueryErrorCode;
+import org.apache.ignite.internal.processors.cache.query.QueryCursorEx;
 import org.apache.ignite.internal.processors.cache.query.SqlFieldsQueryEx;
+import org.apache.ignite.internal.processors.cache.transactions.IgniteInternalTx;
 import org.apache.ignite.internal.processors.odbc.ClientListenerProtocolVersion;
 import org.apache.ignite.internal.processors.odbc.ClientListenerRequest;
 import org.apache.ignite.internal.processors.odbc.ClientListenerRequestHandler;
 import org.apache.ignite.internal.processors.odbc.ClientListenerResponse;
 import org.apache.ignite.internal.processors.odbc.ClientListenerResponseSender;
+import org.apache.ignite.internal.processors.odbc.ClientTxSupport;
 import org.apache.ignite.internal.processors.odbc.SqlListenerUtils;
+import org.apache.ignite.internal.processors.odbc.SqlStateCode;
+import org.apache.ignite.internal.processors.platform.client.tx.ClientTxContext;
 import org.apache.ignite.internal.processors.query.GridQueryCancel;
 import org.apache.ignite.internal.processors.query.IgniteSQLException;
-import org.apache.ignite.internal.processors.query.NestedTxMode;
 import org.apache.ignite.internal.processors.query.QueryUtils;
 import org.apache.ignite.internal.processors.query.SqlClientContext;
 import org.apache.ignite.internal.sql.optimizer.affinity.PartitionResult;
 import org.apache.ignite.internal.util.GridSpinBusyLock;
-import org.apache.ignite.internal.util.future.GridFutureAdapter;
 import org.apache.ignite.internal.util.typedef.F;
 import org.apache.ignite.internal.util.typedef.X;
 import org.apache.ignite.internal.util.typedef.internal.S;
@@ -77,8 +82,11 @@ import org.apache.ignite.internal.util.typedef.internal.U;
 import org.apache.ignite.internal.util.worker.GridWorker;
 import org.apache.ignite.lang.IgniteBiTuple;
 import org.apache.ignite.marshaller.MarshallerContext;
+import org.apache.ignite.transactions.TransactionConcurrency;
+import org.apache.ignite.transactions.TransactionIsolation;
 import org.jetbrains.annotations.Nullable;
 
+import static org.apache.ignite.internal.processors.odbc.ClientListenerAbstractConnectionContext.NONE_TX;
 import static org.apache.ignite.internal.processors.odbc.jdbc.JdbcBulkLoadBatchRequest.CMD_CONTINUE;
 import static org.apache.ignite.internal.processors.odbc.jdbc.JdbcBulkLoadBatchRequest.CMD_FINISHED_EOF;
 import static org.apache.ignite.internal.processors.odbc.jdbc.JdbcBulkLoadBatchRequest.CMD_FINISHED_ERROR;
@@ -106,11 +114,14 @@ import static org.apache.ignite.internal.processors.odbc.jdbc.JdbcRequest.QRY_CL
 import static org.apache.ignite.internal.processors.odbc.jdbc.JdbcRequest.QRY_EXEC;
 import static org.apache.ignite.internal.processors.odbc.jdbc.JdbcRequest.QRY_FETCH;
 import static org.apache.ignite.internal.processors.odbc.jdbc.JdbcRequest.QRY_META;
+import static org.apache.ignite.internal.processors.odbc.jdbc.JdbcRequest.TX_END;
+import static org.apache.ignite.internal.processors.odbc.jdbc.JdbcRequest.TX_SAVEPOINT;
+import static org.apache.ignite.internal.processors.odbc.jdbc.JdbcRequest.TX_SET_PARAMS;
 
 /**
  * JDBC request handler.
  */
-public class JdbcRequestHandler implements ClientListenerRequestHandler {
+public class JdbcRequestHandler implements ClientListenerRequestHandler, ClientTxSupport {
     /** Jdbc query cancelled response. */
     private static final JdbcResponse JDBC_QUERY_CANCELLED_RESPONSE =
         new JdbcResponse(IgniteQueryErrorCode.QUERY_CANCELED, QueryCancelledException.ERR_MSG);
@@ -126,9 +137,6 @@ public class JdbcRequestHandler implements ClientListenerRequestHandler {
 
     /** Busy lock. */
     private final GridSpinBusyLock busyLock;
-
-    /** Worker. */
-    private final JdbcRequestHandlerWorker worker;
 
     /** Maximum allowed cursors. */
     private final int maxCursors;
@@ -151,9 +159,6 @@ public class JdbcRequestHandler implements ClientListenerRequestHandler {
     /** Automatic close of cursors. */
     private final boolean autoCloseCursors;
 
-    /** Nested transactions handling mode. */
-    private final NestedTxMode nestedTxMode;
-
     /** Protocol version. */
     private final ClientListenerProtocolVersion protocolVer;
 
@@ -173,10 +178,14 @@ public class JdbcRequestHandler implements ClientListenerRequestHandler {
      * @param collocated Collocated flag.
      * @param replicatedOnly Replicated only flag.
      * @param autoCloseCursors Flag to automatically close server cursors.
-     * @param lazy Lazy query execution flag.
+     * @param loc Local query flag.
      * @param skipReducerOnUpdate Skip reducer on update flag.
-     * @param dataPageScanEnabled Enable scan data page mode.
+     * @param qryEngine Name of SQL query engine to use.
      * @param updateBatchSize Size of internal batch for DML queries.
+     * @param concurrency Transaction concurrency.
+     * @param isolation Transaction isolation.
+     * @param timeout Transaction timeout.
+     * @param lb Transaction label.
      * @param protocolVer Protocol version.
      * @param connCtx Jdbc connection context.
      */
@@ -189,11 +198,14 @@ public class JdbcRequestHandler implements ClientListenerRequestHandler {
         boolean collocated,
         boolean replicatedOnly,
         boolean autoCloseCursors,
-        boolean lazy,
+        boolean loc,
         boolean skipReducerOnUpdate,
-        NestedTxMode nestedTxMode,
-        @Nullable Boolean dataPageScanEnabled,
+        @Nullable String qryEngine,
         @Nullable Integer updateBatchSize,
+        @Nullable TransactionConcurrency concurrency,
+        @Nullable TransactionIsolation isolation,
+        long timeout,
+        @Nullable String lb,
         ClientListenerProtocolVersion protocolVer,
         JdbcConnectionContext connCtx
     ) {
@@ -215,45 +227,31 @@ public class JdbcRequestHandler implements ClientListenerRequestHandler {
             enforceJoinOrder,
             collocated,
             replicatedOnly,
-            lazy,
+            loc,
             skipReducerOnUpdate,
-            dataPageScanEnabled,
-            updateBatchSize
+            updateBatchSize,
+            qryEngine,
+            concurrency,
+            isolation,
+            timeout,
+            lb
         );
 
         this.busyLock = busyLock;
         this.maxCursors = maxCursors;
         this.autoCloseCursors = autoCloseCursors;
-        this.nestedTxMode = nestedTxMode;
         this.protocolVer = protocolVer;
 
         log = connCtx.kernalContext().log(getClass());
-
-        // TODO IGNITE-9484 Do not create worker if there is a possibility to unbind TX from threads.
-        worker = new JdbcRequestHandlerWorker(connCtx.kernalContext().igniteInstanceName(), log, this,
-            connCtx.kernalContext());
     }
 
     /** {@inheritDoc} */
-    @Override public ClientListenerResponse handle(ClientListenerRequest req0) {
-        assert req0 != null;
+    @Override public ClientListenerResponse handle(ClientListenerRequest req) {
+        assert req != null;
 
-        assert req0 instanceof JdbcRequest;
+        assert req instanceof JdbcRequest;
 
-        JdbcRequest req = (JdbcRequest)req0;
-
-        if (!MvccUtils.mvccEnabled(connCtx.kernalContext()))
-            return doHandle(req);
-        else {
-            GridFutureAdapter<ClientListenerResponse> fut = worker.process(req);
-
-            try {
-                return fut.get();
-            }
-            catch (IgniteCheckedException e) {
-                return exceptionToResult(e);
-            }
-        }
+        return doHandle((JdbcRequest)req);
     }
 
     /** {@inheritDoc} */
@@ -282,14 +280,6 @@ public class JdbcRequestHandler implements ClientListenerRequestHandler {
     }
 
     /**
-     * Start worker, if it's present.
-     */
-    void start() {
-        if (worker != null)
-            worker.start();
-    }
-
-    /**
      * Actually handle the request.
      * @param req Request.
      * @return Request handling result.
@@ -298,6 +288,9 @@ public class JdbcRequestHandler implements ClientListenerRequestHandler {
         if (!busyLock.enterBusy())
             return new JdbcResponse(IgniteQueryErrorCode.UNKNOWN,
                 "Failed to handle JDBC request because node is stopping.");
+
+        if (req instanceof JdbcClientInfoAwareRequest)
+            cliCtx.applicationAttributes(((JdbcClientInfoAwareRequest)req).clientInfo());
 
         JdbcResponse resp;
         try {
@@ -378,13 +371,22 @@ public class JdbcRequestHandler implements ClientListenerRequestHandler {
                     resp = getBinaryType((JdbcBinaryTypeGetRequest)req);
                     break;
 
+                case TX_SET_PARAMS:
+                    resp = setTransactionParameters((JdbcSetTxParametersRequest)req);
+                    break;
+
+                case TX_END:
+                    resp = endTransaction((JdbcTxEndRequest)req);
+                    break;
+
+                case TX_SAVEPOINT:
+                    resp = savepoint((JdbcTxSavepointRequest)req);
+                    break;
+
                 default:
                     resp = new JdbcResponse(IgniteQueryErrorCode.UNSUPPORTED_OPERATION,
                         "Unsupported JDBC request [req=" + req + ']');
             }
-
-            if (resp != null)
-                resp.activeTransaction(connCtx.kernalContext().cache().context().tm().inUserTx());
 
             return resp;
         }
@@ -408,7 +410,7 @@ public class JdbcRequestHandler implements ClientListenerRequestHandler {
             }
         }
 
-       return null;
+        return null;
     }
 
     /**
@@ -428,7 +430,8 @@ public class JdbcRequestHandler implements ClientListenerRequestHandler {
             }
 
             sender.send(resp);
-        } catch (Exception e) {
+        }
+        catch (Exception e) {
             U.error(null, "Error processing file batch", e);
 
             sender.send(new JdbcResponse(IgniteQueryErrorCode.UNKNOWN, "Server error: " + e));
@@ -450,22 +453,22 @@ public class JdbcRequestHandler implements ClientListenerRequestHandler {
             return new JdbcResponse(IgniteQueryErrorCode.UNEXPECTED_OPERATION, "Unknown query ID: "
                 + req.cursorId() + ". Bulk load session may have been reclaimed due to timeout.");
 
-        JdbcBulkLoadProcessor processor = (JdbcBulkLoadProcessor)jdbcCursors.get(req.cursorId());
+        JdbcBulkLoadProcessor proc = (JdbcBulkLoadProcessor)jdbcCursors.get(req.cursorId());
 
-        if (!prepareQueryCancellationMeta(processor))
+        if (!prepareQueryCancellationMeta(proc))
             return JDBC_QUERY_CANCELLED_RESPONSE;
 
         boolean unregisterReq = false;
 
         try {
-            processor.processBatch(req);
+            proc.processBatch(req);
 
             switch (req.cmd()) {
                 case CMD_FINISHED_ERROR:
                 case CMD_FINISHED_EOF:
                     jdbcCursors.remove(req.cursorId());
 
-                    processor.close();
+                    proc.close();
 
                     unregisterReq = true;
 
@@ -478,12 +481,12 @@ public class JdbcRequestHandler implements ClientListenerRequestHandler {
                     throw new IllegalArgumentException();
             }
 
-            return resultToResonse(new JdbcQueryExecuteResult(req.cursorId(), processor.updateCnt(), null));
+            return resultToResonse(new JdbcQueryExecuteResult(req.cursorId(), proc.updateCnt(), null, NONE_TX));
         }
         catch (Exception e) {
             U.error(null, "Error processing file batch", e);
 
-            processor.onFail(e);
+            proc.onFail(e);
 
             if (X.cause(e, QueryCancelledException.class) != null)
                 return exceptionToResult(new QueryCancelledException());
@@ -491,7 +494,7 @@ public class JdbcRequestHandler implements ClientListenerRequestHandler {
                 return new JdbcResponse(IgniteQueryErrorCode.UNKNOWN, "Server error: " + e);
         }
         finally {
-            cleanupQueryCancellationMeta(unregisterReq, processor.requestId());
+            cleanupQueryCancellationMeta(unregisterReq, proc.requestId());
         }
     }
 
@@ -501,7 +504,7 @@ public class JdbcRequestHandler implements ClientListenerRequestHandler {
     }
 
     /** {@inheritDoc} */
-    @Override public void writeHandshake(BinaryWriterExImpl writer) {
+    @Override public void writeHandshake(BinaryWriterEx writer) {
         // Handshake OK.
         writer.writeBoolean(true);
 
@@ -518,8 +521,17 @@ public class JdbcRequestHandler implements ClientListenerRequestHandler {
             writer.writeUuid(connCtx.kernalContext().localNodeId());
 
         // Write all features supported by the node.
-        if (protocolVer.compareTo(VER_2_9_0) >= 0)
-            writer.writeByteArray(ThinProtocolFeature.featuresAsBytes(connCtx.protocolContext().features()));
+        if (protocolVer.compareTo(VER_2_9_0) >= 0) {
+            JdbcProtocolContext ctx = connCtx.protocolContext();
+
+            writer.writeByteArray(ThinProtocolFeature.featuresAsBytes(ctx.features()));
+
+            if (ctx.isFeatureSupported(JdbcThinFeature.TX_AWARE_QUERIES)) {
+                writer.writeIntArray(TransactionConfiguration.TX_AWARE_QUERIES_SUPPORTED_MODES.stream()
+                    .mapToInt(TransactionIsolation::ordinal)
+                    .toArray());
+            }
+        }
     }
 
     /**
@@ -527,17 +539,6 @@ public class JdbcRequestHandler implements ClientListenerRequestHandler {
      * or due to {@code IOException} during network operations.
      */
     public void onDisconnect() {
-        if (worker != null) {
-            worker.cancel();
-
-            try {
-                worker.join();
-            }
-            catch (InterruptedException e) {
-                // No-op.
-            }
-        }
-
         for (JdbcCursor cursor : jdbcCursors.values())
             U.close(cursor, log);
 
@@ -556,7 +557,6 @@ public class JdbcRequestHandler implements ClientListenerRequestHandler {
      * @param req Execute query request.
      * @return Response.
      */
-    @SuppressWarnings("unchecked")
     private JdbcResponse executeQuery(JdbcQueryExecuteRequest req) {
         GridQueryCancel cancel = null;
 
@@ -633,28 +633,31 @@ public class JdbcRequestHandler implements ClientListenerRequestHandler {
 
             qry.setSchema(schemaName);
 
-            List<FieldsQueryCursor<List<?>>> results = connCtx.kernalContext().query().querySqlFields(null, qry,
-                cliCtx, true, protocolVer.compareTo(VER_2_3_0) < 0, cancel);
+            int txId = txId(req.txId());
+
+            List<FieldsQueryCursor<List<?>>> results = txEnabledForConnection()
+                ? invokeInTransaction(txId, req.autoCommit(), qry, cancel)
+                : querySqlFields(qry, cancel);
 
             FieldsQueryCursor<List<?>> fieldsCur = results.get(0);
 
             if (fieldsCur instanceof BulkLoadContextCursor) {
                 BulkLoadContextCursor blCur = (BulkLoadContextCursor)fieldsCur;
 
-                BulkLoadProcessor blProcessor = blCur.bulkLoadProcessor();
+                BulkLoadProcessor blProc = blCur.bulkLoadProcessor();
                 BulkLoadAckClientParameters clientParams = blCur.clientParams();
 
-                JdbcBulkLoadProcessor processor = new JdbcBulkLoadProcessor(blProcessor, req.requestId());
+                JdbcBulkLoadProcessor proc = new JdbcBulkLoadProcessor(blProc, req.requestId());
 
-                jdbcCursors.put(processor.cursorId(), processor);
+                jdbcCursors.put(proc.cursorId(), proc);
 
                 // responses for the same query on the client side
-                return resultToResonse(new JdbcBulkLoadAckResult(processor.cursorId(), clientParams));
+                return resultToResonse(new JdbcBulkLoadAckResult(proc.cursorId(), clientParams));
             }
 
             if (results.size() == 1) {
                 JdbcQueryCursor cur = new JdbcQueryCursor(req.pageSize(), req.maxRows(),
-                    (QueryCursorImpl)fieldsCur, req.requestId());
+                    (QueryCursorEx<List<?>>)fieldsCur, req.requestId());
 
                 jdbcCursors.put(cur.cursorId(), cur);
 
@@ -662,13 +665,20 @@ public class JdbcRequestHandler implements ClientListenerRequestHandler {
 
                 JdbcQueryExecuteResult res;
 
-                PartitionResult partRes = ((QueryCursorImpl<List<?>>)fieldsCur).partitionResult();
+                PartitionResult partRes = null;
 
-                if (cur.isQuery())
-                    res = new JdbcQueryExecuteResult(cur.cursorId(), cur.fetchRows(), !cur.hasNext(),
-                        isClientPartitionAwarenessApplicable(req.partitionResponseRequest(), partRes) ?
-                            partRes :
-                            null);
+                if (fieldsCur instanceof QueryCursorImpl)
+                    partRes = ((QueryCursorImpl<List<?>>)fieldsCur).partitionResult();
+
+                if (cur.isQuery()) {
+                    res = new JdbcQueryExecuteResult(
+                        cur.cursorId(),
+                        cur.fetchRows(),
+                        !cur.hasNext(),
+                        isClientPartitionAwarenessApplicable(req.partitionResponseRequest(), partRes) ? partRes : null,
+                        txId
+                    );
+                }
                 else {
                     List<List<Object>> items = cur.fetchRows();
 
@@ -677,10 +687,12 @@ public class JdbcRequestHandler implements ClientListenerRequestHandler {
                         "Invalid result set for not-SELECT query. [qry=" + sql +
                             ", res=" + S.toString(List.class, items) + ']';
 
-                    res = new JdbcQueryExecuteResult(cur.cursorId(), (Long)items.get(0).get(0),
-                        isClientPartitionAwarenessApplicable(req.partitionResponseRequest(), partRes) ?
-                            partRes :
-                            null);
+                    res = new JdbcQueryExecuteResult(
+                        cur.cursorId(),
+                        (Long)items.get(0).get(0),
+                        isClientPartitionAwarenessApplicable(req.partitionResponseRequest(), partRes) ? partRes : null,
+                        txId
+                    );
                 }
 
                 if (res.last() && (!res.isQuery() || autoCloseCursors)) {
@@ -699,7 +711,7 @@ public class JdbcRequestHandler implements ClientListenerRequestHandler {
                 boolean last = true;
 
                 for (FieldsQueryCursor<List<?>> c : results) {
-                    QueryCursorImpl qryCur = (QueryCursorImpl)c;
+                    QueryCursorEx<List<?>> qryCur = (QueryCursorEx<List<?>>)c;
 
                     JdbcResultInfo jdbcRes;
 
@@ -723,7 +735,7 @@ public class JdbcRequestHandler implements ClientListenerRequestHandler {
                     jdbcResults.add(jdbcRes);
                 }
 
-                return resultToResonse(new JdbcQueryExecuteMultipleStatementsResult(jdbcResults, items, last));
+                return resultToResonse(new JdbcQueryExecuteMultipleStatementsResult(jdbcResults, items, last, txId));
             }
         }
         catch (Exception e) {
@@ -732,16 +744,109 @@ public class JdbcRequestHandler implements ClientListenerRequestHandler {
 
             unregisterReq = true;
 
-            U.error(log, "Failed to execute SQL query [reqId=" + req.requestId() + ", req=" + req + ']', e);
+            if (X.cause(e, QueryCancelledException.class) != null) {
+                if (log.isDebugEnabled()) {
+                    log.debug("Failed to execute SQL query " +
+                        "[reqId=" + req.requestId() +
+                        ", req=" + req +
+                        "]. Error:" + X.getFullStackTrace(e));
+                }
 
-            if (X.cause(e, QueryCancelledException.class) != null)
                 return exceptionToResult(new QueryCancelledException());
-            else
+            }
+            else if (X.cause(e, IgniteSQLException.class) != null) {
+                IgniteSQLException e0 = X.cause(e, IgniteSQLException.class);
+
+                if (isNeedToNodeLog(e0))
+                    U.warn(log, "Failed to execute SQL query [reqId=" + req.requestId() + ", req=" + req + ']', e);
+
+                return exceptionToResult(e0);
+            }
+            else {
+                U.warn(log, "Failed to execute SQL query [reqId=" + req.requestId() + ", req=" + req + ']', e);
+
                 return exceptionToResult(e);
+            }
         }
         finally {
             cleanupQueryCancellationMeta(unregisterReq, req.requestId());
         }
+    }
+
+    /**
+     * Invokes {@code qry} inside a transaction with id equals to {@code txId}.
+     */
+    private List<FieldsQueryCursor<List<?>>> invokeInTransaction(
+        int txId,
+        boolean autoCommit,
+        SqlFieldsQueryEx qry,
+        GridQueryCancel cancel
+    ) throws IgniteCheckedException {
+        ClientTxContext txCtx = connCtx.txContext(txId);
+
+        if (txCtx == null)
+            throw new IgniteException("Transaction not found [txId=" + txId + ']');
+
+        boolean err = false;
+
+        try {
+            txCtx.acquire(true);
+
+            return querySqlFields(qry, cancel);
+        }
+        catch (Exception e) {
+            err = true;
+
+            throw e;
+        }
+        finally {
+            try {
+                txCtx.release(true);
+            }
+            catch (Exception e) {
+                log.warning("Failed to release client transaction context", e);
+            }
+
+            if (autoCommit)
+                endTransaction(qry.getTimeout(), txId, !err);
+        }
+    }
+
+    /** @return {@code True} if transaction enabled fro connection, {@code false} otherwise. */
+    private boolean txEnabledForConnection() {
+        return connCtx.protocolContext().isFeatureSupported(JdbcThinFeature.TX_AWARE_QUERIES)
+            && cliCtx.isolation() != null;
+    }
+
+    /** */
+    private int txId(int txId) {
+        if (txId != NONE_TX || !txEnabledForConnection())
+            return txId;
+
+        return startClientTransaction(
+            connCtx,
+            cliCtx.concurrency(),
+            cliCtx.isolation(),
+            cliCtx.transactionTimeout(),
+            cliCtx.transactionLabel(),
+            cliCtx.applicationAttributes()
+        );
+    }
+
+    /** */
+    private void endTransaction(int timeout, int txId, boolean committed) throws IgniteCheckedException {
+        IgniteInternalFuture<IgniteInternalTx> endTxFut = endTxAsync(connCtx, txId, committed);
+
+        if (timeout != -1)
+            endTxFut.get(timeout);
+        else
+            endTxFut.get();
+    }
+
+    /** */
+    private List<FieldsQueryCursor<List<?>>> querySqlFields(SqlFieldsQueryEx qry, GridQueryCancel cancel) {
+        return connCtx.kernalContext().query().querySqlFields(null, qry,
+            cliCtx, true, protocolVer.compareTo(VER_2_3_0) < 0, cancel);
     }
 
     /**
@@ -989,8 +1094,7 @@ public class JdbcRequestHandler implements ClientListenerRequestHandler {
         qry.setEnforceJoinOrder(cliCtx.isEnforceJoinOrder());
         qry.setCollocated(cliCtx.isCollocated());
         qry.setReplicatedOnly(cliCtx.isReplicatedOnly());
-        qry.setLazy(cliCtx.isLazy());
-        qry.setNestedTxMode(nestedTxMode);
+        qry.setLocal(cliCtx.isLocal());
         qry.setSchema(schemaName);
         qry.setQueryInitiatorId(connCtx.clientDescriptor());
 
@@ -1033,7 +1137,7 @@ public class JdbcRequestHandler implements ClientListenerRequestHandler {
                 if (cur instanceof BulkLoadContextCursor)
                     throw new IgniteSQLException("COPY command cannot be executed in batch mode.");
 
-                assert !((QueryCursorImpl)cur).isQuery();
+                assert !((QueryCursorEx)cur).isQuery();
 
                 Iterator<List<?>> it = cur.iterator();
 
@@ -1260,8 +1364,7 @@ public class JdbcRequestHandler implements ClientListenerRequestHandler {
         setupQuery(qry, schemaName);
 
         try {
-            List<JdbcParameterMeta> meta = connCtx.kernalContext().query().getIndexing().
-                parameterMetaData(schemaName, qry);
+            List<JdbcParameterMeta> meta = connCtx.kernalContext().query().parameterMetaData(qry, cliCtx);
 
             JdbcMetaParamsResult res = new JdbcMetaParamsResult(meta);
 
@@ -1311,6 +1414,121 @@ public class JdbcRequestHandler implements ClientListenerRequestHandler {
     }
 
     /**
+     * Sets transaction parameters for connection.
+     *
+     * @param req Request
+     * @return resulting {@link JdbcResponse}.
+     */
+    private JdbcResponse setTransactionParameters(JdbcSetTxParametersRequest req) {
+        cliCtx.txParameters(
+            req.concurrency(),
+            req.isolation(),
+            req.timeout(),
+            req.label()
+        );
+
+        return resultToResonse(null);
+    }
+
+    /**
+     * End transaction.
+     *
+     * @param req Request
+     * @return resulting {@link JdbcResponse}.
+     */
+    private JdbcResponse endTransaction(JdbcTxEndRequest req) {
+        try {
+            endTxAsync(connCtx, req.txId(), req.committed()).get();
+
+            return resultToResonse(new JdbcTxEndResult(req.requestId()));
+        }
+        catch (IgniteCheckedException e) {
+            U.error(log, "Failed to end transaction [reqId=" + req.requestId() + ", req=" + req + ']', e);
+
+            return exceptionToResult(e);
+        }
+    }
+
+    /**
+     * Execute transaction savepoint operation.
+     *
+     * @param req Request.
+     * @return Resulting {@link JdbcResponse}.
+     */
+    private JdbcResponse savepoint(JdbcTxSavepointRequest req) {
+        int txId = req.txId();
+        boolean txStarted = false;
+
+        try {
+            if (txId == NONE_TX) {
+                if (req.operation() != JdbcTxSavepointRequest.SAVEPOINT)
+                    throw transactionNotFoundException();
+
+                txId = startClientTransaction(
+                    connCtx,
+                    cliCtx.concurrency(),
+                    cliCtx.isolation(),
+                    cliCtx.transactionTimeout(),
+                    cliCtx.transactionLabel(),
+                    cliCtx.applicationAttributes()
+                );
+
+                txStarted = true;
+            }
+
+            ClientTxContext txCtx = connCtx.txContext(txId);
+
+            if (txCtx == null)
+                throw transactionNotFoundException();
+
+            txCtx.acquire(true);
+
+            try {
+                switch (req.operation()) {
+                    case JdbcTxSavepointRequest.SAVEPOINT:
+                        txCtx.tx().savepoint(req.name(), false);
+
+                        break;
+
+                    case JdbcTxSavepointRequest.ROLLBACK_TO_SAVEPOINT:
+                        txCtx.tx().rollbackToSavepoint(req.name());
+
+                        break;
+
+                    case JdbcTxSavepointRequest.RELEASE_SAVEPOINT:
+                        txCtx.tx().releaseSavepoint(req.name());
+
+                        break;
+
+                    default:
+                        throw new IgniteSQLException("Unsupported savepoint operation: " + req.operation(),
+                            IgniteQueryErrorCode.UNSUPPORTED_OPERATION);
+                }
+            }
+            finally {
+                txCtx.release(true);
+            }
+
+            return resultToResonse(new JdbcTxSavepointResult(req.requestId(), txId));
+        }
+        catch (Exception e) {
+            if (txStarted) {
+                try {
+                    endTxAsync(connCtx, txId, false).get();
+                }
+                catch (Exception e0) {
+                    e.addSuppressed(e0);
+                }
+            }
+
+            U.error(log, "Failed to execute transaction savepoint operation [reqId=" + req.requestId() +
+                ", req=" + req + ']', e);
+
+            return exceptionToResult(e);
+        }
+    }
+
+    /**
      * Create {@link JdbcResponse} bearing appropriate Ignite specific result code if possible
      *     from given {@link Exception}.
      *
@@ -1319,6 +1537,21 @@ public class JdbcRequestHandler implements ClientListenerRequestHandler {
      */
     private JdbcResponse exceptionToResult(Throwable e) {
         return new JdbcResponse(SqlListenerUtils.exceptionToSqlErrorCode(e), e.getMessage());
+    }
+
+    /** {@inheritDoc} */
+    @Override public RuntimeException startTxException(Exception cause) {
+        return cause instanceof RuntimeException ? (RuntimeException)cause : new IgniteException(cause);
+    }
+
+    /** {@inheritDoc} */
+    @Override public RuntimeException transactionNotFoundException() {
+        return new IgniteSQLException("Transaction not found", IgniteQueryErrorCode.QUERY_CANCELED);
+    }
+
+    /** {@inheritDoc} */
+    @Override public RuntimeException endTxException(IgniteCheckedException cause) {
+        return new IgniteSQLException(cause.getMessage(), IgniteQueryErrorCode.QUERY_CANCELED, cause);
     }
 
     /**
@@ -1592,5 +1825,15 @@ public class JdbcRequestHandler implements ClientListenerRequestHandler {
     /** {@inheritDoc} */
     @Override public ClientListenerProtocolVersion protocolVersion() {
         return protocolVer;
+    }
+
+    /**
+     * Checks SQL error to print into node log.
+     *
+     * @param e Exception to handle.
+     * @return {@code true} is the exception should be printed into node log. Otherwise, returns {@code false}.
+     */
+    private static boolean isNeedToNodeLog(IgniteSQLException e) {
+        return SqlStateCode.INTERNAL_ERROR.equals(e.sqlState());
     }
 }

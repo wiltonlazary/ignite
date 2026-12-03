@@ -17,93 +17,96 @@
 
 package org.apache.ignite.internal.processors.cache.persistence.snapshot;
 
-import java.io.Serializable;
 import java.util.Collection;
 import java.util.Set;
 import java.util.UUID;
+import org.apache.ignite.internal.Order;
 import org.apache.ignite.internal.util.distributed.DistributedProcess;
-import org.apache.ignite.internal.util.distributed.DistributedProcess.DistributedProcessType;
-import org.apache.ignite.internal.util.tostring.GridToStringInclude;
 import org.apache.ignite.internal.util.typedef.internal.S;
+import org.apache.ignite.plugin.extensions.communication.MessageFactory;
 import org.jetbrains.annotations.Nullable;
 
 /**
- * Snapshot operation start request for {@link DistributedProcess} initiate message.
+ * Snapshot operation end request for {@link DistributedProcess.DistributedProcessType#START_SNAPSHOT} initiate message.
  */
-public class SnapshotOperationRequest implements Serializable {
-    /** Serial version uid. */
-    private static final long serialVersionUID = 0L;
-
-    /** Request ID. */
-    private final UUID reqId;
-
-    /** Snapshot name. */
-    private final String snpName;
-
-    /** Baseline node IDs that must be alive to complete the operation. */
-    @GridToStringInclude
-    private final Set<UUID> nodes;
-
-    /** List of cache group names. */
-    @GridToStringInclude
-    private final Collection<String> grps;
-
+public class SnapshotOperationRequest extends AbstractSnapshotOperationRequest {
     /** Operational node ID. */
-    private final UUID opNodeId;
+    @Order(0)
+    UUID opNodeId;
 
-    /** Exception occurred during snapshot operation processing. */
-    private volatile Throwable err;
+    /** If {@code true} then incremental snapshot requested. */
+    @Order(1)
+    boolean incremental;
 
-    /** Flag indicating that the {@link DistributedProcessType#START_SNAPSHOT} phase has completed. */
-    private transient volatile boolean startStageEnded;
+    /** Index of incremental snapshot. */
+    @Order(2)
+    int incIdx;
+
+    /** If {@code true} snapshot only primary copies of partitions. */
+    @Order(3)
+    boolean onlyPrimary;
+
+    /** If {@code true} then create dump. */
+    @Order(4)
+    boolean dump;
+
+    /** If {@code true} then compress partition files. */
+    @Order(5)
+    boolean compress;
+
+    /** If {@code true} then content of dump encrypted. */
+    @Order(6)
+    boolean encrypt;
+
+    /** If {@code true} then only cache config and metadata included in snapshot. */
+    @Order(7)
+    boolean configOnly;
+
+    /** Default constructor for {@link MessageFactory}. */
+    public SnapshotOperationRequest() {
+        // No-op.
+    }
 
     /**
      * @param reqId Request ID.
      * @param opNodeId Operational node ID.
      * @param snpName Snapshot name.
+     * @param snpPath Snapshot directory path.
      * @param grps List of cache group names.
      * @param nodes Baseline node IDs that must be alive to complete the operation.
+     * @param incremental {@code True} if incremental snapshot requested.
+     * @param incIdx Incremental snapshot index.
+     * @param onlyPrimary If {@code true} snapshot only primary copies of partitions.
+     * @param dump If {@code true} then create dump.
+     * @param compress If {@code true} then compress partition files.
+     * @param encrypt If {@code true} then content of dump encrypted.
+     * @param configOnly If {@code true} then only cache config and metadata included in snapshot.
      */
     public SnapshotOperationRequest(
         UUID reqId,
         UUID opNodeId,
         String snpName,
+        String snpPath,
         @Nullable Collection<String> grps,
-        Set<UUID> nodes
+        Set<UUID> nodes,
+        boolean incremental,
+        int incIdx,
+        boolean onlyPrimary,
+        boolean dump,
+        boolean compress,
+        boolean encrypt,
+        boolean configOnly
     ) {
-        this.reqId = reqId;
+        super(reqId, snpName, snpPath, grps, nodes);
+
         this.opNodeId = opNodeId;
-        this.snpName = snpName;
-        this.grps = grps;
-        this.nodes = nodes;
-    }
-
-    /**
-     * @return Request ID.
-     */
-    public UUID requestId() {
-        return reqId;
-    }
-
-    /**
-     * @return Snapshot name.
-     */
-    public String snapshotName() {
-        return snpName;
-    }
-
-    /**
-     * @return List of cache group names.
-     */
-    public @Nullable Collection<String> groups() {
-        return grps;
-    }
-
-    /**
-     * @return Baseline node IDs that must be alive to complete the operation.
-     */
-    public Set<UUID> nodes() {
-        return nodes;
+        this.incremental = incremental;
+        this.incIdx = incIdx;
+        this.onlyPrimary = onlyPrimary;
+        this.dump = dump;
+        this.compress = compress;
+        this.encrypt = encrypt;
+        this.configOnly = configOnly;
     }
 
     /**
@@ -113,36 +116,44 @@ public class SnapshotOperationRequest implements Serializable {
         return opNodeId;
     }
 
-    /**
-     * @return Exception occurred during snapshot operation processing.
-     */
-    public Throwable error() {
-        return err;
+    /** @return {@code True} if incremental snapshot requested. */
+    public boolean incremental() {
+        return incremental;
     }
 
-    /**
-     * @param err Exception occurred during snapshot operation processing.
-     */
-    public void error(Throwable err) {
-        this.err = err;
+    /** @return Incremental index. */
+    public int incrementIndex() {
+        return incIdx;
     }
 
-    /**
-     * @return Flag indicating that the {@link DistributedProcessType#START_SNAPSHOT} phase has completed.
-     */
-    protected boolean startStageEnded() {
-        return startStageEnded;
+    /** @return If {@code true} snapshot only primary copies of partitions. */
+    public boolean onlyPrimary() {
+        return onlyPrimary;
     }
 
-    /**
-     * @param startStageEnded Flag indicating that the {@link DistributedProcessType#START_SNAPSHOT} phase has completed.
-     */
-    protected void startStageEnded(boolean startStageEnded) {
-        this.startStageEnded = startStageEnded;
+    /** @return If {@code true} then create dump. */
+    public boolean dump() {
+        return dump;
     }
+
+    /** @return If {@code true} then compress partition files. */
+    public boolean compress() {
+        return compress;
+    }
+
+    /** @return If {@code true} then content of dump encrypted. */
+    public boolean encrypt() {
+        return encrypt;
+    }
+
+    /** @return If {@code true} then only cache config and metadata included in snapshot. */
+    public boolean configOnly() {
+        return configOnly;
+    }
+
 
     /** {@inheritDoc} */
     @Override public String toString() {
-        return S.toString(SnapshotOperationRequest.class, this);
+        return S.toString(SnapshotOperationRequest.class, this, super.toString());
     }
 }

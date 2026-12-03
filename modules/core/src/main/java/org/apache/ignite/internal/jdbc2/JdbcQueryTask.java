@@ -25,7 +25,6 @@ import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
-import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import org.apache.ignite.Ignite;
@@ -37,13 +36,15 @@ import org.apache.ignite.cache.query.FieldsQueryCursor;
 import org.apache.ignite.cache.query.QueryCursor;
 import org.apache.ignite.cache.query.SqlFieldsQuery;
 import org.apache.ignite.internal.IgniteKernal;
-import org.apache.ignite.internal.processors.cache.QueryCursorImpl;
+import org.apache.ignite.internal.processors.cache.query.QueryCursorEx;
 import org.apache.ignite.internal.processors.cache.query.SqlFieldsQueryEx;
 import org.apache.ignite.internal.processors.query.GridQueryFieldMetadata;
 import org.apache.ignite.internal.util.typedef.CAX;
 import org.apache.ignite.internal.util.typedef.internal.U;
 import org.apache.ignite.lang.IgniteCallable;
 import org.apache.ignite.resources.IgniteInstanceResource;
+
+import static org.apache.ignite.internal.thread.pool.IgniteScheduledThreadPoolExecutor.newSingleThreadScheduledExecutor;
 
 /**
  * Task for SQL queries execution through {@link IgniteJdbcDriver}.
@@ -61,7 +62,7 @@ class JdbcQueryTask implements IgniteCallable<JdbcQueryTaskResult> {
         IgniteSystemProperties.IGNITE_JDBC_DRIVER_CURSOR_REMOVE_DELAY, 600000);
 
     /** Scheduler. */
-    private static final ScheduledExecutorService SCHEDULER = Executors.newScheduledThreadPool(1);
+    private static final ScheduledExecutorService SCHEDULER = newSingleThreadScheduledExecutor("jdbc-cursor-close-worker", null);
 
     /** Open cursors. */
     private static final ConcurrentMap<UUID, Cursor> CURSORS = new ConcurrentHashMap<>();
@@ -150,7 +151,7 @@ class JdbcQueryTask implements IgniteCallable<JdbcQueryTaskResult> {
             boolean start = ignite.configuration().isClientMode();
 
             if (cache == null && cacheName == null)
-                cache = ((IgniteKernal)ignite).context().cache().getOrStartPublicCache(start, !loc && locQry);
+                cache = ((IgniteKernal)ignite).context().cache().getOrStartPublicCache(start);
 
             if (cache == null) {
                 if (cacheName == null)
@@ -167,7 +168,6 @@ class JdbcQueryTask implements IgniteCallable<JdbcQueryTaskResult> {
             qry.setCollocated(collocatedQry);
             qry.setDistributedJoins(distributedJoins);
             qry.setEnforceJoinOrder(enforceJoinOrder());
-            qry.setLazy(lazy());
             qry.setSchema(schemaName);
 
             FieldsQueryCursor<List<?>> fldQryCursor = cache.withKeepBinary().query(qry);
@@ -178,7 +178,7 @@ class JdbcQueryTask implements IgniteCallable<JdbcQueryTaskResult> {
                 throw new SQLException("COPY command is currently supported only in thin JDBC driver.");
             }
 
-            QueryCursorImpl<List<?>> qryCursor = (QueryCursorImpl<List<?>>)fldQryCursor;
+            QueryCursorEx<List<?>> qryCursor = (QueryCursorEx<List<?>>)fldQryCursor;
 
             if (isQry == null)
                 isQry = qryCursor.isQuery();
@@ -234,13 +234,6 @@ class JdbcQueryTask implements IgniteCallable<JdbcQueryTaskResult> {
      * @return Enforce join order flag (SQL hit).
      */
     protected boolean enforceJoinOrder() {
-        return false;
-    }
-
-    /**
-     * @return Lazy query execution flag (SQL hit).
-     */
-    protected boolean lazy() {
         return false;
     }
 
@@ -369,8 +362,8 @@ class JdbcQueryTask implements IgniteCallable<JdbcQueryTaskResult> {
         /**
          * @return Cursor.
          */
-        public QueryCursorImpl<List<?>> queryCursor() {
-            return (QueryCursorImpl<List<?>>)cursor;
+        public QueryCursorEx<List<?>> queryCursor() {
+            return (QueryCursorEx<List<?>>)cursor;
         }
     }
 }

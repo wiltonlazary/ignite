@@ -27,15 +27,13 @@ import java.util.Enumeration;
 import java.util.HashMap;
 import java.util.LinkedList;
 import java.util.Map;
-import javax.servlet.ServletContext;
-import javax.servlet.http.HttpSession;
-import javax.servlet.http.HttpSessionContext;
+import jakarta.servlet.ServletContext;
+import jakarta.servlet.http.HttpSession;
 import org.apache.ignite.internal.util.tostring.GridToStringExclude;
 import org.apache.ignite.internal.util.tostring.GridToStringInclude;
 import org.apache.ignite.internal.util.typedef.T2;
 import org.apache.ignite.internal.util.typedef.internal.S;
 import org.apache.ignite.internal.util.typedef.internal.U;
-import org.jetbrains.annotations.Nullable;
 
 /**
  * Session implementation.
@@ -47,17 +45,6 @@ class WebSession implements HttpSession, Externalizable {
 
     /** Flag indicating if the session is valid. */
     private transient volatile boolean isValid = true;
-
-    /** Empty session context. */
-    private static final HttpSessionContext EMPTY_SES_CTX = new HttpSessionContext() {
-        @Nullable @Override public HttpSession getSession(String id) {
-            return null;
-        }
-
-        @Override public Enumeration<String> getIds() {
-            return Collections.enumeration(Collections.<String>emptyList());
-        }
-    };
 
     /** Session ID. */
     private String id;
@@ -249,24 +236,11 @@ class WebSession implements HttpSession, Externalizable {
     }
 
     /** {@inheritDoc} */
-    @Override public Object getValue(String name) {
-        return getAttribute(name);
-    }
-
-    /** {@inheritDoc} */
     @Override public Enumeration<String> getAttributeNames() {
         if (!isValid)
             throw new IllegalStateException("Call on invalidated session!");
 
         return Collections.enumeration(attrs.keySet());
-    }
-
-    /** {@inheritDoc} */
-    @Override public String[] getValueNames() {
-        if (!isValid)
-            throw new IllegalStateException("Call on invalidated session!");
-
-        return attrs.keySet().toArray(new String[attrs.size()]);
     }
 
     /** {@inheritDoc} */
@@ -281,11 +255,6 @@ class WebSession implements HttpSession, Externalizable {
     }
 
     /** {@inheritDoc} */
-    @Override public void putValue(String name, Object val) {
-        setAttribute(name, val);
-    }
-
-    /** {@inheritDoc} */
     @Override public void removeAttribute(String name) {
         if (!isValid)
             throw new IllegalStateException("Call on invalidated session!");
@@ -294,11 +263,6 @@ class WebSession implements HttpSession, Externalizable {
 
         if (updates != null)
             updates.add(new T2<>(name, null));
-    }
-
-    /** {@inheritDoc} */
-    @Override public void removeValue(String name) {
-        removeAttribute(name);
     }
 
     /** {@inheritDoc} */
@@ -323,11 +287,6 @@ class WebSession implements HttpSession, Externalizable {
             throw new IllegalStateException("Call on invalidated session!");
 
         return isNew;
-    }
-
-    /** {@inheritDoc} */
-    @Override public HttpSessionContext getSessionContext() {
-        return EMPTY_SES_CTX;
     }
 
     /** {@inheritDoc} */

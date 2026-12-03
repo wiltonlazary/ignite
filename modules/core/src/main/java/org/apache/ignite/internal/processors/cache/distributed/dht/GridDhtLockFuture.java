@@ -34,9 +34,9 @@ import org.apache.ignite.IgniteLogger;
 import org.apache.ignite.cluster.ClusterNode;
 import org.apache.ignite.internal.IgniteInternalFuture;
 import org.apache.ignite.internal.NodeStoppingException;
+import org.apache.ignite.internal.binary.BinaryUtils;
 import org.apache.ignite.internal.cluster.ClusterTopologyCheckedException;
 import org.apache.ignite.internal.processors.affinity.AffinityTopologyVersion;
-import org.apache.ignite.internal.processors.cache.CacheEntryPredicate;
 import org.apache.ignite.internal.processors.cache.CacheLockCandidates;
 import org.apache.ignite.internal.processors.cache.CacheObject;
 import org.apache.ignite.internal.processors.cache.GridCacheAdapter;
@@ -45,6 +45,7 @@ import org.apache.ignite.internal.processors.cache.GridCacheContext;
 import org.apache.ignite.internal.processors.cache.GridCacheEntryEx;
 import org.apache.ignite.internal.processors.cache.GridCacheEntryInfo;
 import org.apache.ignite.internal.processors.cache.GridCacheEntryRemovedException;
+import org.apache.ignite.internal.processors.cache.GridCacheMapEntry;
 import org.apache.ignite.internal.processors.cache.GridCacheMvccCandidate;
 import org.apache.ignite.internal.processors.cache.GridCacheOperation;
 import org.apache.ignite.internal.processors.cache.GridCacheVersionedFuture;
@@ -55,27 +56,20 @@ import org.apache.ignite.internal.processors.cache.distributed.GridDistributedLo
 import org.apache.ignite.internal.processors.cache.distributed.dht.colocated.GridDhtColocatedLockFuture;
 import org.apache.ignite.internal.processors.cache.distributed.dht.topology.GridDhtInvalidPartitionException;
 import org.apache.ignite.internal.processors.cache.distributed.near.GridNearCacheAdapter;
-import org.apache.ignite.internal.processors.cache.mvcc.MvccUpdateVersionAware;
-import org.apache.ignite.internal.processors.cache.mvcc.MvccVersionAware;
-import org.apache.ignite.internal.processors.cache.mvcc.txlog.TxState;
 import org.apache.ignite.internal.processors.cache.transactions.IgniteInternalTx;
 import org.apache.ignite.internal.processors.cache.transactions.IgniteTxEntry;
-import org.apache.ignite.internal.processors.cache.transactions.IgniteTxKey;
 import org.apache.ignite.internal.processors.cache.version.GridCacheVersion;
 import org.apache.ignite.internal.processors.dr.GridDrType;
 import org.apache.ignite.internal.processors.timeout.GridTimeoutObjectAdapter;
-import org.apache.ignite.internal.processors.tracing.MTC;
-import org.apache.ignite.internal.processors.tracing.Span;
 import org.apache.ignite.internal.util.future.GridFutureAdapter;
+import org.apache.ignite.internal.util.lang.ClusterNodeFunc;
 import org.apache.ignite.internal.util.tostring.GridToStringExclude;
 import org.apache.ignite.internal.util.tostring.GridToStringInclude;
 import org.apache.ignite.internal.util.typedef.C1;
-import org.apache.ignite.internal.util.typedef.CI2;
 import org.apache.ignite.internal.util.typedef.F;
 import org.apache.ignite.internal.util.typedef.internal.CU;
 import org.apache.ignite.internal.util.typedef.internal.S;
 import org.apache.ignite.internal.util.typedef.internal.U;
-import org.apache.ignite.lang.IgniteInClosure;
 import org.apache.ignite.lang.IgniteUuid;
 import org.apache.ignite.transactions.TransactionIsolation;
 import org.jetbrains.annotations.NotNull;
@@ -84,19 +78,14 @@ import org.jetbrains.annotations.Nullable;
 import static org.apache.ignite.events.EventType.EVT_CACHE_REBALANCE_OBJECT_LOADED;
 import static org.apache.ignite.internal.processors.dr.GridDrType.DR_NONE;
 import static org.apache.ignite.internal.processors.dr.GridDrType.DR_PRELOAD;
-import static org.apache.ignite.internal.processors.tracing.MTC.TraceSurroundings;
-import static org.apache.ignite.internal.processors.tracing.SpanType.TX_DHT_LOCK_MAP;
 
 /**
  * Cache lock future.
  */
 public final class GridDhtLockFuture extends GridCacheCompoundIdentityFuture<Boolean>
-    implements GridCacheVersionedFuture<Boolean>, GridDhtFuture<Boolean>, GridCacheMappedVersion, DhtLockFuture<Boolean> {
+    implements GridCacheVersionedFuture<Boolean>, GridDhtFuture<Boolean>, GridCacheMappedVersion {
     /** */
     private static final long serialVersionUID = 0L;
-
-    /** Tracing span. */
-    private Span span;
 
     /** Logger reference. */
     private static final AtomicReference<IgniteLogger> logRef = new AtomicReference<>();
@@ -109,46 +98,45 @@ public final class GridDhtLockFuture extends GridCacheCompoundIdentityFuture<Boo
 
     /** Cache registry. */
     @GridToStringExclude
-    private GridCacheContext<?, ?> cctx;
+    private final GridCacheContext<?, ?> cctx;
 
     /** Near node ID. */
-    private UUID nearNodeId;
+    private final UUID nearNodeId;
 
     /** Near lock version. */
-    private GridCacheVersion nearLockVer;
+    private final GridCacheVersion nearLockVer;
 
     /** Topology version. */
-    private AffinityTopologyVersion topVer;
+    private final AffinityTopologyVersion topVer;
 
     /** Thread. */
-    private long threadId;
+    private final long threadId;
 
     /**
      * Keys locked so far.
-     *
+     * <p>
      * Thread created this object iterates over entries and tries to lock each of them.
      * If it finds some entry already locked by another thread it registers callback which will be executed
      * by the thread owning the lock.
-     *
+     * <p>
      * Thus access to this collection must be synchronized except cases
      * when this object is yet local to the thread created it.
      */
-    @SuppressWarnings({"FieldAccessedSynchronizedAndUnsynchronized"})
     @GridToStringExclude
-    private List<GridDhtCacheEntry> entries;
+    private final List<GridDhtCacheEntry> entries;
 
     /** DHT mappings. */
-    private Map<ClusterNode, List<GridDhtCacheEntry>> dhtMap =
+    private final Map<ClusterNode, List<GridDhtCacheEntry>> dhtMap =
         new ConcurrentHashMap<>();
 
     /** Future ID. */
-    private IgniteUuid futId;
+    private final IgniteUuid futId;
 
     /** Lock version. */
     private GridCacheVersion lockVer;
 
     /** Read flag. */
-    private boolean read;
+    private final boolean read;
 
     /** Error. */
     private Throwable err;
@@ -160,14 +148,14 @@ public final class GridDhtLockFuture extends GridCacheCompoundIdentityFuture<Boo
     @GridToStringExclude
     private LockTimeoutObject timeoutObj;
 
-    /** Lock timeout. */
+    /** Transaction timeout. */
     private final long timeout;
 
-    /** Filter. */
-    private CacheEntryPredicate[] filter;
+    /** Lock wait timeout. */
+    private final long waitTimeout;
 
     /** Transaction. */
-    private GridDhtTxLocalAdapter tx;
+    private final GridDhtTxLocalAdapter tx;
 
     /** All replies flag. */
     private boolean mapped;
@@ -182,16 +170,22 @@ public final class GridDhtLockFuture extends GridCacheCompoundIdentityFuture<Boo
     private final Collection<KeyCacheObject> pendingLocks;
 
     /** TTL for create operation. */
-    private long createTtl;
+    private final long createTtl;
 
     /** TTL for read operation. */
-    private long accessTtl;
+    private final long accessTtl;
 
     /** Need return value flag. */
-    private boolean needReturnVal;
+    private final boolean needReturnVal;
 
     /** Skip store flag. */
     private final boolean skipStore;
+
+    /** Skip read-through cache store flag. */
+    private final boolean skipReadThrough;
+
+    /** Handle binary in interceptor operation flag. */
+    private final boolean keepBinaryInInterceptor;
 
     /** Keep binary. */
     private final boolean keepBinary;
@@ -204,12 +198,15 @@ public final class GridDhtLockFuture extends GridCacheCompoundIdentityFuture<Boo
      * @param cnt Number of keys to lock.
      * @param read Read flag.
      * @param needReturnVal Need return value flag.
-     * @param timeout Lock acquisition timeout.
+     * @param timeout Transaction timeout.
+     * @param waitTimeout Lock wait timeout.
      * @param tx Transaction.
      * @param threadId Thread ID.
      * @param accessTtl TTL for read operation.
-     * @param filter Filter.
      * @param skipStore Skip store flag.
+     * @param skipReadThrough Skip read-through cache store flag.
+     * @param keepBinaryInInterceptor Handle binary in interceptor operation flag.
+     * @param keepBinary Keep binary flag.
      */
     public GridDhtLockFuture(
         GridCacheContext<?, ?> cctx,
@@ -220,19 +217,21 @@ public final class GridDhtLockFuture extends GridCacheCompoundIdentityFuture<Boo
         boolean read,
         boolean needReturnVal,
         long timeout,
+        long waitTimeout,
         GridDhtTxLocalAdapter tx,
         long threadId,
         long createTtl,
         long accessTtl,
-        CacheEntryPredicate[] filter,
         boolean skipStore,
+        boolean skipReadThrough,
+        boolean keepBinaryInInterceptor,
         boolean keepBinary) {
         super(CU.boolReducer());
 
         assert nearNodeId != null;
         assert nearLockVer != null;
         assert topVer.topologyVersion() > 0;
-        assert (tx != null && timeout >= 0) || tx == null;
+        assert tx == null || timeout >= 0;
 
         this.cctx = cctx;
         this.nearNodeId = nearNodeId;
@@ -241,11 +240,13 @@ public final class GridDhtLockFuture extends GridCacheCompoundIdentityFuture<Boo
         this.read = read;
         this.needReturnVal = needReturnVal;
         this.timeout = timeout;
-        this.filter = filter;
+        this.waitTimeout = waitTimeout;
         this.tx = tx;
         this.createTtl = createTtl;
         this.accessTtl = accessTtl;
         this.skipStore = skipStore;
+        this.skipReadThrough = skipReadThrough;
+        this.keepBinaryInInterceptor = keepBinaryInInterceptor;
         this.keepBinary = keepBinary;
 
         if (tx != null)
@@ -276,7 +277,7 @@ public final class GridDhtLockFuture extends GridCacheCompoundIdentityFuture<Boo
 
         if (tx != null) {
             while (true) {
-                IgniteInternalFuture fut = tx.lockFut;
+                IgniteInternalFuture<?> fut = tx.lockFut;
 
                 if (fut != null) {
                     if (fut == GridDhtTxLocalAdapter.ROLLBACK_FUT)
@@ -286,14 +287,12 @@ public final class GridDhtLockFuture extends GridCacheCompoundIdentityFuture<Boo
                         assert fut instanceof GridDhtColocatedLockFuture : fut;
 
                         // Terminate this future if parent(collocated) future is terminated by rollback.
-                        fut.listen(new IgniteInClosure<IgniteInternalFuture>() {
-                            @Override public void apply(IgniteInternalFuture fut) {
-                                try {
-                                    fut.get();
-                                }
-                                catch (IgniteCheckedException e) {
-                                    onError(e);
-                                }
+                        fut.listen(() -> {
+                            try {
+                                fut.get();
+                            }
+                            catch (IgniteCheckedException e) {
+                                onError(e);
                             }
                         });
                     }
@@ -309,7 +308,7 @@ public final class GridDhtLockFuture extends GridCacheCompoundIdentityFuture<Boo
 
     /** {@inheritDoc} */
     @Override public Collection<Integer> invalidPartitions() {
-        return invalidParts == null ? Collections.<Integer>emptyList() : invalidParts;
+        return invalidParts == null ? Collections.emptyList() : invalidParts;
     }
 
     /**
@@ -346,19 +345,12 @@ public final class GridDhtLockFuture extends GridCacheCompoundIdentityFuture<Boo
     }
 
     /**
-     * @return Entries.
-     */
-    public Collection<GridDhtCacheEntry> entries() {
-        return F.view(entries, F.notNull());
-    }
-
-    /**
      * Need of synchronization here is explained in the field's {@link GridDhtLockFuture#entries} comment.
      *
      * @return Copy of entries collection.
      */
     private synchronized Collection<GridDhtCacheEntry> entriesCopy() {
-        return new ArrayList<>(entries());
+        return new ArrayList<>(entries);
     }
 
     /**
@@ -436,27 +428,28 @@ public final class GridDhtLockFuture extends GridCacheCompoundIdentityFuture<Boo
             threadId,
             lockVer,
             null,
-            timeout,
-            /*reenter*/false,
+            lockTimeout(),
             inTx(),
             implicitSingle(),
             false
         );
 
-        if (c == null && timeout < 0) {
+        if (c == null && lockTimeout() < 0) {
             if (log.isDebugEnabled())
                 log.debug("Failed to acquire lock with negative timeout: " + entry);
 
-            onFailed(false);
+            if (CU.isWaitTimeoutExpiresFirst(waitTimeout, timeout))
+                onComplete(false, false, false, false);
+            else
+                onFailed();
 
             return null;
         }
 
         synchronized (this) {
-            entries.add(c == null || c.reentry() ? null : entry);
+            entries.add(entry);
 
-            if (c != null && !c.reentry())
-                pendingLocks.add(entry.key());
+            pendingLocks.add(entry.key());
         }
 
         // Double check if the future has already timed out.
@@ -480,11 +473,7 @@ public final class GridDhtLockFuture extends GridCacheCompoundIdentityFuture<Boo
 
         if (dist && tx == null) {
             cctx.dhtTx().removeLocks(nearNodeId, lockVer, F.viewReadOnly(entriesCp,
-                new C1<GridDhtCacheEntry, KeyCacheObject>() {
-                    @Override public KeyCacheObject apply(GridDhtCacheEntry e) {
-                        return e.key();
-                    }
-                }), false);
+                (C1<GridDhtCacheEntry, KeyCacheObject>)GridCacheMapEntry::key), false);
         }
         else {
             if (tx != null) {
@@ -523,10 +512,9 @@ public final class GridDhtLockFuture extends GridCacheCompoundIdentityFuture<Boo
 
     /**
      *
-     * @param dist {@code True} if need to distribute lock release.
      */
-    private void onFailed(boolean dist) {
-        undoLocks(dist);
+    private void onFailed() {
+        undoLocks(false);
 
         onComplete(false, false, true);
     }
@@ -567,6 +555,17 @@ public final class GridDhtLockFuture extends GridCacheCompoundIdentityFuture<Boo
                 return;
             }
 
+            if (timedOut) {
+                if (msgLog.isDebugEnabled()) {
+                    msgLog.debug("DHT lock fut, response for finished future [txId=" + nearLockVer +
+                        ", dhtTxId=" + lockVer +
+                        ", inTx=" + inTx() +
+                        ", node=" + nodeId + ']');
+                }
+
+                return;
+            }
+
             U.warn(msgLog, "DHT lock fut, failed to find mini future [txId=" + nearLockVer +
                 ", dhtTxId=" + lockVer +
                 ", inTx=" + inTx() +
@@ -591,7 +590,7 @@ public final class GridDhtLockFuture extends GridCacheCompoundIdentityFuture<Boo
 
             // Avoid iterator creation.
             for (int i = 0; i < size; i++) {
-                MiniFuture mini = (MiniFuture) future(i);
+                MiniFuture mini = (MiniFuture)future(i);
 
                 if (mini.futureId().equals(miniId)) {
                     if (!mini.isDone())
@@ -620,16 +619,16 @@ public final class GridDhtLockFuture extends GridCacheCompoundIdentityFuture<Boo
             while (true) {
                 GridDistributedCacheEntry entry = entries.get(i);
 
-                if (entry == null)
-                    break; // While.
-
                 try {
                     CacheLockCandidates owners = entry.readyLock(lockVer);
 
-                    if (timeout < 0) {
+                    if (lockTimeout() < 0) {
                         if (owners == null || !owners.hasCandidate(lockVer)) {
                             // We did not send any requests yet.
-                            onFailed(false);
+                            if (CU.isWaitTimeoutExpiresFirst(waitTimeout, timeout))
+                                onComplete(false, false, false, false);
+                            else
+                                onFailed();
 
                             return;
                         }
@@ -658,7 +657,7 @@ public final class GridDhtLockFuture extends GridCacheCompoundIdentityFuture<Boo
     /**
      * @param t Error.
      */
-    @Override public void onError(Throwable t) {
+    public void onError(Throwable t) {
         synchronized (this) {
             if (err != null)
                 return;
@@ -670,36 +669,12 @@ public final class GridDhtLockFuture extends GridCacheCompoundIdentityFuture<Boo
     }
 
     /**
-     * @param cached Entry to check.
-     * @return {@code True} if filter passed.
-     */
-    private boolean filter(GridCacheEntryEx cached) {
-        try {
-            if (!cctx.isAll(cached, filter)) {
-                if (log.isDebugEnabled())
-                    log.debug("Filter didn't pass for entry (will fail lock): " + cached);
-
-                onFailed(true);
-
-                return false;
-            }
-
-            return true;
-        }
-        catch (IgniteCheckedException e) {
-            onError(e);
-
-            return false;
-        }
-    }
-
-    /**
      * Callback for whenever entry lock ownership changes.
      *
      * @param entry Entry whose lock ownership changed.
      */
     @Override public boolean onOwnerChanged(GridCacheEntryEx entry, GridCacheMvccCandidate owner) {
-        if (isDone() || (inTx() && (tx.remainingTime() == -1 || tx.isRollbackOnly())))
+        if (checkDone() || (inTx() && (tx.remainingTime() == -1 || tx.isRollbackOnly())))
             return false; // Check other futures.
 
         if (log.isDebugEnabled())
@@ -709,6 +684,9 @@ public final class GridDhtLockFuture extends GridCacheCompoundIdentityFuture<Boo
             boolean isEmpty;
 
             synchronized (this) {
+                if (checkDone())
+                    return false;
+
                 if (!pendingLocks.remove(entry.key()))
                     return false;
 
@@ -716,7 +694,7 @@ public final class GridDhtLockFuture extends GridCacheCompoundIdentityFuture<Boo
             }
 
             if (isEmpty)
-                map(entries());
+                map(entries);
 
             return true;
         }
@@ -741,32 +719,33 @@ public final class GridDhtLockFuture extends GridCacheCompoundIdentityFuture<Boo
 
     /** {@inheritDoc} */
     @Override public boolean onDone(@Nullable Boolean success, @Nullable Throwable err) {
-        try (TraceSurroundings ignored = MTC.support(span)) {
-            // Protect against NPE.
-            if (success == null) {
-                assert err != null;
+        // Protect against NPE.
+        if (success == null) {
+            assert err != null;
 
-                success = false;
-            }
-
-            assert err == null || !success;
-            assert !success || (initialized() && !hasPending()) : "Invalid done callback [success=" + success +
-                ", fut=" + this + ']';
-
-            if (log.isDebugEnabled())
-                log.debug("Received onDone(..) callback [success=" + success + ", err=" + err + ", fut=" + this + ']');
-
-            // If locks were not acquired yet, delay completion.
-            if (isDone() || (err == null && success && !checkLocks()))
-                return false;
-
-            synchronized (this) {
-                if (this.err == null)
-                    this.err = err;
-            }
-
-            return onComplete(success, err instanceof NodeStoppingException, true);
+            success = false;
         }
+
+        assert err == null || !success;
+        assert !success || (initialized() && !hasPending()) : "Invalid done callback [success=" + success +
+            ", fut=" + this + ']';
+
+        if (log.isDebugEnabled())
+            log.debug("Received onDone(..) callback [success=" + success + ", err=" + err + ", fut=" + this + ']');
+
+        // If locks were not acquired yet, delay completion.
+        if (isDone() || (err == null && success && !checkLocks()))
+            return false;
+
+        synchronized (this) {
+            if (this.err == null)
+                this.err = err;
+        }
+
+        if (!success && err == null && CU.isWaitTimeoutExpiresFirst(waitTimeout, timeout))
+            return onComplete(false, false, false, false);
+
+        return onComplete(success, err instanceof NodeStoppingException, true);
     }
 
     /**
@@ -778,10 +757,26 @@ public final class GridDhtLockFuture extends GridCacheCompoundIdentityFuture<Boo
      * @return {@code True} if complete by this operation.
      */
     private synchronized boolean onComplete(boolean success, boolean stopping, boolean unlock) {
+        return onComplete(success, stopping, unlock, !success);
+    }
+
+    /**
+     * Completeness callback.
+     *
+     * @param success {@code True} if lock was acquired.
+     * @param stopping {@code True} if node is stopping.
+     * @param unlock {@code True} if locks should be released.
+     * @param rollback {@code True} if should rollback tx on failure.
+     * @return {@code True} if complete by this operation.
+     */
+    private synchronized boolean onComplete(boolean success, boolean stopping, boolean unlock, boolean rollback) {
         if (log.isDebugEnabled())
             log.debug("Received onComplete(..) callback [success=" + success + ", fut=" + this + ']');
 
-        if (!success && !stopping && unlock)
+        if (isDone())
+            return false;
+
+        if (!success && !stopping && unlock && rollback)
             undoLocks(true);
 
         boolean set = false;
@@ -791,7 +786,7 @@ public final class GridDhtLockFuture extends GridCacheCompoundIdentityFuture<Boo
 
             set = cctx.tm().setTxTopologyHint(tx.topologyVersionSnapshot());
 
-            if (success)
+            if (!rollback)
                 tx.clearLockFuture(this);
         }
 
@@ -824,21 +819,18 @@ public final class GridDhtLockFuture extends GridCacheCompoundIdentityFuture<Boo
      *
      */
     public void map() {
-        try (TraceSurroundings ignored =
-                 MTC.supportContinual(span = cctx.kernalContext().tracing().create(TX_DHT_LOCK_MAP, MTC.span()))) {
-            if (F.isEmpty(entries)) {
-                onComplete(true, false, true);
+        if (F.isEmpty(entries)) {
+            onComplete(true, false, true);
 
-                return;
-            }
+            return;
+        }
 
-            readyLocks();
+        readyLocks();
 
-            if (timeout > 0 && !isDone()) { // Prevent memory leak if future is completed by call to readyLocks.
-                timeoutObj = new LockTimeoutObject();
+        if (lockTimeout() > 0 && !isDone()) { // Prevent memory leak if future is completed by call to readyLocks.
+            timeoutObj = new LockTimeoutObject();
 
-                cctx.time().addTimeoutObject(timeoutObj);
-            }
+            cctx.time().addTimeoutObject(timeoutObj);
         }
     }
 
@@ -847,7 +839,7 @@ public final class GridDhtLockFuture extends GridCacheCompoundIdentityFuture<Boo
      * @return {@code True} if future is done.
      */
     private boolean checkDone() {
-        if (isDone()) {
+        if (isDone() || timedOut) {
             if (log.isDebugEnabled())
                 log.debug("Mapping won't proceed because future is done: " + this);
 
@@ -862,7 +854,7 @@ public final class GridDhtLockFuture extends GridCacheCompoundIdentityFuture<Boo
      */
     private void map(Iterable<GridDhtCacheEntry> entries) {
         synchronized (this) {
-            if (mapped)
+            if (mapped || checkDone())
                 return;
 
             mapped = true;
@@ -890,7 +882,7 @@ public final class GridDhtLockFuture extends GridCacheCompoundIdentityFuture<Boo
 
                             // Possible in case of lock cancellation.
                             if (cand == null) {
-                                onFailed(false);
+                                onFailed();
 
                                 // Will mark initialized in finally block.
                                 return;
@@ -915,7 +907,7 @@ public final class GridDhtLockFuture extends GridCacheCompoundIdentityFuture<Boo
                 return;
 
             if (log.isDebugEnabled())
-                log.debug("Mapped DHT lock future [dhtMap=" + F.nodeIds(dhtMap.keySet()) +
+                log.debug("Mapped DHT lock future [dhtMap=" + ClusterNodeFunc.nodeIds(dhtMap.keySet()) +
                     ", dhtLockFut=" + this + ']');
 
             long timeout = inTx() ? tx.remainingTime() : this.timeout;
@@ -955,21 +947,21 @@ public final class GridDhtLockFuture extends GridCacheCompoundIdentityFuture<Boo
                             isInvalidate(),
                             timeout,
                             cnt,
-                            0,
                             inTx() ? tx.size() : cnt,
                             inTx() ? tx.taskNameHash() : 0,
                             read ? accessTtl : -1L,
                             skipStore,
+                            skipReadThrough,
+                            keepBinaryInInterceptor,
                             cctx.store().configured(),
                             keepBinary,
-                            cctx.deploymentEnabled(),
                             inTx() ? tx.label() : null);
 
                         try {
                             for (ListIterator<GridDhtCacheEntry> it = dhtMapping.listIterator(); it.hasNext(); ) {
                                 GridDhtCacheEntry e = it.next();
 
-                                boolean needVal = false;
+                                boolean needVal;
 
                                 try {
                                     // Must unswap entry so that isNewLocked returns correct value.
@@ -992,7 +984,7 @@ public final class GridDhtLockFuture extends GridCacheCompoundIdentityFuture<Boo
 
                                     boolean invalidateRdr = e.readerId(n.id()) != null;
 
-                                    req.addDhtKey(e.key(), invalidateRdr, cctx);
+                                    req.addDhtKey(e.key(), invalidateRdr);
 
                                     if (needVal) {
                                         // Mark last added key as needed to be preloaded.
@@ -1009,15 +1001,24 @@ public final class GridDhtLockFuture extends GridCacheCompoundIdentityFuture<Boo
 
                                     GridCacheMvccCandidate added = e.candidate(lockVer);
 
-                                    assert added != null;
-                                    assert added.dhtLocal();
+                                    // Possible in case of lock cancellation.
+                                    if (added == null) {
+                                        onFailed();
 
-                                    if (added.ownerVersion() != null)
-                                        req.owned(e.key(), added.ownerVersion());
+                                        return;
+                                    }
+
+                                    assert added.dhtLocal();
                                 }
                                 catch (GridCacheEntryRemovedException ex) {
-                                    assert false : "Entry cannot become obsolete when DHT local candidate is added " +
-                                        "[e=" + e + ", ex=" + ex + ']';
+                                    if (log.isDebugEnabled()) {
+                                        log.debug("Entry was removed while mapping DHT lock future (will fail) " +
+                                            "[e=" + e + ", ex=" + ex + ", fut=" + this + ']');
+                                    }
+
+                                    onFailed();
+
+                                    return;
                                 }
                             }
 
@@ -1069,12 +1070,10 @@ public final class GridDhtLockFuture extends GridCacheCompoundIdentityFuture<Boo
 
     /** {@inheritDoc} */
     @Override public String toString() {
-        Collection<String> futs = F.viewReadOnly(futures(), new C1<IgniteInternalFuture<?>, String>() {
-            @Override public String apply(IgniteInternalFuture<?> f) {
-                MiniFuture m = (MiniFuture)f;
+        Collection<String> futs = F.viewReadOnly(futures(), (IgniteInternalFuture<?> f) -> {
+            MiniFuture m = (MiniFuture)f;
 
-                return "[node=" + m.node().id() + ", loc=" + m.node().isLocal() + ", done=" + f.isDone() + "]";
-            }
+            return "[node=" + m.node().id() + ", loc=" + m.node().isLocal() + ", done=" + f.isDone() + "]";
         });
 
         Collection<KeyCacheObject> locks;
@@ -1093,7 +1092,8 @@ public final class GridDhtLockFuture extends GridCacheCompoundIdentityFuture<Boo
      *
      */
     private void loadMissingFromStore() {
-        if (!skipStore && (read || cctx.loadPreviousValue()) && cctx.readThrough() && (needReturnVal || read)) {
+        if (!skipStore && !skipReadThrough
+            && (read || cctx.loadPreviousValue()) && cctx.readThrough() && (needReturnVal || read)) {
             final Map<KeyCacheObject, GridDhtCacheEntry> loadMap = new LinkedHashMap<>();
 
             final GridCacheVersion ver = version();
@@ -1120,46 +1120,44 @@ public final class GridDhtLockFuture extends GridCacheCompoundIdentityFuture<Boo
                 cctx.store().loadAll(
                     null,
                     loadMap.keySet(),
-                    new CI2<KeyCacheObject, Object>() {
-                        @Override public void apply(KeyCacheObject key, Object val) {
-                            // No value loaded from store.
-                            if (val == null)
-                                return;
+                    (KeyCacheObject key, Object val) -> {
+                        // No value loaded from store.
+                        if (val == null)
+                            return;
 
-                            GridDhtCacheEntry entry0 = loadMap.get(key);
+                        GridDhtCacheEntry entry0 = loadMap.get(key);
 
-                            try {
-                                CacheObject val0 = cctx.toCacheObject(val);
+                        try {
+                            CacheObject val0 = cctx.toCacheObject(val);
 
-                                long ttl = createTtl;
-                                long expireTime;
+                            long ttl = createTtl;
+                            long expireTime;
 
-                                if (ttl == CU.TTL_ZERO)
-                                    expireTime = CU.expireTimeInPast();
-                                else {
-                                    if (ttl == CU.TTL_NOT_CHANGED)
-                                        ttl = CU.TTL_ETERNAL;
+                            if (ttl == CU.TTL_ZERO)
+                                expireTime = CU.expireTimeInPast();
+                            else {
+                                if (ttl == CU.TTL_NOT_CHANGED)
+                                    ttl = CU.TTL_ETERNAL;
 
-                                    expireTime = CU.toExpireTime(ttl);
-                                }
-
-                                entry0.initialValue(val0,
-                                    ver,
-                                    ttl,
-                                    expireTime,
-                                    false,
-                                    topVer,
-                                    GridDrType.DR_LOAD,
-                                    true,
-                                    false);
+                                expireTime = CU.toExpireTime(ttl);
                             }
-                            catch (GridCacheEntryRemovedException e) {
-                                assert false : "Should not get removed exception while holding lock on entry " +
-                                    "[entry=" + entry0 + ", e=" + e + ']';
-                            }
-                            catch (IgniteCheckedException e) {
-                                onDone(e);
-                            }
+
+                            entry0.initialValue(val0,
+                                ver,
+                                ttl,
+                                expireTime,
+                                false,
+                                topVer,
+                                GridDrType.DR_LOAD,
+                                true,
+                                false);
+                        }
+                        catch (GridCacheEntryRemovedException e) {
+                            assert false : "Should not get removed exception while holding lock on entry " +
+                                "[entry=" + entry0 + ", e=" + e + ']';
+                        }
+                        catch (IgniteCheckedException e) {
+                            onDone(e);
                         }
                     });
             }
@@ -1170,6 +1168,13 @@ public final class GridDhtLockFuture extends GridCacheCompoundIdentityFuture<Boo
     }
 
     /**
+     * @return Timeout value for this lock future.
+     */
+    private long lockTimeout() {
+        return CU.isWaitTimeoutExpiresFirst(waitTimeout, timeout) ? waitTimeout : timeout;
+    }
+
+    /**
      * Lock request timeout object.
      */
     private class LockTimeoutObject extends GridTimeoutObjectAdapter {
@@ -1177,7 +1182,7 @@ public final class GridDhtLockFuture extends GridCacheCompoundIdentityFuture<Boo
          * Default constructor.
          */
         LockTimeoutObject() {
-            super(timeout);
+            super(lockTimeout());
         }
 
         /** {@inheritDoc} */
@@ -1202,9 +1207,13 @@ public final class GridDhtLockFuture extends GridCacheCompoundIdentityFuture<Boo
                 clear();
             }
 
-            boolean releaseLocks = !(inTx() && cctx.tm().deadlockDetectionEnabled());
+            if (CU.isWaitTimeoutExpiresFirst(waitTimeout, timeout))
+                onComplete(false, false, false, false);
+            else {
+                boolean releaseLocks = !(inTx() && cctx.tm().deadlockDetectionEnabled());
 
-            onComplete(false, false, releaseLocks);
+                onComplete(false, false, releaseLocks);
+            }
         }
 
         /** {@inheritDoc} */
@@ -1223,7 +1232,7 @@ public final class GridDhtLockFuture extends GridCacheCompoundIdentityFuture<Boo
             sb.append("Transaction tx=").append(tx.getClass().getSimpleName());
             sb.append(" [xid=").append(tx.xid());
             sb.append(", xidVer=").append(tx.xidVersion());
-            sb.append(", nearXid=").append(tx.nearXidVersion().asIgniteUuid());
+            sb.append(", nearXid=").append(BinaryUtils.asIgniteUuid(tx.nearXidVersion()));
             sb.append(", nearXidVer=").append(tx.nearXidVersion());
             sb.append(", nearNodeId=").append(tx.nearNodeId());
             sb.append(", label=").append(tx.label());
@@ -1249,7 +1258,7 @@ public final class GridDhtLockFuture extends GridCacheCompoundIdentityFuture<Boo
                                 sb.append("key=").append(key).append(", owner=");
                                 sb.append("[xid=").append(itx.xid()).append(", ");
                                 sb.append("xidVer=").append(itx.xidVersion()).append(", ");
-                                sb.append("nearXid=").append(itx.nearXidVersion().asIgniteUuid()).append(", ");
+                                sb.append("nearXid=").append(BinaryUtils.asIgniteUuid(itx.nearXidVersion())).append(", ");
                                 sb.append("nearXidVer=").append(itx.nearXidVersion()).append(", ");
                                 sb.append("label=").append(itx.label()).append(", ");
                                 sb.append("nearNodeId=").append(candidate.otherNodeId()).append("]");
@@ -1283,11 +1292,11 @@ public final class GridDhtLockFuture extends GridCacheCompoundIdentityFuture<Boo
 
         /** Node. */
         @GridToStringExclude
-        private ClusterNode node;
+        private final ClusterNode node;
 
         /** DHT mapping. */
         @GridToStringInclude
-        private List<GridDhtCacheEntry> dhtMapping;
+        private final List<GridDhtCacheEntry> dhtMapping;
 
         /**
          * @param node Node.
@@ -1384,10 +1393,10 @@ public final class GridDhtLockFuture extends GridCacheCompoundIdentityFuture<Boo
                     cache0 = ((GridNearCacheAdapter)cache0).dht();
 
                 synchronized (GridDhtLockFuture.this) { // Prevents entry re-creation on concurrent rollback.
-                    if (GridDhtLockFuture.this.checkDone())
+                    if (checkDone())
                         return;
 
-                    for (GridCacheEntryInfo info : res.preloadEntries()) {
+                    for (GridCacheEntryInfo info : F.emptyIfNull(res.preloadEntries())) {
                         try {
                             GridCacheEntryEx entry = cache0.entryEx(info.key(), topVer);
 
@@ -1396,10 +1405,6 @@ public final class GridDhtLockFuture extends GridCacheCompoundIdentityFuture<Boo
                             try {
                                 if (entry.initialValue(info.value(),
                                     info.version(),
-                                    cctx.mvccEnabled() ? ((MvccVersionAware)info).mvccVersion() : null,
-                                    cctx.mvccEnabled() ? ((MvccUpdateVersionAware)info).newMvccVersion() : null,
-                                    cctx.mvccEnabled() ? ((MvccVersionAware)entry).mvccTxState() : TxState.NA,
-                                    cctx.mvccEnabled() ? ((MvccUpdateVersionAware)entry).newMvccTxState() : TxState.NA,
                                     info.ttl(),
                                     info.expireTime(),
                                     true,
@@ -1431,44 +1436,6 @@ public final class GridDhtLockFuture extends GridCacheCompoundIdentityFuture<Boo
 
                 // Finish mini future.
                 onDone(true);
-            }
-        }
-
-        /**
-         * @param cacheCtx Context.
-         * @param keys Keys to evict readers for.
-         * @param nodeId Node ID.
-         * @param msgId Message ID.
-         * @param entries Entries to check.
-         */
-        private void evictReaders(GridCacheContext<?, ?> cacheCtx, Collection<IgniteTxKey> keys, UUID nodeId, long msgId,
-            @Nullable List<GridDhtCacheEntry> entries) {
-            if (entries == null || keys == null || entries.isEmpty() || keys.isEmpty())
-                return;
-
-            for (ListIterator<GridDhtCacheEntry> it = entries.listIterator(); it.hasNext(); ) {
-                GridDhtCacheEntry cached = it.next();
-
-                if (keys.contains(cached.txKey())) {
-                    while (true) {
-                        try {
-                            cached.removeReader(nodeId, msgId);
-
-                            if (tx != null)
-                                tx.removeNearMapping(nodeId, cached);
-
-                            break;
-                        }
-                        catch (GridCacheEntryRemovedException ignore) {
-                            GridDhtCacheEntry e = cacheCtx.dht().peekExx(cached.key());
-
-                            if (e == null)
-                                break;
-
-                            it.set(e);
-                        }
-                    }
-                }
             }
         }
 

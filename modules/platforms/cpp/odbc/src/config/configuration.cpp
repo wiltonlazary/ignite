@@ -43,7 +43,6 @@ namespace ignite
             const bool Configuration::DefaultValue::enforceJoinOrder = false;
             const bool Configuration::DefaultValue::replicatedOnly = false;
             const bool Configuration::DefaultValue::collocated = false;
-            const bool Configuration::DefaultValue::lazy = false;
             const bool Configuration::DefaultValue::skipReducerOnUpdate = false;
 
             const ProtocolVersion& Configuration::DefaultValue::protocolVersion = ProtocolVersion::GetCurrent();
@@ -56,7 +55,7 @@ namespace ignite
             const std::string Configuration::DefaultValue::user = "";
             const std::string Configuration::DefaultValue::password = "";
 
-            const NestedTxMode::Type Configuration::DefaultValue::nestedTxMode = NestedTxMode::AI_ERROR;
+            const EngineMode::Type Configuration::DefaultValue::engineMode = EngineMode::DEFAULT;
 
             Configuration::Configuration() :
                 dsn(DefaultValue::dsn),
@@ -69,7 +68,6 @@ namespace ignite
                 enforceJoinOrder(DefaultValue::enforceJoinOrder),
                 replicatedOnly(DefaultValue::replicatedOnly),
                 collocated(DefaultValue::collocated),
-                lazy(DefaultValue::lazy),
                 skipReducerOnUpdate(DefaultValue::skipReducerOnUpdate),
                 protocolVersion(DefaultValue::protocolVersion),
                 endPoints(std::vector<EndPoint>()),
@@ -79,7 +77,7 @@ namespace ignite
                 sslCaFile(DefaultValue::sslCaFile),
                 user(DefaultValue::user),
                 password(DefaultValue::password),
-                nestedTxMode(DefaultValue::nestedTxMode)
+                engineMode(DefaultValue::engineMode)
             {
                 // No-op.
             }
@@ -322,21 +320,6 @@ namespace ignite
                 return collocated.IsSet();
             }
 
-            bool Configuration::IsLazy() const
-            {
-                return lazy.GetValue();
-            }
-
-            void Configuration::SetLazy(bool val)
-            {
-                this->lazy.SetValue(val);
-            }
-
-            bool Configuration::IsLazySet() const
-            {
-                return lazy.IsSet();
-            }
-
             bool Configuration::IsSkipReducerOnUpdate() const
             {
                 return skipReducerOnUpdate.GetValue();
@@ -407,19 +390,16 @@ namespace ignite
                 return password.IsSet();
             }
 
-            NestedTxMode::Type Configuration::GetNestedTxMode() const
-            {
-                return nestedTxMode.GetValue();
+            EngineMode::Type Configuration::GetEngineMode() const {
+                return engineMode.GetValue();
             }
 
-            void Configuration::SetNestedTxMode(NestedTxMode::Type mode)
-            {
-                this->nestedTxMode.SetValue(mode);
+            void Configuration::SetEngineMode(EngineMode::Type mode) {
+                engineMode.SetValue(mode);
             }
 
-            bool Configuration::IsNestedTxModeSet() const
-            {
-                return nestedTxMode.IsSet();
+            bool Configuration::IsEngineModeSet() const {
+                return engineMode.IsSet();
             }
 
             int32_t Configuration::GetPageSize() const
@@ -441,7 +421,6 @@ namespace ignite
                 AddToMap(res, ConnectionStringParser::Key::pageSize, pageSize);
                 AddToMap(res, ConnectionStringParser::Key::replicatedOnly, replicatedOnly);
                 AddToMap(res, ConnectionStringParser::Key::collocated, collocated);
-                AddToMap(res, ConnectionStringParser::Key::lazy, lazy);
                 AddToMap(res, ConnectionStringParser::Key::skipReducerOnUpdate, skipReducerOnUpdate);
                 AddToMap(res, ConnectionStringParser::Key::sslMode, sslMode);
                 AddToMap(res, ConnectionStringParser::Key::sslKeyFile, sslKeyFile);
@@ -449,7 +428,7 @@ namespace ignite
                 AddToMap(res, ConnectionStringParser::Key::sslCaFile, sslCaFile);
                 AddToMap(res, ConnectionStringParser::Key::user, user);
                 AddToMap(res, ConnectionStringParser::Key::password, password);
-                AddToMap(res, ConnectionStringParser::Key::nestedTxMode, nestedTxMode);
+                AddToMap(res, ConnectionStringParser::Key::engineMode, engineMode);
             }
 
             template<>
@@ -508,10 +487,10 @@ namespace ignite
 
             template<>
             void Configuration::AddToMap(ArgumentMap& map, const std::string& key,
-                const SettableValue<NestedTxMode::Type>& value)
+                const SettableValue<EngineMode::Type>& value)
             {
                 if (value.IsSet())
-                    map[key] = NestedTxMode::ToString(value.GetValue());
+                    map[key] = EngineMode::ToString(value.GetValue());
             }
         }
     }

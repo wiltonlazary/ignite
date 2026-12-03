@@ -122,7 +122,8 @@ public class IgniteMarshallerCacheClassNameConflictTest extends GridCommonAbstra
 
                 try {
                     startLatch.await();
-                } catch (InterruptedException e) {
+                }
+                catch (InterruptedException e) {
                     e.printStackTrace();
                 }
 
@@ -143,7 +144,8 @@ public class IgniteMarshallerCacheClassNameConflictTest extends GridCommonAbstra
 
                 try {
                     startLatch.await();
-                } catch (InterruptedException e) {
+                }
+                catch (InterruptedException e) {
                     e.printStackTrace();
                 }
 
@@ -196,8 +198,8 @@ public class IgniteMarshallerCacheClassNameConflictTest extends GridCommonAbstra
             @Override public IgniteFuture<?> onDiscovery(
                 DiscoveryNotification notification
             ) {
-                DiscoveryCustomMessage customMsg = notification.getCustomMsgData() == null ? null
-                        : (DiscoveryCustomMessage) U.field(notification.getCustomMsgData(), "delegate");
+                DiscoveryCustomMessage customMsg = notification.customMessage() == null ? null
+                        : U.unwrapCustomMessage(notification.customMessage());
 
                 if (customMsg != null) {
                     //don't want to make this class public, using equality of class name instead of instanceof operator

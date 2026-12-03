@@ -20,8 +20,8 @@ package org.apache.ignite.testframework.junits.spi;
 import java.io.Serializable;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
-import java.util.Collection;
 import java.util.Collections;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
@@ -34,6 +34,7 @@ import org.apache.ignite.internal.ClusterMetricsSnapshot;
 import org.apache.ignite.internal.IgniteNodeAttributes;
 import org.apache.ignite.internal.util.typedef.internal.U;
 import org.apache.ignite.lang.IgniteProductVersion;
+import org.apache.ignite.plugin.extensions.communication.AbstractMessage;
 import org.apache.ignite.plugin.security.SecurityPermission;
 import org.apache.ignite.plugin.security.SecurityPermissionSet;
 import org.apache.ignite.spi.IgniteSpi;
@@ -77,7 +78,7 @@ public abstract class GridSpiAbstractTest<T extends IgniteSpi> extends GridAbstr
         @Override public void evaluate() throws Throwable {
             GridSpiAbstractTest testClsInstance = (GridSpiAbstractTest)description.getTestClass().newInstance();
             try {
-                testClsInstance.beforeFirstTest();
+                testClsInstance.beforeFirstTestInternal();
 
                 base.evaluate();
             }
@@ -157,7 +158,7 @@ public abstract class GridSpiAbstractTest<T extends IgniteSpi> extends GridAbstr
     }
 
     /** */
-    private void beforeFirstTest() throws Exception {
+    protected void beforeFirstTestInternal() throws Exception {
         if (autoStart) {
             GridSpiTest spiTest = GridTestUtils.getAnnotation(getClass(), GridSpiTest.class);
 
@@ -370,7 +371,9 @@ public abstract class GridSpiAbstractTest<T extends IgniteSpi> extends GridAbstr
     protected DiscoveryMetricsProvider createMetricsProvider() {
         return new DiscoveryMetricsProvider() {
             /** {@inheritDoc} */
-            @Override public ClusterMetrics metrics() { return new ClusterMetricsSnapshot(); }
+            @Override public ClusterMetrics metrics() {
+                return new ClusterMetricsSnapshot();
+            }
 
             /** {@inheritDoc} */
             @Override public Map<Integer, CacheMetrics> cacheMetrics() {
@@ -715,7 +718,7 @@ public abstract class GridSpiAbstractTest<T extends IgniteSpi> extends GridAbstr
     }
 
     /** */
-    private static class SecurityPermissionSetImpl implements SecurityPermissionSet {
+    private static class SecurityPermissionSetImpl extends AbstractMessage implements SecurityPermissionSet {
         /** Serial version uid. */
         private static final long serialVersionUID = 0L;
 
@@ -725,22 +728,22 @@ public abstract class GridSpiAbstractTest<T extends IgniteSpi> extends GridAbstr
         }
 
         /** {@inheritDoc} */
-        @Override public Map<String, Collection<SecurityPermission>> taskPermissions() {
+        @Override public Map<String, EnumSet<SecurityPermission>> taskPermissions() {
             return Collections.emptyMap();
         }
 
         /** {@inheritDoc} */
-        @Override public Map<String, Collection<SecurityPermission>> cachePermissions() {
+        @Override public Map<String, EnumSet<SecurityPermission>> cachePermissions() {
             return Collections.emptyMap();
         }
 
         /** {@inheritDoc} */
-        @Override public Map<String, Collection<SecurityPermission>> servicePermissions() {
+        @Override public Map<String, EnumSet<SecurityPermission>> servicePermissions() {
             return Collections.emptyMap();
         }
 
         /** {@inheritDoc} */
-        @Nullable @Override public Collection<SecurityPermission> systemPermissions() {
+        @Nullable @Override public EnumSet<SecurityPermission> systemPermissions() {
             return null;
         }
     }

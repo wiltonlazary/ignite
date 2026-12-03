@@ -17,22 +17,17 @@
 
 package org.apache.ignite.startup.cmdline;
 
-import java.net.URL;
-import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
-import org.apache.ignite.IgniteCheckedException;
 import org.apache.ignite.IgniteSystemProperties;
-import org.apache.ignite.cdc.CdcConfiguration;
-import org.apache.ignite.cdc.CdcLoader;
+import org.apache.ignite.internal.cdc.CdcLoader;
 import org.apache.ignite.internal.cdc.CdcMain;
-import org.apache.ignite.internal.util.spring.IgniteSpringHelper;
 import org.apache.ignite.internal.util.typedef.X;
 import org.jetbrains.annotations.Nullable;
 
 import static org.apache.ignite.IgniteSystemProperties.IGNITE_NO_SHUTDOWN_HOOK;
 import static org.apache.ignite.internal.IgniteKernal.NL;
-import static org.apache.ignite.internal.IgniteVersionUtils.ACK_VER_STR;
 import static org.apache.ignite.internal.IgniteVersionUtils.COPYRIGHT;
+import static org.apache.ignite.internal.IgniteVersionUtils.VER;
 import static org.apache.ignite.startup.cmdline.CommandLineStartup.isHelp;
 
 /**
@@ -46,7 +41,6 @@ import static org.apache.ignite.startup.cmdline.CommandLineStartup.isHelp;
  * this startup and you can use them as an example.
  * <p>
  *
- * @see CdcMain
  */
 public class CdcCommandLineStartup {
     /** Quite log flag. */
@@ -63,7 +57,7 @@ public class CdcCommandLineStartup {
                       "   /  _/ ___/ |/ /  _/_  __/ __/   / ___/ _ \\/ ___/" + NL +
                       "  _/ // (7 7    // /  / / / _/    / /__/ // / /__  " + NL +
                       " /___/\\___/_/|_/___/ /_/ /___/    \\___/____/\\___/");
-            X.println("Ignite Change Data Capture Command Line Startup, ver. " + ACK_VER_STR);
+            X.println("Ignite Change Data Capture Command Line Startup, ver. " + VER);
             X.println(COPYRIGHT);
             X.println();
         }
@@ -81,6 +75,7 @@ public class CdcCommandLineStartup {
             exit("Invalid arguments: " + args[0], true, -1);
 
         AtomicReference<CdcMain> cdc = new AtomicReference<>();
+        Thread appThread = null;
 
         try {
             cdc.set(CdcLoader.loadCdc(args[0]));
@@ -93,15 +88,27 @@ public class CdcCommandLineStartup {
                 });
             }
 
-            Thread appThread = new Thread(cdc.get());
+            appThread = new Thread(cdc.get());
 
             appThread.start();
 
             appThread.join();
         }
-        catch (InterruptedException e) {
-            if (cdc.get() != null)
-                cdc.get().stop();
+        catch (InterruptedException ignore) {
+            X.error("CDC was interrupted.");
+
+            if (appThread != null) {
+                // In unit tests, CDC is started and stopped within the same JVM. Since JVM shutdown hooks are not
+                // triggered in this scenario, we explicitly interrupt the thread to ensure the CDC shuts down cleanly.
+                appThread.interrupt();
+
+                try {
+                    appThread.join();
+                }
+                catch (InterruptedException e) {
+                    // No-op 
+                }
+            }
         }
         catch (Throwable e) {
             e.printStackTrace();
@@ -113,24 +120,6 @@ public class CdcCommandLineStartup {
 
             exit("Failed to run CDC: " + e.getMessage() + note, false, -1);
         }
-    }
-
-    /**
-     * @param cfgUrl String configuration URL.
-     * @param spring Ignite spring helper.
-     * @return CDC consumer defined in spring configuration.
-     * @throws IgniteCheckedException in case of load error.
-     */
-    private static CdcConfiguration consumerConfig(
-        URL cfgUrl,
-        IgniteSpringHelper spring
-    ) throws IgniteCheckedException {
-        Map<Class<?>, Object> cdcCfgs = spring.loadBeans(cfgUrl, CdcConfiguration.class);
-
-        if (cdcCfgs == null || cdcCfgs.size() != 1)
-            exit("Exact 1 CaptureDataChangeConfiguration configuration should be defined", false, 1);
-
-        return (CdcConfiguration)cdcCfgs.values().iterator().next();
     }
 
     /**

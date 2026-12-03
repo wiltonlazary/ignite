@@ -17,11 +17,8 @@
 
 package org.apache.ignite.spi.discovery.tcp;
 
-import java.io.BufferedInputStream;
 import java.io.IOException;
-import java.io.InputStream;
 import java.io.ObjectStreamException;
-import java.io.OutputStream;
 import java.io.Serializable;
 import java.io.StreamCorruptedException;
 import java.net.ConnectException;
@@ -43,7 +40,9 @@ import java.util.Iterator;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
-import java.util.NoSuchElementException;
+import java.util.NavigableMap;
+import java.util.Objects;
+import java.util.Optional;
 import java.util.Queue;
 import java.util.Set;
 import java.util.SortedMap;
@@ -60,8 +59,10 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import javax.net.ssl.SSLException;
-import javax.net.ssl.SSLServerSocket;
 import javax.net.ssl.SSLSocket;
 import org.apache.ignite.Ignite;
 import org.apache.ignite.IgniteCheckedException;
@@ -73,23 +74,21 @@ import org.apache.ignite.cluster.ClusterMetrics;
 import org.apache.ignite.cluster.ClusterNode;
 import org.apache.ignite.events.NodeValidationFailedEvent;
 import org.apache.ignite.failure.FailureContext;
-import org.apache.ignite.internal.IgniteEx;
-import org.apache.ignite.internal.IgniteFeatures;
+import org.apache.ignite.internal.ClusterMetricsSnapshot;
 import org.apache.ignite.internal.IgniteFutureTimeoutCheckedException;
 import org.apache.ignite.internal.IgniteInterruptedCheckedException;
 import org.apache.ignite.internal.IgniteNodeAttributes;
 import org.apache.ignite.internal.IgnitionEx;
 import org.apache.ignite.internal.events.DiscoveryCustomEvent;
-import org.apache.ignite.internal.managers.discovery.CustomMessageWrapper;
+import org.apache.ignite.internal.managers.communication.UnknownMessageException;
 import org.apache.ignite.internal.managers.discovery.DiscoveryServerOnlyCustomMessage;
+import org.apache.ignite.internal.processors.configuration.distributed.DistributedBooleanProperty;
 import org.apache.ignite.internal.processors.failure.FailureProcessor;
+import org.apache.ignite.internal.processors.metric.MetricRegistryImpl;
+import org.apache.ignite.internal.processors.metric.impl.MaxValueMetric;
 import org.apache.ignite.internal.processors.security.SecurityContext;
-import org.apache.ignite.internal.processors.security.SecurityUtils;
-import org.apache.ignite.internal.processors.tracing.Span;
-import org.apache.ignite.internal.processors.tracing.SpanTags;
-import org.apache.ignite.internal.processors.tracing.messages.SpanContainer;
-import org.apache.ignite.internal.processors.tracing.messages.TraceableMessage;
-import org.apache.ignite.internal.processors.tracing.messages.TraceableMessagesTable;
+import org.apache.ignite.internal.thread.context.Scope;
+import org.apache.ignite.internal.thread.pool.IgniteThreadPoolExecutor;
 import org.apache.ignite.internal.util.GridBoundedLinkedHashSet;
 import org.apache.ignite.internal.util.GridConcurrentHashSet;
 import org.apache.ignite.internal.util.IgniteUtils;
@@ -99,37 +98,35 @@ import org.apache.ignite.internal.util.tostring.GridToStringExclude;
 import org.apache.ignite.internal.util.typedef.C1;
 import org.apache.ignite.internal.util.typedef.F;
 import org.apache.ignite.internal.util.typedef.P1;
-import org.apache.ignite.internal.util.typedef.T2;
 import org.apache.ignite.internal.util.typedef.X;
 import org.apache.ignite.internal.util.typedef.internal.LT;
 import org.apache.ignite.internal.util.typedef.internal.S;
 import org.apache.ignite.internal.util.typedef.internal.U;
 import org.apache.ignite.internal.util.worker.GridWorker;
 import org.apache.ignite.internal.util.worker.GridWorkerListener;
-import org.apache.ignite.internal.worker.WorkersRegistry;
 import org.apache.ignite.lang.IgniteBiTuple;
 import org.apache.ignite.lang.IgniteFuture;
 import org.apache.ignite.lang.IgniteInClosure;
 import org.apache.ignite.lang.IgniteProductVersion;
 import org.apache.ignite.lang.IgniteUuid;
 import org.apache.ignite.plugin.security.SecurityCredentials;
-import org.apache.ignite.plugin.security.SecurityPermission;
-import org.apache.ignite.plugin.security.SecurityPermissionSet;
 import org.apache.ignite.spi.IgniteNodeValidationResult;
 import org.apache.ignite.spi.IgniteSpiContext;
 import org.apache.ignite.spi.IgniteSpiException;
 import org.apache.ignite.spi.IgniteSpiOperationTimeoutHelper;
 import org.apache.ignite.spi.IgniteSpiThread;
-import org.apache.ignite.spi.discovery.DiscoveryDataBag;
 import org.apache.ignite.spi.discovery.DiscoveryNotification;
 import org.apache.ignite.spi.discovery.DiscoverySpiCustomMessage;
 import org.apache.ignite.spi.discovery.DiscoverySpiListener;
 import org.apache.ignite.spi.discovery.IgniteDiscoveryThread;
+import org.apache.ignite.spi.discovery.tcp.internal.ClientMessageHolder;
 import org.apache.ignite.spi.discovery.tcp.internal.DiscoveryDataPacket;
 import org.apache.ignite.spi.discovery.tcp.internal.FutureTask;
+import org.apache.ignite.spi.discovery.tcp.internal.TcpDiscoveryMessageSerializer;
 import org.apache.ignite.spi.discovery.tcp.internal.TcpDiscoveryNode;
 import org.apache.ignite.spi.discovery.tcp.internal.TcpDiscoveryNodesRing;
 import org.apache.ignite.spi.discovery.tcp.internal.TcpDiscoverySpiState;
+import org.apache.ignite.spi.discovery.tcp.internal.UnsupportedNodeVersionException;
 import org.apache.ignite.spi.discovery.tcp.messages.TcpDiscoveryAbstractMessage;
 import org.apache.ignite.spi.discovery.tcp.messages.TcpDiscoveryAuthFailedMessage;
 import org.apache.ignite.spi.discovery.tcp.messages.TcpDiscoveryCheckFailedMessage;
@@ -158,15 +155,15 @@ import org.apache.ignite.spi.discovery.tcp.messages.TcpDiscoveryRedirectToClient
 import org.apache.ignite.spi.discovery.tcp.messages.TcpDiscoveryRingLatencyCheckMessage;
 import org.apache.ignite.spi.discovery.tcp.messages.TcpDiscoveryServerOnlyCustomEventMessage;
 import org.apache.ignite.spi.discovery.tcp.messages.TcpDiscoveryStatusCheckMessage;
-import org.apache.ignite.spi.tracing.SpanStatus;
-import org.apache.ignite.thread.IgniteThreadPoolExecutor;
+import org.apache.ignite.thread.IgniteThread;
 import org.jetbrains.annotations.Nullable;
 
-import static org.apache.ignite.IgniteSystemProperties.IGNITE_BINARY_MARSHALLER_USE_STRING_SERIALIZATION_VER_2;
+import static java.util.stream.Collectors.collectingAndThen;
+import static java.util.stream.Collectors.toList;
+import static org.apache.ignite.IgniteCommonsSystemProperties.IGNITE_BINARY_MARSHALLER_USE_STRING_SERIALIZATION_VER_2;
+import static org.apache.ignite.IgniteCommonsSystemProperties.IGNITE_OPTIMIZED_MARSHALLER_USE_DEFAULT_SUID;
 import static org.apache.ignite.IgniteSystemProperties.IGNITE_DISCOVERY_CLIENT_RECONNECT_HISTORY_SIZE;
-import static org.apache.ignite.IgniteSystemProperties.IGNITE_EVENT_DRIVEN_SERVICE_PROCESSOR_ENABLED;
 import static org.apache.ignite.IgniteSystemProperties.IGNITE_NODE_IDS_HISTORY_SIZE;
-import static org.apache.ignite.IgniteSystemProperties.IGNITE_OPTIMIZED_MARSHALLER_USE_DEFAULT_SUID;
 import static org.apache.ignite.IgniteSystemProperties.getInteger;
 import static org.apache.ignite.events.EventType.EVT_NODE_FAILED;
 import static org.apache.ignite.events.EventType.EVT_NODE_JOINED;
@@ -175,17 +172,18 @@ import static org.apache.ignite.events.EventType.EVT_NODE_METRICS_UPDATED;
 import static org.apache.ignite.events.EventType.EVT_NODE_SEGMENTED;
 import static org.apache.ignite.failure.FailureType.CRITICAL_ERROR;
 import static org.apache.ignite.failure.FailureType.SYSTEM_WORKER_TERMINATION;
-import static org.apache.ignite.internal.IgniteFeatures.TCP_DISCOVERY_MESSAGE_NODE_COMPACT_REPRESENTATION;
-import static org.apache.ignite.internal.IgniteFeatures.nodeSupports;
-import static org.apache.ignite.internal.IgniteNodeAttributes.ATTR_EVENT_DRIVEN_SERVICE_PROCESSOR_ENABLED;
 import static org.apache.ignite.internal.IgniteNodeAttributes.ATTR_LATE_AFFINITY_ASSIGNMENT;
 import static org.apache.ignite.internal.IgniteNodeAttributes.ATTR_MARSHALLER;
 import static org.apache.ignite.internal.IgniteNodeAttributes.ATTR_MARSHALLER_COMPACT_FOOTER;
 import static org.apache.ignite.internal.IgniteNodeAttributes.ATTR_MARSHALLER_USE_BINARY_STRING_SER_VER_2;
 import static org.apache.ignite.internal.IgniteNodeAttributes.ATTR_MARSHALLER_USE_DFLT_SUID;
+import static org.apache.ignite.internal.IgniteNodeAttributes.ATTR_NODE_CERTIFICATES;
+import static org.apache.ignite.internal.cluster.DistributedConfigurationUtils.CONN_DISABLED_BY_ADMIN_ERR_MSG;
+import static org.apache.ignite.internal.cluster.DistributedConfigurationUtils.newConnectionEnabledProperty;
+import static org.apache.ignite.internal.managers.discovery.GridDiscoveryManager.DISCO_METRICS;
 import static org.apache.ignite.internal.processors.security.SecurityUtils.authenticateLocalNode;
-import static org.apache.ignite.internal.processors.security.SecurityUtils.nodeSecurityContext;
 import static org.apache.ignite.internal.processors.security.SecurityUtils.withSecurityContext;
+import static org.apache.ignite.internal.util.lang.ClusterNodeFunc.node2id;
 import static org.apache.ignite.spi.IgnitePortProtocol.TCP;
 import static org.apache.ignite.spi.discovery.tcp.TcpDiscoverySpi.DFLT_DISCOVERY_CLIENT_RECONNECT_HISTORY_SIZE;
 import static org.apache.ignite.spi.discovery.tcp.TcpDiscoverySpi.DFLT_NODE_IDS_HISTORY_SIZE;
@@ -218,14 +216,43 @@ class ServerImpl extends TcpDiscoveryImpl {
     /** Maximal interval of connection check to next node in the ring. */
     private static final long MAX_CON_CHECK_INTERVAL = 500;
 
+    /**
+     * @see #connCheckTick
+     * @see #effectiveExchangeTimeout()
+     */
+    private static final int CONNECTION_RECOVERY_TICKS = 3;
+
+    /**
+     * Part of the connection recovery timeout to ping remote DC. We can't spend the whole timeout.
+     * We need some time reserved to skip failed DCs.
+     *
+     * @see #CONNECTION_RECOVERY_TICKS
+     * @see #connCheckTick
+     */
+    private static final double RMT_DC_PING_TIMEOUT_RATIO = 0.5;
+
+    /** Part of remote DC ping timeout to wait before new attempt. */
+    private static final float RMT_DC_PING_ATTEMPT_DELAY_RATIO = 0.35f;
+
     /** Interval of checking connection to next node in the ring. */
     private long connCheckInterval;
 
-    /** Fundamental value for connection checking actions. */
+    /**
+     * The fundamental timeout tick for actions associated with the recovery of a ring connection.
+     * In many scenarios, the total connection recovery timeout cannot be allocated to a single action.
+     * This is because the recovery process may require sequentially checking multiple nodes.
+     * A smaller timeout tick value enables a greater number of connection-checking actions to be performed within
+     * the overall recovery timeout, allowing more nodes to be examined. However, this comes at the cost of a reduced
+     * timeout for each individual action.
+     */
     private long connCheckTick;
 
     /** */
-    private IgniteThreadPoolExecutor utilityPool;
+    @GridToStringExclude
+    private final IgniteThreadPoolExecutor utilityPool;
+
+    /** Pool size to ping remote DC if a corner node loses the ring connection. */
+    private final int pingRmtDcPoolSz;
 
     /** Nodes ring. */
     @GridToStringExclude
@@ -258,6 +285,10 @@ class ServerImpl extends TcpDiscoveryImpl {
     @SuppressWarnings("FieldAccessedSynchronizedAndUnsynchronized")
     private StatisticsPrinter statsPrinter;
 
+    /** Metric for max message queue size. */
+    @GridToStringExclude
+    private MaxValueMetric maxMsgQueueSizeMetric;
+
     /** Failed nodes (but still in topology). */
     private final Map<TcpDiscoveryNode, UUID> failedNodes = new HashMap<>();
 
@@ -268,12 +299,13 @@ class ServerImpl extends TcpDiscoveryImpl {
     private final Collection<TcpDiscoveryNode> leavingNodes = new HashSet<>();
 
     /** Collection to track joining nodes. */
-    private Set<UUID> joiningNodes = new HashSet<>();
+    private final Set<UUID> joiningNodes = new HashSet<>();
 
     /** Pending custom messages that should not be sent between NodeAdded and NodeAddFinished messages. */
     private Queue<TcpDiscoveryCustomEventMessage> pendingCustomMsgs = new ArrayDeque<>();
 
     /** Messages history used for client reconnect. */
+    @GridToStringExclude
     private final EnsuredMessageHistory msgHist = new EnsuredMessageHistory();
 
     /** If non-shared IP finder is used this flag shows whether IP finder contains local address. */
@@ -300,13 +332,15 @@ class ServerImpl extends TcpDiscoveryImpl {
     /** Time of last sent and acknowledged message. */
     private volatile long lastRingMsgSentTime;
 
-    /** */
-    private volatile boolean nodeCompactRepresentationSupported =
-        true; //assume that local node supports this feature
-
     /** Map with proceeding ping requests. */
     private final ConcurrentMap<InetSocketAddress, GridPingFutureAdapter<IgniteBiTuple<UUID, Boolean>>> pingMap =
         new ConcurrentHashMap<>();
+
+    /** Client node connection allowed property. */
+    private final DistributedBooleanProperty cliConnEnabled;
+
+    /** Server node connection allowed property. */
+    private final DistributedBooleanProperty srvConnEnabled;
 
     /**
      * Maximum size of history of IDs of server nodes ever tried to join current topology (ever sent join request).
@@ -321,8 +355,27 @@ class ServerImpl extends TcpDiscoveryImpl {
     /**
      * @param adapter Adapter.
      */
-    ServerImpl(TcpDiscoverySpi adapter) {
+    ServerImpl(TcpDiscoverySpi adapter, int utilityPoolSize, int pingRmtDcPoolSize) {
         super(adapter);
+
+        utilityPool = new IgniteThreadPoolExecutor("disco-pool",
+            ctx.igniteInstanceName(),
+            0,
+            utilityPoolSize,
+            2000,
+            new LinkedBlockingQueue<>());
+
+        List<DistributedBooleanProperty> props = newConnectionEnabledProperty(
+            ctx.internalSubscriptionProcessor(),
+            log,
+            "ClientNode",
+            "ServerNode"
+        );
+
+        cliConnEnabled = props.get(0);
+        srvConnEnabled = props.get(1);
+
+        pingRmtDcPoolSz = pingRmtDcPoolSize;
     }
 
     /** {@inheritDoc} */
@@ -364,13 +417,7 @@ class ServerImpl extends TcpDiscoveryImpl {
 
     /** {@inheritDoc} */
     @Override public Collection<ClusterNode> getRemoteNodes() {
-        return upcast(ring.visibleRemoteNodes());
-    }
-
-    /** {@inheritDoc} */
-    @Override public boolean allNodesSupport(IgniteFeatures feature) {
-        // It is ok to see visible node without order here because attributes are available when node is created.
-        return IgniteFeatures.allNodesSupports(upcast(ring.allNodes()), feature);
+        return upcast(ring.remoteNodes());
     }
 
     /** {@inheritDoc} */
@@ -396,19 +443,11 @@ class ServerImpl extends TcpDiscoveryImpl {
 
         lastRingMsgSentTime = 0;
 
-        // Foundumental timeout value for actions related to connection check.
-        connCheckTick = effectiveExchangeTimeout() / 3;
+        connCheckTick = effectiveExchangeTimeout() / CONNECTION_RECOVERY_TICKS;
 
         // Since we take in account time of last sent message, the interval should be quite short to give enough piece
         // of failure detection timeout as send-and-acknowledge timeout of the message to send.
         connCheckInterval = Math.min(connCheckTick, MAX_CON_CHECK_INTERVAL);
-
-        utilityPool = new IgniteThreadPoolExecutor("disco-pool",
-            spi.ignite().name(),
-            0,
-            4,
-            2000,
-            new LinkedBlockingQueue<>());
 
         if (debugMode) {
             if (!log.isInfoEnabled())
@@ -424,7 +463,7 @@ class ServerImpl extends TcpDiscoveryImpl {
         fromAddrs.clear();
         noResAddrs.clear();
 
-        msgWorker = new RingMessageWorker(log);
+        msgWorker = createMessageWorker();
 
         msgWorkerThread = new MessageWorkerDiscoveryThread(msgWorker, log);
         msgWorkerThread.start();
@@ -484,9 +523,24 @@ class ServerImpl extends TcpDiscoveryImpl {
         spi.printStartInfo();
     }
 
+    /** */
+    protected RingMessageWorker createMessageWorker() {
+        return new RingMessageWorker(log);
+    }
+
     /** {@inheritDoc} */
     @Override public void onContextInitialized0(IgniteSpiContext spiCtx) throws IgniteSpiException {
         spiCtx.registerPort(tcpSrvr.port, TCP);
+
+        MetricRegistryImpl discoReg = (MetricRegistryImpl)spiCtx.getOrCreateMetricRegistry(DISCO_METRICS);
+
+        maxMsgQueueSizeMetric = discoReg.maxValueMetric("MaxMsgQueueSize",
+            "Max message queue size", 60_000L, 5);
+
+        discoReg.register("Next", () -> {
+            TcpDiscoveryNode next = msgWorker != null ? msgWorker.next : null;
+            return next != null ? next.id() : null;
+        }, UUID.class, "Next in the ring node ID");
     }
 
     /** {@inheritDoc} */
@@ -518,17 +572,7 @@ class ServerImpl extends TcpDiscoveryImpl {
             // Send node left message only if it is final stop.
             TcpDiscoveryNodeLeftMessage nodeLeftMsg = new TcpDiscoveryNodeLeftMessage(locNode.id());
 
-            Span rootSpan = tracing.create(TraceableMessagesTable.traceName(nodeLeftMsg.getClass()))
-                .addTag(SpanTags.tag(SpanTags.EVENT_NODE, SpanTags.ID), () -> locNode.id().toString())
-                .addTag(SpanTags.tag(SpanTags.EVENT_NODE, SpanTags.CONSISTENT_ID),
-                    () -> locNode.consistentId().toString())
-                .addLog(() -> "Created");
-
-            nodeLeftMsg.spanContainer().serializedSpanBytes(tracing.serialize(rootSpan));
-
             msgWorker.addMessage(nodeLeftMsg);
-
-            rootSpan.addLog(() -> "Sent").end();
 
             synchronized (mux) {
                 long timeout = spi.netTimeout;
@@ -549,9 +593,10 @@ class ServerImpl extends TcpDiscoveryImpl {
                 }
 
                 if (spiState == LEFT) {
-                    if (log.isDebugEnabled())
+                    if (log.isDebugEnabled()) {
                         log.debug("Verification for local node leave has been received from coordinator" +
                             " (continuing stop procedure).");
+                    }
                 }
                 else if (log.isInfoEnabled()) {
                     log.info("No verification for local node leave has been received from coordinator" +
@@ -623,15 +668,14 @@ class ServerImpl extends TcpDiscoveryImpl {
 
                     processed.add(n);
 
-                    List<ClusterNode> top = U.arrayList(nodes, F.notIn(processed));
+                    Collection<ClusterNode> top = upcast(U.arrayList(nodes, F.notIn(processed)));
 
                     topVer++;
 
-                    Map<Long, Collection<ClusterNode>> hist = updateTopologyHistory(topVer,
-                        Collections.unmodifiableList(top));
+                    NavigableMap<Long, Collection<ClusterNode>> hist = updateTopologyHistory(topVer, top);
 
                     lsnr.onDiscovery(
-                        new DiscoveryNotification(EVT_NODE_FAILED, topVer, n, top, hist, null, null)
+                        new DiscoveryNotification(EVT_NODE_FAILED, topVer, n, top, hist, null)
                     ).get();
                 }
             }
@@ -702,37 +746,16 @@ class ServerImpl extends TcpDiscoveryImpl {
         UUID creatorNodeId,
         UUID failedNodeId
     ) {
-        TcpDiscoveryStatusCheckMessage msg;
+        TcpDiscoveryNode crd = resolveCoordinator();
 
-        if (nodeCompactRepresentationSupported) {
-            TcpDiscoveryNode crd = resolveCoordinator();
+        if (creatorNode == null)
+            return new TcpDiscoveryStatusCheckMessage(creatorNodeId, null, failedNodeId);
 
-            if (creatorNode == null)
-                msg = new TcpDiscoveryStatusCheckMessage(creatorNodeId, null, failedNodeId);
-            else {
-                boolean sameMacs = creatorNode != null && crd != null && U.sameMacs(creatorNode, crd);
-
-                msg = new TcpDiscoveryStatusCheckMessage(
-                    creatorNode.id(),
-                    spi.getNodeAddresses(creatorNode, sameMacs),
-                    failedNodeId
-                );
-            }
-        }
-        else {
-            if (creatorNode == null) {
-                TcpDiscoveryNode node = ring.node(creatorNodeId);
-
-                if (node == null)
-                    return null;
-                else
-                    msg = new TcpDiscoveryStatusCheckMessage(node, failedNodeId);
-            }
-            else
-                msg = new TcpDiscoveryStatusCheckMessage(creatorNode, failedNodeId);
-        }
-
-        return msg;
+        return new TcpDiscoveryStatusCheckMessage(
+            creatorNode.id(),
+            spi.getEffectiveNodeAddresses(creatorNode, crd != null && U.sameMacs(creatorNode, crd)),
+            failedNodeId
+        );
     }
 
     /**
@@ -746,14 +769,7 @@ class ServerImpl extends TcpDiscoveryImpl {
         UUID creatorNodeId,
         TcpDiscoveryNode node
     ) {
-        TcpDiscoveryDuplicateIdMessage msg;
-
-        if (nodeCompactRepresentationSupported)
-            msg = new TcpDiscoveryDuplicateIdMessage(creatorNodeId, node.id());
-        else
-            msg = new TcpDiscoveryDuplicateIdMessage(creatorNodeId, node);
-
-        return msg;
+        return new TcpDiscoveryDuplicateIdMessage(creatorNodeId, node.id());
     }
 
     /**
@@ -790,10 +806,10 @@ class ServerImpl extends TcpDiscoveryImpl {
                 return false;
         }
 
-        for (InetSocketAddress addr : spi.getNodeAddresses(node, U.sameMacs(locNode, node))) {
+        for (InetSocketAddress addr : spi.getEffectiveNodeAddresses(node)) {
             try {
                 // ID returned by the node should be the same as ID of the parameter for ping to succeed.
-                IgniteBiTuple<UUID, Boolean> t = pingNode(addr, node.id(), clientNodeId);
+                IgniteBiTuple<UUID, Boolean> t = pingNode(addr, node.id(), clientNodeId, 0, true);
 
                 if (t == null)
                     // Remote node left topology.
@@ -824,18 +840,56 @@ class ServerImpl extends TcpDiscoveryImpl {
      * @param addr Address of the node.
      * @param nodeId Node ID to ping. In case when client node ID is not null this node ID is an ID of the router node.
      * @param clientNodeId Client node ID.
+     * @param timeout Timeout on operation in milliseconds. If 0, a value based on {@link TcpDiscoverySpi} is used.
+     * @param logError Boolean flag indicating whether information should be printed into the node log.
      * @return ID of the remote node and "client exists" flag if node alive or {@code null} if the remote node has
      *         left a topology during the ping process.
      * @throws IgniteCheckedException If an error occurs.
      */
-    @Nullable private IgniteBiTuple<UUID, Boolean> pingNode(InetSocketAddress addr, @Nullable UUID nodeId,
-        @Nullable UUID clientNodeId) throws IgniteCheckedException {
+    @Nullable private IgniteBiTuple<UUID, Boolean> pingNode(
+        InetSocketAddress addr,
+        @Nullable UUID nodeId,
+        @Nullable UUID clientNodeId,
+        long timeout,
+        boolean logError
+    ) throws IgniteCheckedException {
+        return pingNode(addr, nodeId, clientNodeId, timeout, spi.getReconnectCount(), 0, logError);
+    }
+
+    /**
+     * Pings the node by its address to see if it's alive.
+     *
+     * @param addr Address of the node.
+     * @param nodeId Node ID to ping. In case when client node ID is not null this node ID is an ID of the router node.
+     * @param clientNodeId Client node ID.
+     * @param timeout Timeout on operation in milliseconds. If 0, a value based on {@link TcpDiscoverySpi} is used.
+     * @param reconnectAttempts Reconnects number.
+     * @param reconDelayRatio Part of ping attempt timeout spent on waiting before actual reconnection try.
+     * @param logError Boolean flag indicating whether information should be printed into the node log.
+     * @return ID of the remote node and "client exists" flag if node alive or {@code null} if the remote node has
+     *         left a topology during the ping process.
+     * @throws IgniteCheckedException If an error occurs.
+     */
+    @Nullable private IgniteBiTuple<UUID, Boolean> pingNode(
+        InetSocketAddress addr,
+        @Nullable UUID nodeId,
+        @Nullable UUID clientNodeId,
+        long timeout,
+        int reconnectAttempts,
+        float reconDelayRatio,
+        boolean logError
+    ) throws IgniteCheckedException {
+        long timeoutThreshold = timeout > 0 ? System.nanoTime() + U.millisToNanos(timeout) : 0;
+
+        assert reconnectAttempts > 0;
         assert addr != null;
+        assert timeout >= 0;
+        assert reconDelayRatio >= 0.0f;
+
+        long attemptTimeout = (long)(timeout * (1.0f - reconDelayRatio)) / reconnectAttempts;
+        long attemptDelayTimeout = reconnectAttempts > 1 ? (long)(timeout * reconDelayRatio) / (reconnectAttempts - 1) : 0;
 
         UUID locNodeId = getLocalNodeId();
-
-        IgniteSpiOperationTimeoutHelper timeoutHelper = new IgniteSpiOperationTimeoutHelper(spi,
-            clientNodeId == null);
 
         if (F.contains(spi.locNodeAddrs, addr)) {
             if (clientNodeId == null)
@@ -847,6 +901,10 @@ class ServerImpl extends TcpDiscoveryImpl {
                 return F.t(getLocalNodeId(), false);
 
             boolean clientPingRes;
+
+            IgniteSpiOperationTimeoutHelper timeoutHelper = timeout == 0
+                ? new IgniteSpiOperationTimeoutHelper(spi, clientNodeId == null)
+                : new IgniteSpiOperationTimeoutHelper(timeout);
 
             try {
                 clientPingRes = clientWorker.ping(timeoutHelper);
@@ -876,9 +934,11 @@ class ServerImpl extends TcpDiscoveryImpl {
 
                 int reconCnt = 0;
 
-                boolean openedSock = false;
-
                 while (true) {
+                    IgniteSpiOperationTimeoutHelper timeoutHelper = timeout == 0
+                        ? new IgniteSpiOperationTimeoutHelper(spi, clientNodeId == null)
+                        : new IgniteSpiOperationTimeoutHelper(attemptTimeout);
+
                     try {
                         if (addr.isUnresolved())
                             addr = new InetSocketAddress(InetAddress.getByName(addr.getHostName()), addr.getPort());
@@ -887,15 +947,12 @@ class ServerImpl extends TcpDiscoveryImpl {
 
                         fut.sock = sock;
 
-                        sock = spi.openSocket(sock, addr, timeoutHelper);
+                        TcpDiscoveryIoSession ses = spi.openSession(sock, addr, timeoutHelper);
 
-                        openedSock = true;
-
-                        spi.writeToSocket(sock, new TcpDiscoveryPingRequest(locNodeId, clientNodeId),
+                        spi.writeMessage(ses, new TcpDiscoveryPingRequest(locNodeId, clientNodeId),
                             timeoutHelper.nextTimeoutChunk(spi.getSocketTimeout()));
 
-                        TcpDiscoveryPingResponse res = spi.readMessage(sock, null, timeoutHelper.nextTimeoutChunk(
-                            spi.getAckTimeout()));
+                        TcpDiscoveryPingResponse res = spi.readMessage(ses, timeoutHelper.nextTimeoutChunk(spi.getAckTimeout()));
 
                         if (locNodeId.equals(res.creatorNodeId())) {
                             if (log.isDebugEnabled())
@@ -911,9 +968,11 @@ class ServerImpl extends TcpDiscoveryImpl {
                         return t;
                     }
                     catch (IOException | IgniteCheckedException e) {
+                        String errMsgPrefix = "Failed to ping node [nodeId=" + nodeId + ", address=" + addr + "]. ";
+
                         if (nodeId != null && !nodeAlive(nodeId)) {
-                            log.warning("Failed to ping node [nodeId=" + nodeId + "]. Node has left or is " +
-                                "leaving topology. Cause: " + e.getMessage());
+                            logPingError(errMsgPrefix + "Node has left or is leaving topology. " +
+                                "Cause: " + e.getMessage(), logError);
 
                             fut.onDone((IgniteBiTuple<UUID, Boolean>)null);
 
@@ -927,29 +986,23 @@ class ServerImpl extends TcpDiscoveryImpl {
 
                         reconCnt++;
 
-                        if (!openedSock && reconCnt == 2) {
-                            log.warning("Failed to ping node [nodeId=" + nodeId + "]. Was unable to open the " +
-                                "socket at all. Cause: " + e.getMessage());
+                        if ((timeoutThreshold > 0 && System.nanoTime() >= timeoutThreshold) || (spi.failureDetectionTimeoutEnabled()
+                            && IgniteSpiOperationTimeoutHelper.checkFailureTimeoutReached(e))) {
+                            logPingError(errMsgPrefix + "Reached the timeout " +
+                                (timeout == 0 ? spi.failureDetectionTimeout() : timeout) +
+                                "ms. Cause: " + e.getMessage(), logError);
 
                             break;
                         }
-
-                        if (spi.failureDetectionTimeoutEnabled() && timeoutHelper.checkFailureTimeoutReached(e)) {
-                            log.warning("Failed to ping node [nodeId=" + nodeId + "]. Reached the timeout " +
-                                spi.failureDetectionTimeout() + "ms. Cause: " + e.getMessage());
-
-                            break;
-                        }
-                        else if (!spi.failureDetectionTimeoutEnabled() && reconCnt == spi.getReconnectCount()) {
-                            log.warning("Failed to ping node [nodeId=" + nodeId + "]. Reached the reconnection " +
-                                "count " + spi.getReconnectCount() + ". Cause: " + e.getMessage());
+                        else if (reconCnt >= reconnectAttempts) {
+                            logPingError(errMsgPrefix + "Max reconnect attempts have been reached: " + reconnectAttempts
+                                + ". Cause: " + e.getMessage(), logError);
 
                             break;
                         }
 
                         if (spi.isNodeStopping0()) {
-                            log.warning("Failed to ping node [nodeId=" + nodeId + "]. Current node is " +
-                                "stopping. Cause: " + e.getMessage());
+                            logPingError(errMsgPrefix + "Current node is stopping. Cause: " + e.getMessage(), logError);
 
                             break;
                         }
@@ -957,6 +1010,9 @@ class ServerImpl extends TcpDiscoveryImpl {
                     finally {
                         U.closeQuiet(sock);
                     }
+
+                    if (attemptDelayTimeout > 0)
+                        U.sleep(attemptDelayTimeout);
                 }
             }
             catch (Throwable t) {
@@ -980,14 +1036,22 @@ class ServerImpl extends TcpDiscoveryImpl {
         }
     }
 
+    /** */
+    private void logPingError(String msg, boolean logError) {
+        if (logError)
+            log.warning(msg);
+        else if (log.isDebugEnabled())
+            log.debug(msg);
+    }
+
     /**
      * Interrupts all existed 'ping' request for the given node.
      *
      * @param node Node that may be pinged.
      */
     private void interruptPing(TcpDiscoveryNode node) {
-        for (InetSocketAddress addr : spi.getNodeAddresses(node)) {
-            GridPingFutureAdapter fut = pingMap.get(addr);
+        for (InetSocketAddress addr : spi.getAllNodeAddresses(node)) {
+            GridPingFutureAdapter<?> fut = pingMap.get(addr);
 
             if (fut != null && fut.sock != null) {
                 if (fut.nodeId == null || fut.nodeId.equals(node.id()))
@@ -1004,33 +1068,16 @@ class ServerImpl extends TcpDiscoveryImpl {
 
     /** {@inheritDoc} */
     @Override public void sendCustomEvent(DiscoverySpiCustomMessage evt) {
-        try {
-            TcpDiscoveryCustomEventMessage msg;
+        TcpDiscoveryCustomEventMessage msg;
 
-            if (((CustomMessageWrapper)evt).delegate() instanceof DiscoveryServerOnlyCustomMessage)
-                msg = new TcpDiscoveryServerOnlyCustomEventMessage(getLocalNodeId(), evt,
-                    U.marshal(spi.marshaller(), evt));
-            else
-                msg = new TcpDiscoveryCustomEventMessage(getLocalNodeId(), evt,
-                    U.marshal(spi.marshaller(), evt));
+        DiscoverySpiCustomMessage customMsg = U.unwrapCustomMessage(evt);
 
-            Span rootSpan = tracing.create(TraceableMessagesTable.traceName(msg.getClass()))
-                .addTag(SpanTags.tag(SpanTags.EVENT_NODE, SpanTags.ID), () -> getLocalNodeId().toString())
-                .addTag(SpanTags.tag(SpanTags.EVENT_NODE, SpanTags.CONSISTENT_ID),
-                    () -> locNode.consistentId().toString())
-                .addTag(SpanTags.MESSAGE_CLASS, () -> ((CustomMessageWrapper)evt).delegate().getClass().getSimpleName())
-                .addLog(() -> "Created");
+        if (customMsg instanceof DiscoveryServerOnlyCustomMessage)
+            msg = new TcpDiscoveryServerOnlyCustomEventMessage(getLocalNodeId(), evt);
+        else
+            msg = new TcpDiscoveryCustomEventMessage(getLocalNodeId(), evt);
 
-            // This root span will be parent both from local and remote nodes.
-            msg.spanContainer().serializedSpanBytes(tracing.serialize(rootSpan));
-
-            msgWorker.addMessage(msg);
-
-            rootSpan.addLog(() -> "Sent").end();
-        }
-        catch (IgniteCheckedException e) {
-            throw new IgniteSpiException("Failed to marshal custom event: " + evt, e);
-        }
+        msgWorker.addMessage(msg);
     }
 
     /** {@inheritDoc} */
@@ -1053,7 +1100,7 @@ class ServerImpl extends TcpDiscoveryImpl {
     /** {@inheritDoc} */
     @Override protected void onMessageExchanged() {
         if (spi.failureDetectionTimeoutEnabled() && locNode != null)
-            locNode.lastExchangeTime(U.currentTimeMillis(), System.nanoTime());
+            locNode.lastExchangeTime(System.nanoTime());
     }
 
     /**
@@ -1070,8 +1117,8 @@ class ServerImpl extends TcpDiscoveryImpl {
 
         if (nodeAlive) {
             synchronized (mux) {
-                nodeAlive = !F.transform(failedNodes.keySet(), F.node2id()).contains(nodeId) &&
-                    !F.transform(leavingNodes, F.node2id()).contains(nodeId);
+                nodeAlive = !F.transform(failedNodes.keySet(), node2id()).contains(nodeId) &&
+                    !F.transform(leavingNodes, node2id()).contains(nodeId);
             }
         }
 
@@ -1106,17 +1153,11 @@ class ServerImpl extends TcpDiscoveryImpl {
 
         DiscoveryDataPacket discoveryData = spi.collectExchangeData(new DiscoveryDataPacket(getLocalNodeId()));
 
+        // Set initial metrics for node validation.
+        // TODO : Revise in https://issues.apache.org/jira/browse/IGNITE-28965
+        locNode.setMetrics(spi.metricsProvider.metrics());
+
         TcpDiscoveryJoinRequestMessage joinReqMsg = new TcpDiscoveryJoinRequestMessage(locNode, discoveryData);
-
-        joinReqMsg.spanContainer().span(
-            tracing.create(TraceableMessagesTable.traceName(joinReqMsg.getClass()))
-                .addTag(SpanTags.tag(SpanTags.EVENT_NODE, SpanTags.ID), () -> locNode.id().toString())
-                .addTag(SpanTags.tag(SpanTags.EVENT_NODE, SpanTags.CONSISTENT_ID),
-                    () -> locNode.consistentId().toString())
-                .addLog(() -> "Created")
-        );
-
-        tracing.messages().beforeSend(joinReqMsg);
 
         while (true) {
             if (!sendJoinRequestMessage(joinReqMsg)) {
@@ -1130,13 +1171,13 @@ class ServerImpl extends TcpDiscoveryImpl {
                 FutureTask<Void> fut = msgWorker.addTask(new FutureTask<Void>() {
                     @Override protected Void body() {
                         pendingCustomMsgs.clear();
-                        msgWorker.pendingMsgs.reset(null, null, null);
-                        msgWorker.next = null;
+                        msgWorker.pendingMsgs.reset(null);
+                        msgWorker.newNextNode(null);
                         failedNodes.clear();
                         leavingNodes.clear();
                         failedNodesMsgSent.clear();
 
-                        locNode.attributes().remove(IgniteNodeAttributes.ATTR_SECURITY_CREDENTIALS);
+                        clearNodeSensitiveData(locNode);
 
                         locNode.order(1);
                         locNode.internalOrder(1);
@@ -1157,7 +1198,7 @@ class ServerImpl extends TcpDiscoveryImpl {
                             mux.notifyAll();
                         }
 
-                        notifyDiscovery(EVT_NODE_JOINED, 1, locNode, joinReqMsg.spanContainer());
+                        notifyDiscovery(EVT_NODE_JOINED, 1, locNode);
 
                         return null;
                     }
@@ -1242,11 +1283,6 @@ class ServerImpl extends TcpDiscoveryImpl {
 
         if (log.isDebugEnabled())
             log.debug("Discovery SPI has been connected to topology with order: " + locNode.internalOrder());
-
-        joinReqMsg.spanContainer().span()
-            .addTag(SpanTags.tag(SpanTags.NODE, SpanTags.ORDER), () -> String.valueOf(locNode.order()))
-            .addLog(() -> "Joined to ring")
-            .end();
     }
 
     /**
@@ -1296,16 +1332,7 @@ class ServerImpl extends TcpDiscoveryImpl {
                 try {
                     IgniteSpiOperationTimeoutHelper timeoutHelper = new IgniteSpiOperationTimeoutHelper(spi, true);
 
-                    Integer res;
-
-                    try {
-                        SecurityUtils.serializeVersion(1);
-
-                        res = sendMessageDirectly(joinMsg, addr, timeoutHelper);
-                    }
-                    finally {
-                        SecurityUtils.restoreDefaultSerializeVersion();
-                    }
+                    Integer res = sendMessageDirectly(joinMsg, addr, timeoutHelper);
 
                     assert res != null;
 
@@ -1324,9 +1351,10 @@ class ServerImpl extends TcpDiscoveryImpl {
 
                             break;
                         case RES_OK:
-                            if (log.isDebugEnabled())
+                            if (log.isDebugEnabled()) {
                                 log.debug("Join request message has been sent to address [addr=" + addr +
                                     ", req=" + joinMsg + ']');
+                            }
 
                             // Join request sending succeeded, wait for response from topology.
                             return true;
@@ -1462,32 +1490,28 @@ class ServerImpl extends TcpDiscoveryImpl {
             // since remote node may leave in the middle of the first iteration.
             joinReqSent = false;
 
-            boolean openSock = false;
+            boolean openSes = false;
 
-            Socket sock = null;
+            TcpDiscoveryIoSession ses = null;
 
             try {
                 long tsNanos = System.nanoTime();
 
-                sock = spi.openSocket(addr, timeoutHelper);
+                ses = spi.openSession(addr, timeoutHelper);
 
-                openSock = true;
+                openSes = true;
 
-                TcpDiscoveryHandshakeRequest req = new TcpDiscoveryHandshakeRequest(locNodeId);
+                TcpDiscoveryHandshakeRequest req = new TcpDiscoveryHandshakeRequest(locNodeId, locNode.features());
 
                 // Handshake.
-                spi.writeToSocket(sock, req, timeoutHelper.nextTimeoutChunk(spi.getSocketTimeout()));
+                spi.writeMessage(ses, req, timeoutHelper.nextTimeoutChunk(spi.getSocketTimeout()));
 
-                TcpDiscoveryHandshakeResponse res = spi.readMessage(sock, null, timeoutHelper.nextTimeoutChunk(
-                    ackTimeout0));
+                TcpDiscoveryHandshakeResponse res = spi.readHandshakeResponse(ses, timeoutHelper.nextTimeoutChunk(ackTimeout0));
+
+                ses.applyMessageSerializationContext(res.nodeFeatures());
 
                 if (msg instanceof TcpDiscoveryJoinRequestMessage) {
                     boolean ignore = false;
-
-                    // During marshalling, SPI didn't know whether all nodes support compression as we didn't join yet.
-                    // The only way to know is passing flag directly with handshake response.
-                    if (!res.isDiscoveryDataPacketCompression())
-                        ((TcpDiscoveryJoinRequestMessage)msg).gridDiscoveryData().unzipData(log);
 
                     synchronized (mux) {
                         for (TcpDiscoveryNode failedNode : failedNodes.keySet()) {
@@ -1516,7 +1540,7 @@ class ServerImpl extends TcpDiscoveryImpl {
                 // Send message.
                 tsNanos = System.nanoTime();
 
-                spi.writeToSocket(sock, msg, timeoutHelper.nextTimeoutChunk(spi.getSocketTimeout()));
+                spi.writeMessage(ses, msg, timeoutHelper.nextTimeoutChunk(spi.getSocketTimeout()));
 
                 long tsNanos0 = System.nanoTime();
 
@@ -1524,16 +1548,17 @@ class ServerImpl extends TcpDiscoveryImpl {
                     debugLog(msg, "Message has been sent directly to address [msg=" + msg + ", addr=" + addr +
                         ", rmtNodeId=" + res.creatorNodeId() + ']');
 
-                if (log.isDebugEnabled())
+                if (log.isDebugEnabled()) {
                     log.debug("Message has been sent directly to address [msg=" + msg + ", addr=" + addr +
                         ", rmtNodeId=" + res.creatorNodeId() + ']');
+                }
 
                 // Connection has been established, but
                 // join request may not be unmarshalled on remote host.
                 // E.g. due to class not found issue.
                 joinReqSent = msg instanceof TcpDiscoveryJoinRequestMessage;
 
-                int receipt = spi.readReceipt(sock, timeoutHelper.nextTimeoutChunk(ackTimeout0));
+                int receipt = spi.readReceipt(ses, timeoutHelper.nextTimeoutChunk(ackTimeout0));
 
                 spi.stats.onMessageSent(msg, U.nanosToMillis(tsNanos0 - tsNanos));
 
@@ -1563,6 +1588,16 @@ class ServerImpl extends TcpDiscoveryImpl {
 
                 errs.add(e);
 
+                if (e instanceof UnsupportedNodeVersionException unsupportedVerEx) {
+                    LT.error(log, e, "Failed to initialize a connection with the remote node. The remote node is running" +
+                        " components with an incompatible versions, so the nodes cannot agree on serialization protocol" +
+                        " [rmtAddr=" + addr + ", errMsg=" + unsupportedVerEx.getMessage() + ']');
+
+                    throw new IgniteException("Failed to initialize a connection with the remote node. The remote node" +
+                        " is running components with an incompatible versions, so the nodes cannot agree on a serialization" +
+                        " protocol [rmtAddr=" + addr + ", errMsg=" + unsupportedVerEx.getMessage() + ']', e);
+                }
+
                 if (X.hasCause(e, SSLException.class)) {
                     if (--sslConnectAttempts == 0)
                         throw new IgniteException("Unable to establish secure connection. " +
@@ -1585,13 +1620,13 @@ class ServerImpl extends TcpDiscoveryImpl {
                     break;
                 }
 
-                if (spi.failureDetectionTimeoutEnabled() && timeoutHelper.checkFailureTimeoutReached(e))
+                if (spi.failureDetectionTimeoutEnabled() && IgniteSpiOperationTimeoutHelper.checkFailureTimeoutReached(e))
                     break;
 
                 if (!spi.failureDetectionTimeoutEnabled() && ++reconCnt == spi.getReconnectCount())
                     break;
 
-                if (!openSock) {
+                if (!openSes) {
                     // Reconnect for the second time, if connection is not established.
                     if (connectAttempts < 2) {
                         connectAttempts++;
@@ -1611,7 +1646,7 @@ class ServerImpl extends TcpDiscoveryImpl {
                 }
             }
             finally {
-                U.closeQuiet(sock);
+                U.closeQuiet(ses);
             }
         }
 
@@ -1631,7 +1666,7 @@ class ServerImpl extends TcpDiscoveryImpl {
     }
 
     /**
-     * Marshalls credentials with discovery SPI marshaller (will replace attribute value).
+     * Marshals credentials with discovery SPI marshaller (will replace attribute value).
      *
      * @param node Node to marshall credentials for.
      * @param cred Credentials for marshall.
@@ -1652,7 +1687,7 @@ class ServerImpl extends TcpDiscoveryImpl {
     }
 
     /**
-     * Unmarshalls credentials with discovery SPI marshaller (will not replace attribute value).
+     * Unmarshals credentials with discovery SPI marshaller (will not replace attribute value).
      *
      * @param node Node to unmarshall credentials for.
      * @return Security credentials.
@@ -1673,22 +1708,13 @@ class ServerImpl extends TcpDiscoveryImpl {
     }
 
     /**
-     * @param type Event type.
-     * @param topVer Topology version.
-     * @param node Event node.
-     */
-    private void notifyDiscovery(int type, long topVer, TcpDiscoveryNode node) {
-        notifyDiscovery(type, topVer, node, null);
-    }
-
-    /**
      * Notify external listener on discovery event.
      *
      * @param type Discovery event type. See {@link org.apache.ignite.events.DiscoveryEvent} for more details.
      * @param topVer Topology version.
      * @param node Remote node this event is connected with.
      */
-    private boolean notifyDiscovery(int type, long topVer, TcpDiscoveryNode node, SpanContainer spanContainer) {
+    private boolean notifyDiscovery(int type, long topVer, TcpDiscoveryNode node) {
         assert type > 0;
         assert node != null;
 
@@ -1699,24 +1725,24 @@ class ServerImpl extends TcpDiscoveryImpl {
         DebugLogger log = type == EVT_NODE_METRICS_UPDATED ? traceLog : debugLog;
 
         if (lsnr != null && node.visible() && (spiState == CONNECTED || spiState == DISCONNECTING)) {
-            if (log.isDebugEnabled())
+            if (log.isDebugEnabled()) {
                 log.debug("Discovery notification [node=" + node + ", spiState=" + spiState +
                     ", type=" + U.gridEventName(type) + ", topVer=" + topVer + ']');
+            }
 
             Collection<ClusterNode> top = upcast(ring.visibleNodes());
 
-            Map<Long, Collection<ClusterNode>> hist = updateTopologyHistory(topVer, top);
+            NavigableMap<Long, Collection<ClusterNode>> hist = updateTopologyHistory(topVer, top);
 
             lsnr.onDiscovery(
-                new DiscoveryNotification(type, topVer, node, top, hist, null, spanContainer)
+                new DiscoveryNotification(type, topVer, node, top, hist, null)
             );
 
             return true;
         }
-        else {
-            if (log.isDebugEnabled())
-                log.debug("Skipped discovery notification [node=" + node + ", spiState=" + spiState +
-                    ", type=" + U.gridEventName(type) + ", topVer=" + topVer + ']');
+        else if (log.isDebugEnabled()) {
+            log.debug("Skipped discovery notification [node=" + node + ", spiState=" + spiState +
+                ", type=" + U.gridEventName(type) + ", topVer=" + topVer + ']');
         }
 
         return false;
@@ -1729,7 +1755,7 @@ class ServerImpl extends TcpDiscoveryImpl {
      * @param top Topology snapshot.
      * @return Copy of updated topology history.
      */
-    @Nullable private Map<Long, Collection<ClusterNode>> updateTopologyHistory(long topVer, Collection<ClusterNode> top) {
+    @Nullable private NavigableMap<Long, Collection<ClusterNode>> updateTopologyHistory(long topVer, Collection<ClusterNode> top) {
         synchronized (mux) {
             if (topHist.containsKey(topVer))
                 return null;
@@ -1812,7 +1838,7 @@ class ServerImpl extends TcpDiscoveryImpl {
 
             TcpDiscoveryNode coord = resolveCoordinator();
 
-            if (log.isInfoEnabled())
+            if (log.isInfoEnabled()) {
                 log.info("Discovery SPI statistics [statistics=" + spi.stats + ", spiState=" + spiStateCopy() +
                     ", coord=" + coord +
                     ", next=" + (msgWorker != null ? msgWorker.next : "N/A") +
@@ -1828,6 +1854,7 @@ class ServerImpl extends TcpDiscoveryImpl {
                     ", lastUpdate=" + (locNode != null ? U.format(locNode.lastUpdateTime()) : "N/A") +
                     ", heapFree=" + runtime.freeMemory() / (1024 * 1024) +
                     "M, heapTotal=" + runtime.maxMemory() / (1024 * 1024) + "M]");
+            }
         }
     }
 
@@ -1839,9 +1866,8 @@ class ServerImpl extends TcpDiscoveryImpl {
     private void prepareNodeAddedMessage(
         TcpDiscoveryAbstractMessage msg,
         UUID destNodeId,
-        @Nullable Collection<PendingMessage> msgs,
-        @Nullable IgniteUuid discardCustomMsgId
-        ) {
+        @Nullable Collection<PendingMessage> msgs
+    ) {
         assert destNodeId != null;
 
         if (msg instanceof TcpDiscoveryNodeAddedMessage) {
@@ -1866,21 +1892,27 @@ class ServerImpl extends TcpDiscoveryImpl {
 
                 nodeAddedMsg.topology(topToSnd);
 
-                Collection<TcpDiscoveryAbstractMessage> msgs0 = null;
-
                 if (msgs != null) {
-                    msgs0 = new ArrayList<>(msgs.size());
+                    Collection<TcpDiscoveryAbstractMessage> msgs0 = new ArrayList<>(msgs.size());
 
                     for (PendingMessage pendingMsg : msgs) {
-                        if (pendingMsg.msg != null)
+                        if (pendingMsg.msg == null)
+                            continue;
+
+                        if (pendingMsg.msg == nodeAddedMsg) {
+                            TcpDiscoveryNodeAddedMessage msg0 = (TcpDiscoveryNodeAddedMessage)pendingMsg.msg;
+                            msg0 = new TcpDiscoveryNodeAddedMessage(msg0);
+                            // Removes message self-inclusion and prevents infinite write/read message cycles and stack overflow.
+                            msg0.messages(null);
+
+                            msgs0.add(msg0);
+                        }
+                        else
                             msgs0.add(pendingMsg.msg);
                     }
-                }
 
-                // No need to send discardMsgId because we already filtered out
-                // cleaned up messages.
-                // TODO IGNITE-11271
-                nodeAddedMsg.messages(msgs0, null, discardCustomMsgId);
+                    nodeAddedMsg.messages(msgs0);
+                }
 
                 Map<Long, Collection<ClusterNode>> hist;
 
@@ -1888,7 +1920,7 @@ class ServerImpl extends TcpDiscoveryImpl {
                     hist = new TreeMap<>(topHist);
                 }
 
-                nodeAddedMsg.topologyHistory(hist);
+                nodeAddedMsg.topologyHistory(downcast(hist));
             }
         }
     }
@@ -1903,8 +1935,7 @@ class ServerImpl extends TcpDiscoveryImpl {
 
             nodeAddedMsg.topology(null);
             nodeAddedMsg.topologyHistory(null);
-            nodeAddedMsg.messages(null, null, null);
-            nodeAddedMsg.clearUnmarshalledDiscoveryData();
+            nodeAddedMsg.messages(null);
         }
     }
 
@@ -1956,10 +1987,7 @@ class ServerImpl extends TcpDiscoveryImpl {
 
     /** {@inheritDoc} */
     @Override public void brakeConnection() {
-        Socket sock = msgWorker.sock;
-
-        if (sock != null)
-            U.closeQuiet(sock);
+        U.closeQuiet(msgWorker.ses);
     }
 
     /** {@inheritDoc} */
@@ -2023,8 +2051,8 @@ class ServerImpl extends TcpDiscoveryImpl {
     @Override public void updateMetrics(UUID nodeId,
         ClusterMetrics metrics,
         Map<Integer, CacheMetrics> cacheMetrics,
-        long tsNanos)
-    {
+        long tsNanos
+    ) {
         assert nodeId != null;
         assert metrics != null;
 
@@ -2043,26 +2071,47 @@ class ServerImpl extends TcpDiscoveryImpl {
     }
 
     /**
-     * <strong>FOR TEST ONLY!!!</strong>
-     * <p>
-     * Simulates situation when next node is still alive but is bypassed
-     * since it has been excluded from the ring, possibly, due to short time
-     * network problems.
-     * <p>
-     * This method is intended for test purposes only.
+     * @throws IgniteSpiException If failed.
      */
-    void forceNextNodeFailure() {
-        U.warn(log, "Next node will be forcibly failed (if any).");
+    private final void registerLocalNodeAddress() throws IgniteSpiException {
+        long spiJoinTimeout = spi.getJoinTimeout();
 
-        TcpDiscoveryNode next;
+        // Make sure address registration succeeded.
+        // ... but limit it if join timeout is configured.
+        long startNanos = spiJoinTimeout > 0 ? System.nanoTime() : 0;
 
-        synchronized (mux) {
-            next = ring.nextNode(failedNodes.keySet());
+        while (true) {
+            try {
+                spi.ipFinder.initializeLocalAddresses(
+                    U.resolveAddresses(spi.getAddressResolver(), locNode.socketAddresses()));
+
+                // Success.
+                break;
+            }
+            catch (IllegalStateException e) {
+                throw new IgniteSpiException("Failed to register local node address with IP finder: " +
+                    locNode.socketAddresses(), e);
+            }
+            catch (IgniteSpiException e) {
+                LT.error(log, e, "Failed to register local node address in IP finder on start " +
+                    "(retrying every " + spi.getReconnectDelay() + " ms; " +
+                    "change 'reconnectDelay' to configure the frequency of retries).");
+            }
+
+            if (spiJoinTimeout > 0 && U.millisSinceNanos(startNanos) > spiJoinTimeout)
+                throw new IgniteSpiException(
+                    "Failed to register local addresses with IP finder within join timeout " +
+                        "(make sure IP finder configuration is correct, and operating system firewalls are disabled " +
+                        "on all host machines, or consider increasing 'joinTimeout' configuration property) " +
+                        "[joinTimeout=" + spiJoinTimeout + ']');
+
+            try {
+                U.sleep(spi.getReconnectDelay());
+            }
+            catch (IgniteInterruptedCheckedException e) {
+                throw new IgniteSpiException("Thread has been interrupted.", e);
+            }
         }
-
-        if (next != null)
-            msgWorker.addMessage(new TcpDiscoveryNodeFailedMessage(getLocalNodeId(), next.id(),
-                next.internalOrder()));
     }
 
     /**
@@ -2162,37 +2211,6 @@ class ServerImpl extends TcpDiscoveryImpl {
             !(msg instanceof TcpDiscoveryConnectionCheckMessage);
     }
 
-    /**
-     * Checks if two given {@link SecurityPermissionSet} objects contain the same permissions.
-     * Each permission belongs to one of three groups : cache, task or system.
-     *
-     * @param locPerms The first set of permissions.
-     * @param rmtPerms The second set of permissions.
-     * @return {@code True} if given parameters contain the same permissions, {@code False} otherwise.
-     */
-    private boolean permissionsEqual(@Nullable SecurityPermissionSet locPerms,
-        @Nullable SecurityPermissionSet rmtPerms) {
-        if (locPerms == null || rmtPerms == null)
-            return false;
-
-        boolean dfltAllowMatch = locPerms.defaultAllowAll() == rmtPerms.defaultAllowAll();
-
-        boolean bothHaveSamePerms = F.eqNotOrdered(rmtPerms.systemPermissions(), locPerms.systemPermissions()) &&
-            F.eqNotOrdered(rmtPerms.cachePermissions(), locPerms.cachePermissions()) &&
-            F.eqNotOrdered(rmtPerms.taskPermissions(), locPerms.taskPermissions());
-
-        return dfltAllowMatch && bothHaveSamePerms;
-    }
-
-    /**
-     * @param msg Message.
-     * @param nodeId Node ID.
-     */
-    private static void removeMetrics(TcpDiscoveryMetricsUpdateMessage msg, UUID nodeId) {
-        msg.removeMetrics(nodeId);
-        msg.removeCacheMetrics(nodeId);
-    }
-
     /** {@inheritDoc} */
     @Override public String toString() {
         return S.toString(ServerImpl.class, this);
@@ -2228,7 +2246,7 @@ class ServerImpl extends TcpDiscoveryImpl {
          * Constructor.
          */
         private IpFinderCleaner() {
-            super(spi.ignite().name(), "tcp-disco-ip-finder-cleaner", log);
+            super(ctx.igniteInstanceName(), "tcp-disco-ip-finder-cleaner", log);
 
             setPriority(spi.threadPri);
         }
@@ -2270,7 +2288,7 @@ class ServerImpl extends TcpDiscoveryImpl {
                         ring.allNodes(),
                         new C1<TcpDiscoveryNode, Collection<InetSocketAddress>>() {
                             @Override public Collection<InetSocketAddress> apply(TcpDiscoveryNode node) {
-                                return node.clientRouterNodeId() == null ? spi.getNodeAddresses(node) :
+                                return node.clientRouterNodeId() == null ? spi.getAllNodeAddresses(node) :
                                     Collections.emptyList();
                             }
                         }
@@ -2288,7 +2306,7 @@ class ServerImpl extends TcpDiscoveryImpl {
 
                         if (res == null) {
                             try {
-                                res = pingNode(addr, null, null) != null;
+                                res = pingNode(addr, null, null, 0, false) != null;
                             }
                             catch (IgniteCheckedException e) {
                                 if (log.isDebugEnabled())
@@ -2426,8 +2444,40 @@ class ServerImpl extends TcpDiscoveryImpl {
     }
 
     /** */
-    private static WorkersRegistry getWorkerRegistry(TcpDiscoverySpi spi) {
-        return spi.ignite() instanceof IgniteEx ? ((IgniteEx)spi.ignite()).context().workersRegistry() : null;
+    private static void enrichNodeWithAttribute(TcpDiscoveryNode node, String attrName, @Nullable Object attrVal) {
+        if (attrVal == null)
+            return;
+
+        Map<String, Object> attrs = new HashMap<>(node.getAttributes());
+
+        attrs.put(attrName, attrVal);
+
+        node.setAttributes(attrs);
+    }
+
+    /**
+     * Upcasts collection type.
+     *
+     * @param <P> Parent type.
+     * @param <C> Child type.
+     * @param c Initial collection.
+     * @return Resulting collection.
+     */
+    private static <P, C extends P> Collection<P> upcast(Collection<C> c) {
+        return (Collection<P>)c;
+    }
+
+    /**
+     * Downcasts type of map's collection value.
+     *
+     * @param <K> Map key type.
+     * @param <P> Parent type.
+     * @param <C> Child type.
+     * @param m Initial collections map.
+     * @return Resulting map.
+     */
+    private static <K, P, C extends P> Map<K, Collection<C>> downcast(Map<K, Collection<P>> m) {
+        return (Map<K, Collection<C>>)(Map)m;
     }
 
     /**
@@ -2473,36 +2523,6 @@ class ServerImpl extends TcpDiscoveryImpl {
                 if (addedMsg.gridDiscoveryData() != null)
                     addedMsg.clearDiscoveryData();
             }
-            else if (msg instanceof TcpDiscoveryNodeAddFinishedMessage) {
-                TcpDiscoveryNodeAddFinishedMessage addFinishMsg = (TcpDiscoveryNodeAddFinishedMessage)msg;
-
-                if (addFinishMsg.clientDiscoData() != null) {
-                    addFinishMsg = new TcpDiscoveryNodeAddFinishedMessage(addFinishMsg);
-
-                    msg = addFinishMsg;
-
-                    DiscoveryDataPacket discoData = addFinishMsg.clientDiscoData();
-
-                    Set<Integer> mrgdCmnData = new HashSet<>();
-                    Set<UUID> mrgdSpecData = new HashSet<>();
-
-                    boolean allMerged = false;
-
-                    for (TcpDiscoveryAbstractMessage msg0 : msgs) {
-
-                        if (msg0 instanceof TcpDiscoveryNodeAddFinishedMessage) {
-                            DiscoveryDataPacket existingDiscoData =
-                                ((TcpDiscoveryNodeAddFinishedMessage)msg0).clientDiscoData();
-
-                            if (existingDiscoData != null)
-                                allMerged = discoData.mergeDataFrom(existingDiscoData, mrgdCmnData, mrgdSpecData);
-                        }
-
-                        if (allMerged)
-                            break;
-                    }
-                }
-            }
             else if (msg instanceof TcpDiscoveryNodeLeftMessage)
                 clearClientAddFinished(msg.creatorNodeId());
             else if (msg instanceof TcpDiscoveryNodeFailedMessage)
@@ -2511,9 +2531,6 @@ class ServerImpl extends TcpDiscoveryImpl {
                 TcpDiscoveryCustomEventMessage msg0 = (TcpDiscoveryCustomEventMessage)msg;
 
                 msg = new TcpDiscoveryCustomEventMessage(msg0);
-
-                // We shoulgn't store deserialized message in the queue because of msg is transient.
-                ((TcpDiscoveryCustomEventMessage)msg).clearMessage();
             }
 
             synchronized (msgs) {
@@ -2549,8 +2566,8 @@ class ServerImpl extends TcpDiscoveryImpl {
          * @return Collection of messages.
          */
         @Nullable Collection<TcpDiscoveryAbstractMessage> messages(@Nullable IgniteUuid lastMsgId,
-            TcpDiscoveryNode node)
-        {
+            TcpDiscoveryNode node
+        ) {
             assert node != null && node.clientRouterNodeId() != null : node;
 
             if (lastMsgId == null) {
@@ -2628,7 +2645,7 @@ class ServerImpl extends TcpDiscoveryImpl {
 
                     TcpDiscoveryNodeAddedMessage msg0 = new TcpDiscoveryNodeAddedMessage(addedMsg);
 
-                    prepareNodeAddedMessage(msg0, destNodeId, null, null);
+                    prepareNodeAddedMessage(msg0, destNodeId, null);
 
                     msg0.topology(addedMsg.clientTopology());
 
@@ -2686,13 +2703,7 @@ class ServerImpl extends TcpDiscoveryImpl {
         private final Queue<PendingMessage> msgs = new ArrayDeque<>(MAX * 2);
 
         /** Processed custom message IDs. */
-        private Set<IgniteUuid> procCustomMsgs = new GridBoundedLinkedHashSet<>(MAX * 2);
-
-        /** Discarded message ID. */
-        private IgniteUuid discardId;
-
-        /** Discarded custom message ID. */
-        private IgniteUuid customDiscardId;
+        private final Set<IgniteUuid> procCustomMsgs = new GridBoundedLinkedHashSet<>(MAX * 2);
 
         /**
          * Adds pending message and shrinks queue if it exceeds limit
@@ -2702,42 +2713,15 @@ class ServerImpl extends TcpDiscoveryImpl {
          */
         void add(TcpDiscoveryAbstractMessage msg) {
             msgs.add(new PendingMessage(msg));
-
-            while (msgs.size() > MAX) {
-                PendingMessage queueHead = msgs.peek();
-
-                assert queueHead != null;
-
-                if (queueHead.customMsg && customDiscardId != null) {
-                    if (queueHead.id.equals(customDiscardId))
-                        customDiscardId = null;
-                }
-                else if (!queueHead.customMsg && discardId != null) {
-                    if (queueHead.id.equals(discardId))
-                        discardId = null;
-                }
-                else
-                    break;
-
-                msgs.poll();
-            }
         }
 
         /**
          * Resets pending messages.
          *
          * @param msgs Message.
-         * @param discardId Discarded message ID.
-         * @param customDiscardId Discarded custom event message ID.
          */
-        void reset(
-            @Nullable Collection<TcpDiscoveryAbstractMessage> msgs,
-            @Nullable IgniteUuid discardId,
-            @Nullable IgniteUuid customDiscardId
-        ) {
+        void reset(@Nullable Collection<TcpDiscoveryAbstractMessage> msgs) {
             this.msgs.clear();
-            this.customDiscardId = null;
-            this.discardId = null;
 
             if (msgs != null) {
                 for (TcpDiscoveryAbstractMessage msg : msgs) {
@@ -2746,9 +2730,6 @@ class ServerImpl extends TcpDiscoveryImpl {
                     this.msgs.add(pm);
                 }
             }
-
-            this.discardId = discardId;
-            this.customDiscardId = customDiscardId;
         }
 
         /**
@@ -2761,12 +2742,31 @@ class ServerImpl extends TcpDiscoveryImpl {
             if (!hasPendingMessage(custom, id))
                 return;
 
-            if (custom)
-                customDiscardId = id;
-            else
-                discardId = id;
+            IgniteUuid customDiscardId = custom ? id : null;
+            IgniteUuid discardId = custom ? null : id;
 
-            cleanup();
+            Iterator<PendingMessage> it = msgs.iterator();
+
+            while (it.hasNext()) {
+                PendingMessage msg = it.next();
+
+                if (msg.customMsg) {
+                    if (customDiscardId != null) {
+                        it.remove();
+
+                        if (Objects.equals(customDiscardId, msg.id))
+                            customDiscardId = null;
+                    }
+                }
+                else {
+                    if (discardId != null) {
+                        it.remove();
+
+                        if (Objects.equals(discardId, msg.id))
+                            discardId = null;
+                    }
+                }
+            }
         }
 
         /**
@@ -2784,132 +2784,34 @@ class ServerImpl extends TcpDiscoveryImpl {
         }
 
         /**
-         *
-         */
-        void cleanup() {
-            Iterator<PendingMessage> msgIt = msgs.iterator();
-
-            boolean skipMsg = discardId != null;
-            boolean skipCustomMsg = customDiscardId != null;
-
-            while (msgIt.hasNext()) {
-                PendingMessage msg = msgIt.next();
-
-                if (msg.customMsg) {
-                    if (skipCustomMsg) {
-                        assert customDiscardId != null;
-
-                        if (F.eq(customDiscardId, msg.id)) {
-                            msg.msg = null;
-
-                            if (msg.verified)
-                                return;
-                        }
-                    }
-                }
-                else {
-                    if (skipMsg) {
-                        assert discardId != null;
-
-                        if (F.eq(discardId, msg.id)) {
-                            msg.msg = null;
-
-                            if (msg.verified)
-                                return;
-                        }
-                    }
-                }
-            }
-        }
-
-        /**
          * Gets iterator for non-discarded messages.
          *
          * @return Non-discarded messages iterator.
          */
         @Override public Iterator<TcpDiscoveryAbstractMessage> iterator() {
-            return new SkipIterator();
+            return new PendingMessageIterator();
         }
 
         /**
          *
          */
-        private class SkipIterator implements Iterator<TcpDiscoveryAbstractMessage> {
-            /** Skip non-custom messages flag. */
-            private boolean skipMsg = discardId != null;
-
-            /** Skip custom messages flag. */
-            private boolean skipCustomMsg = customDiscardId != null;
-
+        private class PendingMessageIterator implements Iterator<TcpDiscoveryAbstractMessage> {
             /** Internal iterator. */
-            private Iterator<PendingMessage> msgIt = msgs.iterator();
-
-            /** Next message. */
-            private TcpDiscoveryAbstractMessage next;
-
-            {
-                advance();
-            }
+            private final Iterator<PendingMessage> msgIt = msgs.iterator();
 
             /** {@inheritDoc} */
             @Override public boolean hasNext() {
-                return next != null;
+                return msgIt.hasNext();
             }
 
             /** {@inheritDoc} */
             @Override public TcpDiscoveryAbstractMessage next() {
-                if (next == null)
-                    throw new NoSuchElementException();
-
-                TcpDiscoveryAbstractMessage next0 = next;
-
-                advance();
-
-                return next0;
+                return msgIt.next().msg;
             }
 
             /** {@inheritDoc} */
             @Override public void remove() {
                 throw new UnsupportedOperationException();
-            }
-
-            /**
-             * Advances iterator to the next available item.
-             */
-            private void advance() {
-                next = null;
-
-                while (msgIt.hasNext()) {
-                    PendingMessage msg0 = msgIt.next();
-
-                    if (msg0.customMsg) {
-                        if (skipCustomMsg) {
-                            assert customDiscardId != null;
-
-                            if (F.eq(customDiscardId, msg0.id) && msg0.verified)
-                                skipCustomMsg = false;
-
-                            continue;
-                        }
-                    }
-                    else {
-                        if (skipMsg) {
-                            assert discardId != null;
-
-                            if (F.eq(discardId, msg0.id) && msg0.verified)
-                                skipMsg = false;
-
-                            continue;
-                        }
-                    }
-
-                    if (msg0.msg == null)
-                        continue;
-
-                    next = msg0.msg;
-
-                    break;
-                }
             }
         }
     }
@@ -2917,9 +2819,24 @@ class ServerImpl extends TcpDiscoveryImpl {
     /**
      * Message worker for discovery messages processing.
      */
-    private class RingMessageWorker extends MessageWorker<TcpDiscoveryAbstractMessage> {
+    protected class RingMessageWorker extends MessageWorker<TcpDiscoveryAbstractMessage> {
+        /** */
+        private final Collection<Function<TcpDiscoveryJoinRequestMessage, IgniteNodeValidationResult>> nodeValidators = Arrays.asList(
+            this::validateByIgniteComponents,
+            this::validateByIgniteComponentsWithJoiningNodeData,
+            this::validateMarshallerName,
+            this::validateMarshallerSuid,
+            this::validateMarshallerCompactFooter,
+            this::validateStringSerializationVersion,
+            this::validateLateAffinityAssignment,
+            this::validateDataCenterId
+        );
+
         /** Next node. */
         private TcpDiscoveryNode next;
+
+        /** Next node addresses. */
+        private Collection<InetSocketAddress> nextAddrs;
 
         /** Pending messages. */
         private final PendingMessages pendingMsgs = new PendingMessages();
@@ -2933,11 +2850,14 @@ class ServerImpl extends TcpDiscoveryImpl {
         /** Force pending messages send. */
         private boolean forceSndPending;
 
-        /** Socket. */
-        private Socket sock;
+        /**
+         * This serializer is used exclusively for pre-serializing messages sent to clients. Pre-serialization is performed
+         * once for each message, after which the serialized message is reused for sending to all connected clients.
+         */
+        private final TcpDiscoveryMessageSerializer cliMsgSer = new TcpDiscoveryMessageSerializer(ctx);
 
-        /** Output stream. */
-        private OutputStream out;
+        /** IO session. */
+        private TcpDiscoveryIoSession ses;
 
         /** Last time status message has been sent. */
         private long lastTimeStatusMsgSentNanos;
@@ -2963,11 +2883,14 @@ class ServerImpl extends TcpDiscoveryImpl {
         /** Thread local variable indicates that discovery manager was notified after message processing. */
         private final ThreadLocal<Boolean> notifiedDiscovery = ThreadLocal.withInitial(() -> false);
 
-        /**
-         * @param log Logger.
-         */
-        private RingMessageWorker(IgniteLogger log) {
-            super("tcp-disco-msg-worker-[]", log, 10, getWorkerRegistry(spi));
+        /** */
+        RingMessageWorker(IgniteLogger log) {
+            this(log, new LinkedBlockingDeque<>());
+        }
+
+        /** */
+        protected RingMessageWorker(IgniteLogger log, BlockingDeque<TcpDiscoveryAbstractMessage> queue) {
+            super("tcp-disco-msg-worker-[]", log, 10, ctx.workersRegistry(), queue);
 
             setBeforeEachPollAction(() -> {
                 updateHeartbeat();
@@ -3031,22 +2954,8 @@ class ServerImpl extends TcpDiscoveryImpl {
                 return;
             }
 
-            if (msg instanceof TraceableMessage) {
-                TraceableMessage tMsg = (TraceableMessage) msg;
-
-                // If we read this message from socket.
-                if (fromSocket)
-                    tracing.messages().afterReceive(tMsg);
-                else { // If we're going to send this message.
-                    if (!msg.verified() && tMsg.spanContainer().serializedSpanBytes() == null) {
-                        Span rootSpan = tracing.create(TraceableMessagesTable.traceName(tMsg.getClass()))
-                            .end();
-
-                        // This root span will be parent both from local and remote nodes.
-                        tMsg.spanContainer().serializedSpanBytes(tracing.serialize(rootSpan));
-                    }
-                }
-            }
+            if (!fromSocket)
+                msg.attachOperationContextSnapshot(distrOpCtx.createSnapshot());
 
             boolean addFirst = msg.highPriority() && !ignoreHighPriority;
 
@@ -3081,6 +2990,9 @@ class ServerImpl extends TcpDiscoveryImpl {
                 if (log.isDebugEnabled())
                     log.debug("Message has been added to a worker's queue: " + msg);
             }
+
+            if (maxMsgQueueSizeMetric != null)
+                maxMsgQueueSizeMetric.update(queue.size());
         }
 
         /** */
@@ -3104,20 +3016,18 @@ class ServerImpl extends TcpDiscoveryImpl {
                         U.error(log, "TcpDiscoverSpi's message worker thread failed abnormally. " +
                             "Stopping the node in order to prevent cluster wide instability.", e);
 
-                        new Thread(new Runnable() {
-                            @Override public void run() {
-                                try {
-                                    IgnitionEx.stop(ignite.name(), true, ShutdownPolicy.IMMEDIATE, true);
+                        new IgniteThread(igniteInstanceName(), "node-stop-thread", () -> {
+                            try {
+                                IgnitionEx.stop(ignite.name(), true, ShutdownPolicy.IMMEDIATE, true);
 
-                                    U.log(log, "Stopped the node successfully in response to TcpDiscoverySpi's " +
-                                        "message worker thread abnormal termination.");
-                                }
-                                catch (Throwable e) {
-                                    U.error(log, "Failed to stop the node in response to TcpDiscoverySpi's " +
-                                        "message worker thread abnormal termination.", e);
-                                }
+                                U.log(log, "Stopped the node successfully in response to TcpDiscoverySpi's " +
+                                    "message worker thread abnormal termination.");
                             }
-                        }, "node-stop-thread").start();
+                            catch (Throwable nodeStopErr) {
+                                U.error(log, "Failed to stop the node in response to TcpDiscoverySpi's " +
+                                    "message worker thread abnormal termination.", nodeStopErr);
+                            }
+                        }).start();
                     }
                 }
 
@@ -3127,17 +3037,15 @@ class ServerImpl extends TcpDiscoveryImpl {
                 throw e;
             }
             finally {
-                if (spi.ignite() instanceof IgniteEx) {
-                    if (err == null && !spi.isNodeStopping0() && spiStateCopy() != DISCONNECTING)
-                        err = new IllegalStateException("Worker " + name() + " is terminated unexpectedly.");
+                if (err == null && !spi.isNodeStopping0() && spiStateCopy() != DISCONNECTING)
+                    err = new IllegalStateException("Worker " + name() + " is terminated unexpectedly.");
 
-                    FailureProcessor failure = ((IgniteEx)spi.ignite()).context().failure();
+                FailureProcessor failure = ctx.failure();
 
-                    if (err instanceof OutOfMemoryError)
-                        failure.process(new FailureContext(CRITICAL_ERROR, err));
-                    else if (err != null)
-                        failure.process(new FailureContext(SYSTEM_WORKER_TERMINATION, err));
-                }
+                if (err instanceof OutOfMemoryError)
+                    failure.process(new FailureContext(CRITICAL_ERROR, err));
+                else if (err != null)
+                    failure.process(new FailureContext(SYSTEM_WORKER_TERMINATION, err));
             }
         }
 
@@ -3157,18 +3065,9 @@ class ServerImpl extends TcpDiscoveryImpl {
                 task.run();
         }
 
-        /** {@inheritDoc} */
-        @Override protected void processMessage(TcpDiscoveryAbstractMessage msg) {
-            if (msg == WAKEUP)
-                return;
-
+        /** */
+        private void processMessage0(TcpDiscoveryAbstractMessage msg) {
             notifiedDiscovery.set(false);
-
-            if (msg instanceof TraceableMessage) {
-                TraceableMessage tMsg = (TraceableMessage) msg;
-
-                tracing.messages().afterReceive(tMsg);
-            }
 
             spi.startMessageProcess(msg);
 
@@ -3176,15 +3075,10 @@ class ServerImpl extends TcpDiscoveryImpl {
 
             synchronized (mux) {
                 if (spiState == RING_FAILED) {
-                    if (log.isDebugEnabled())
+                    if (log.isDebugEnabled()) {
                         log.debug("Discovery detected ring connectivity issues and will stop local node, " +
                             "ignoring message [msg=" + msg + ", locNode=" + locNode + ']');
-
-                    if (msg instanceof TraceableMessage)
-                        ((TraceableMessage) msg).spanContainer().span()
-                            .addLog(() -> "Ring failed")
-                            .setStatus(SpanStatus.ABORTED)
-                            .end();
+                    }
 
                     return;
                 }
@@ -3214,12 +3108,6 @@ class ServerImpl extends TcpDiscoveryImpl {
                         log.debug("Ignore message, local node order is not initialized [msg=" + msg +
                             ", locNode=" + locNode + ']');
                     }
-
-                    if (msg instanceof TraceableMessage)
-                        ((TraceableMessage) msg).spanContainer().span()
-                            .addLog(() -> "Local node order not initialized")
-                            .setStatus(SpanStatus.ABORTED)
-                            .end();
 
                     return;
                 }
@@ -3277,24 +3165,25 @@ class ServerImpl extends TcpDiscoveryImpl {
                 onMessageExchanged();
             }
 
-            if (next != null && sock != null) {
+            if (next != null && ses != null) {
                 // Messages that change topology.
                 if (msg instanceof TcpDiscoveryNodeLeftMessage || msg instanceof TcpDiscoveryNodeFailedMessage ||
                     msg instanceof TcpDiscoveryNodeAddFinishedMessage || msg instanceof TcpDiscoveryNodeAddedMessage) {
-                    U.enhanceThreadName(U.id8(next.id()) + ' ' + sock.getInetAddress().getHostAddress()
-                        + ":" + sock.getPort() + (isLocalNodeCoordinator() ? " crd" : ""));
+                    U.enhanceThreadName(U.id8(next.id()) + ' ' + ses.socket().getInetAddress().getHostAddress()
+                        + ":" + ses.socket().getPort() + (isLocalNodeCoordinator() ? " crd" : ""));
                 }
             }
 
             spi.stats.onMessageProcessingFinished(msg);
+        }
 
-            if (msg instanceof TraceableMessage &&
-                (msg instanceof TcpDiscoveryNodeAddedMessage
-                    || msg instanceof TcpDiscoveryJoinRequestMessage
-                    || notifiedDiscovery.get())) {
-                TraceableMessage tMsg = (TraceableMessage) msg;
+        /** {@inheritDoc} */
+        @Override protected void processMessage(TcpDiscoveryAbstractMessage msg) {
+            if (msg == WAKEUP)
+                return;
 
-                tracing.messages().finishProcessing(tMsg);
+            try (Scope ignored = distrOpCtx.restoreSnapshot(msg.opCtxSnp)) {
+                processMessage0(msg);
             }
         }
 
@@ -3305,7 +3194,7 @@ class ServerImpl extends TcpDiscoveryImpl {
          */
         private void processAuthFailedMessage(TcpDiscoveryAuthFailedMessage authFailedMsg) {
             try {
-                sendDirectlyToClient(authFailedMsg.getTargetNodeId(), authFailedMsg);
+                sendDirectlyToClient(authFailedMsg.targetNodeId(), authFailedMsg);
             }
             catch (IgniteSpiException ex) {
                 log.warning(
@@ -3335,50 +3224,52 @@ class ServerImpl extends TcpDiscoveryImpl {
          * @param msg Message.
          */
         private void sendMessageToClients(TcpDiscoveryAbstractMessage msg) {
-            if (redirectToClients(msg)) {
-                if (spi.ensured(msg))
-                    msgHist.add(msg);
+            if (!redirectToClients(msg))
+                return;
 
-                byte[] msgBytes = null;
+            if (spi.ensured(msg))
+                msgHist.add(msg);
 
-                for (ClientMessageWorker clientMsgWorker : clientMsgWorkers.values()) {
-                    if (msgBytes == null) {
-                        try {
-                            msgBytes = U.marshal(spi.marshaller(), msg);
-                        }
-                        catch (IgniteCheckedException e) {
-                            U.error(log, "Failed to marshal message: " + msg, e);
+            if (clientMsgWorkers.isEmpty())
+                return;
 
-                            break;
-                        }
-                    }
+            ClientMessageHolder sharedMsgHolder = new ClientMessageHolder(msg);
 
-                    TcpDiscoveryAbstractMessage msg0 = msg;
-                    byte[] msgBytes0 = msgBytes;
+            for (ClientMessageWorker worker : clientMsgWorkers.values()) {
+                TcpDiscoveryAbstractMessage rebuiltMsg = rebuildForClient(msg, worker.clientNodeId);
 
-                    if (msg instanceof TcpDiscoveryNodeAddedMessage) {
-                        TcpDiscoveryNodeAddedMessage nodeAddedMsg = (TcpDiscoveryNodeAddedMessage)msg;
+                ClientMessageHolder msgToSend = rebuiltMsg == msg
+                    ? sharedMsgHolder
+                    : new ClientMessageHolder(rebuiltMsg);
 
-                        TcpDiscoveryNode node = nodeAddedMsg.node();
-
-                        if (clientMsgWorker.clientNodeId.equals(node.id())) {
-                            try {
-                                msg0 = U.unmarshal(spi.marshaller(), msgBytes,
-                                    U.resolveClassLoader(spi.ignite().configuration()));
-
-                                prepareNodeAddedMessage(msg0, clientMsgWorker.clientNodeId, null, null);
-
-                                msgBytes0 = null;
-                            }
-                            catch (IgniteCheckedException e) {
-                                U.error(log, "Failed to create message copy: " + msg, e);
-                            }
-                        }
-                    }
-
-                    clientMsgWorker.addMessage(msg0, msgBytes0);
+                try {
+                    msgToSend.serialize(cliMsgSer, worker.session().serializationContext());
                 }
+                catch (IgniteCheckedException e) {
+                    U.error(log, "Failed to serialize message: " + msgToSend, e);
+
+                    return;
+                }
+
+                worker.addMessage(msgToSend);
             }
+        }
+
+        /** */
+        private TcpDiscoveryAbstractMessage rebuildForClient(TcpDiscoveryAbstractMessage msg, UUID clientNodeId) {
+            if (!(msg instanceof TcpDiscoveryNodeAddedMessage))
+                return msg;
+
+            TcpDiscoveryNodeAddedMessage nodeAddedMsg = (TcpDiscoveryNodeAddedMessage)msg;
+
+            if (!clientNodeId.equals(nodeAddedMsg.node().id()))
+                return msg;
+
+            TcpDiscoveryNodeAddedMessage res = new TcpDiscoveryNodeAddedMessage(nodeAddedMsg);
+
+            prepareNodeAddedMessage(res, clientNodeId, null);
+
+            return res;
         }
 
         /**
@@ -3394,9 +3285,6 @@ class ServerImpl extends TcpDiscoveryImpl {
 
             for (IgniteInClosure<TcpDiscoveryAbstractMessage> msgLsnr : spi.sndMsgLsnrs)
                 msgLsnr.apply(msg);
-
-            if (msg instanceof TraceableMessage)
-                tracing.messages().beforeSend((TraceableMessage) msg);
 
             sendMessageToClients(msg);
 
@@ -3442,9 +3330,10 @@ class ServerImpl extends TcpDiscoveryImpl {
                 }
 
                 if (!newNext.equals(next)) {
-                    if (log.isDebugEnabled())
+                    if (log.isDebugEnabled()) {
                         log.debug("New next node [newNext=" + newNext + ", formerNext=" + next +
                             ", ring=" + ring + ", failedNodes=" + failedNodes + ']');
+                    }
                     else if (log.isInfoEnabled())
                         log.info("New next node [newNext=" + newNext + ']');
 
@@ -3452,11 +3341,11 @@ class ServerImpl extends TcpDiscoveryImpl {
                         debugLog(msg, "New next node [newNext=" + newNext + ", formerNext=" + next +
                             ", ring=" + ring + ", failedNodes=" + failedNodes + ']');
 
-                    U.closeQuiet(sock);
+                    U.closeQuiet(ses);
 
-                    sock = null;
+                    ses = null;
 
-                    next = newNext;
+                    newNextNode(newNext);
 
                     newNextNode = true;
                 }
@@ -3464,17 +3353,21 @@ class ServerImpl extends TcpDiscoveryImpl {
                     log.trace("Next node remains the same [nextId=" + next.id() +
                         ", nextOrder=" + next.internalOrder() + ']');
 
-                final boolean sameHost = U.sameMacs(locNode, next);
-
                 List<InetSocketAddress> locNodeAddrs = U.arrayList(locNode.socketAddresses());
 
-                addr: for (InetSocketAddress addr : spi.getNodeAddresses(next, sameHost)) {
+                Iterator<InetSocketAddress> nextNodeAddsIt = nextAddrs.iterator();
+
+                // The next node and its addresses might be reset as a result of the parallel ping of a remote DC.
+                addr: while (next != null && nextNodeAddsIt.hasNext()) {
+                    InetSocketAddress addr = nextNodeAddsIt.next();
+
                     long ackTimeout0 = spi.getAckTimeout();
 
                     if (locNodeAddrs.contains(addr)) {
-                        if (log.isDebugEnabled())
+                        if (log.isDebugEnabled()) {
                             log.debug("Skip to send message to the local node (probably remote node has the same " +
                                 "loopback address that local node): " + addr);
+                        }
 
                         continue;
                     }
@@ -3484,7 +3377,7 @@ class ServerImpl extends TcpDiscoveryImpl {
                     IgniteSpiOperationTimeoutHelper timeoutHelper = null;
 
                     while (true) {
-                        if (sock == null) {
+                        if (ses == null) {
                             // We re-create the helper here because it could be created earlier with wrong timeout on
                             // message sending like IgniteConfiguration.failureDetectionTimeout. Here we are in the
                             // state of conenction recovering and have to work with
@@ -3494,49 +3387,49 @@ class ServerImpl extends TcpDiscoveryImpl {
 
                             boolean success = false;
 
-                            boolean openSock = false;
+                            boolean openSes = false;
 
                             // Restore ring.
                             try {
-                                sock = spi.openSocket(addr, timeoutHelper);
+                                ses = spi.openSession(addr, timeoutHelper);
 
-                                out = spi.socketStream(sock);
-
-                                openSock = true;
+                                openSes = true;
 
                                 // Handshake.
-                                TcpDiscoveryHandshakeRequest hndMsg = new TcpDiscoveryHandshakeRequest(locNodeId);
+                                TcpDiscoveryHandshakeRequest hndMsg = new TcpDiscoveryHandshakeRequest(locNodeId, locNode.features());
 
-                                // Topology treated as changes if next node is not available.
-                                boolean changeTop = sndState != null && !sndState.isStartingPoint();
-
-                                if (changeTop)
-                                    hndMsg.changeTopology(ring.previousNodeOf(next).id());
+                                if (sndState != null) {
+                                    // If want a forced connection, we set the change-topology node flag to current node id.
+                                    // The forced reconnect means we should not check previous node.
+                                    if (!F.isEmpty(sndState.unavailableDCs))
+                                        hndMsg.previousNodeId(locNodeId);
+                                    else if (!sndState.isStartingPoint())
+                                        hndMsg.previousNodeId(ring.previousNodeOf(next).id());
+                                }
 
                                 if (log.isDebugEnabled()) {
                                     log.debug("Sending handshake [hndMsg=" + hndMsg + ", sndState=" + sndState +
                                         "] with timeout " + timeoutHelper.nextTimeoutChunk(spi.getSocketTimeout()));
                                 }
 
-                                spi.writeToSocket(sock, out, hndMsg,
-                                    timeoutHelper.nextTimeoutChunk(spi.getSocketTimeout()));
+                                spi.writeMessage(ses, hndMsg, timeoutHelper.nextTimeoutChunk(spi.getSocketTimeout()));
 
                                 if (log.isDebugEnabled()) {
                                     log.debug("Reading handshake response with timeout " +
                                         timeoutHelper.nextTimeoutChunk(ackTimeout0));
                                 }
 
-                                TcpDiscoveryHandshakeResponse res = spi.readMessage(sock, null,
-                                    timeoutHelper.nextTimeoutChunk(ackTimeout0));
+                                TcpDiscoveryHandshakeResponse res =
+                                    spi.readHandshakeResponse(ses, timeoutHelper.nextTimeoutChunk(ackTimeout0));
 
                                 if (log.isDebugEnabled())
                                     log.debug("Handshake response: " + res);
 
+                                ses.applyMessageSerializationContext(res.nodeFeatures());
+
                                 // We should take previousNodeAlive flag into account
                                 // only if we received the response from the correct node.
                                 if (res.creatorNodeId().equals(next.id()) && res.previousNodeAlive() && sndState != null) {
-                                    sndState.checkTimeout();
-
                                     // Remote node checked connection to it's previous and got success.
                                     boolean previousNode = sndState.markLastFailedNodeAlive();
 
@@ -3545,18 +3438,15 @@ class ServerImpl extends TcpDiscoveryImpl {
                                     else {
                                         newNextNode = false;
 
-                                        next = ring.nextNode(failedNodes);
+                                        newNextNode(ring.nextNode(failedNodes));
                                     }
 
-                                    U.closeQuiet(sock);
+                                    U.closeQuiet(ses);
 
-                                    sock = null;
+                                    ses = null;
 
-                                    if (sndState.isFailed()) {
-                                        segmentLocalNodeOnSendFail(failedNodes);
-
+                                    if (checkConnectionRecoveryFailed(sndState, failedNodes))
                                         return; // Nothing to do here.
-                                    }
 
                                     if (previousNode)
                                         U.warn(log, "New next node has connection to it's previous, trying previous " +
@@ -3569,9 +3459,9 @@ class ServerImpl extends TcpDiscoveryImpl {
                                     if (log.isDebugEnabled())
                                         log.debug("Handshake response from local node: " + res);
 
-                                    U.closeQuiet(sock);
+                                    U.closeQuiet(ses);
 
-                                    sock = null;
+                                    ses = null;
 
                                     break;
                                 }
@@ -3582,13 +3472,15 @@ class ServerImpl extends TcpDiscoveryImpl {
 
                                 if (!next.id().equals(nextId)) {
                                     // Node with different ID has bounded to the same port.
-                                    if (log.isDebugEnabled())
+                                    if (log.isDebugEnabled()) {
                                         log.debug("Failed to restore ring because next node ID received is not as " +
                                             "expected [expectedId=" + next.id() + ", rcvdId=" + nextId + ']');
+                                    }
 
-                                    if (debugMode)
+                                    if (debugMode) {
                                         debugLog(msg, "Failed to restore ring because next node ID received is not " +
                                             "as expected [expectedId=" + next.id() + ", rcvdId=" + nextId + ']');
+                                    }
 
                                     break;
                                 }
@@ -3603,15 +3495,17 @@ class ServerImpl extends TcpDiscoveryImpl {
                                             nextNew = hasPendingAddMessage(nextId);
 
                                         if (!nextNew) {
-                                            if (log.isDebugEnabled())
+                                            if (log.isDebugEnabled()) {
                                                 log.debug("Failed to restore ring because next node order received " +
                                                     "is not as expected [expected=" + next.internalOrder() +
                                                     ", rcvd=" + nextOrder + ", id=" + next.id() + ']');
+                                            }
 
-                                            if (debugMode)
+                                            if (debugMode) {
                                                 debugLog(msg, "Failed to restore ring because next node order " +
                                                     "received is not as expected [expected=" + next.internalOrder() +
                                                     ", rcvd=" + nextOrder + ", id=" + next.id() + ']');
+                                            }
 
                                             break;
                                         }
@@ -3645,19 +3539,16 @@ class ServerImpl extends TcpDiscoveryImpl {
                                 onException("Failed to connect to next node [msg=" + msg + ", err=" + e + ']', e);
 
                                 // Fastens failure detection.
-                                if (sndState != null && sndState.checkTimeout()) {
-                                    segmentLocalNodeOnSendFail(failedNodes);
-
+                                if (sndState != null && checkConnectionRecoveryFailed(sndState, failedNodes))
                                     return; // Nothing to do here.
-                                }
 
-                                if (!openSock)
+                                if (!openSes)
                                     break; // Don't retry if we can not establish connection.
 
                                 if (!spi.failureDetectionTimeoutEnabled() && ++reconCnt == spi.getReconnectCount())
                                     break;
 
-                                if (spi.failureDetectionTimeoutEnabled() && timeoutHelper.checkFailureTimeoutReached(e))
+                                if (spi.failureDetectionTimeoutEnabled() && IgniteSpiOperationTimeoutHelper.checkFailureTimeoutReached(e))
                                     break;
                                 else if (!spi.failureDetectionTimeoutEnabled() && (e instanceof
                                     SocketTimeoutException || X.hasCause(e, SocketTimeoutException.class))) {
@@ -3674,9 +3565,9 @@ class ServerImpl extends TcpDiscoveryImpl {
                                     if (log.isDebugEnabled())
                                         log.debug("Closing socket to next: " + next);
 
-                                    U.closeQuiet(sock);
+                                    U.closeQuiet(ses);
 
-                                    sock = null;
+                                    ses = null;
                                 }
                                 else {
                                     // Resetting timeout control object to let the code below to use a new one
@@ -3696,23 +3587,24 @@ class ServerImpl extends TcpDiscoveryImpl {
                             assert !forceSndPending || msg instanceof TcpDiscoveryNodeLeftMessage;
 
                             if (failure || forceSndPending || newNextNode) {
-                                if (log.isDebugEnabled())
+                                if (log.isDebugEnabled()) {
                                     log.debug("Pending messages will be sent [failure=" + failure +
                                         ", newNextNode=" + newNextNode +
                                         ", forceSndPending=" + forceSndPending +
                                         ", failedNodes=" + failedNodes + ']');
+                                }
 
-                                if (debugMode)
+                                if (debugMode) {
                                     debugLog(msg, "Pending messages will be sent [failure=" + failure +
                                         ", newNextNode=" + newNextNode +
                                         ", forceSndPending=" + forceSndPending +
                                         ", failedNodes=" + failedNodes + ']');
+                                }
 
                                 for (TcpDiscoveryAbstractMessage pendingMsg : pendingMsgs) {
                                     long tsNanos = System.nanoTime();
 
-                                    prepareNodeAddedMessage(pendingMsg, next.id(), pendingMsgs.msgs,
-                                        pendingMsgs.customDiscardId);
+                                    prepareNodeAddedMessage(pendingMsg, next.id(), pendingMsgs.msgs);
 
                                     addFailedNodes(pendingMsg, failedNodes);
 
@@ -3720,8 +3612,7 @@ class ServerImpl extends TcpDiscoveryImpl {
                                         timeoutHelper = serverOperationTimeoutHelper(sndState, lastRingMsgSentTime);
 
                                     try {
-                                        spi.writeToSocket(sock, out, pendingMsg, timeoutHelper.nextTimeoutChunk(
-                                            spi.getSocketTimeout()));
+                                        spi.writeMessage(ses, pendingMsg, timeoutHelper.nextTimeoutChunk(spi.getSocketTimeout()));
                                     }
                                     finally {
                                         clearNodeAddedMessage(pendingMsg);
@@ -3729,21 +3620,23 @@ class ServerImpl extends TcpDiscoveryImpl {
 
                                     long tsNanos0 = System.nanoTime();
 
-                                    int res = spi.readReceipt(sock, timeoutHelper.nextTimeoutChunk(ackTimeout0));
+                                    int res = spi.readReceipt(ses, timeoutHelper.nextTimeoutChunk(ackTimeout0));
 
                                     updateLastSentMessageTime();
 
                                     spi.stats.onMessageSent(pendingMsg, U.nanosToMillis(tsNanos0 - tsNanos));
 
-                                    if (log.isDebugEnabled())
+                                    if (log.isDebugEnabled()) {
                                         log.debug("Pending message has been sent to next node [msgId=" + msg.id() +
                                             ", pendingMsgId=" + pendingMsg.id() + ", next=" + next.id() +
                                             ", res=" + res + ']');
+                                    }
 
-                                    if (debugMode)
+                                    if (debugMode) {
                                         debugLog(msg, "Pending message has been sent to next node [msgId=" + msg.id() +
                                             ", pendingMsgId=" + pendingMsg.id() + ", next=" + next.id() +
                                             ", res=" + res + ']');
+                                    }
 
                                     // Resetting timeout control object to create a new one for the next bunch of
                                     // operations.
@@ -3752,12 +3645,9 @@ class ServerImpl extends TcpDiscoveryImpl {
                             }
 
                             if (!(msg instanceof TcpDiscoveryConnectionCheckMessage))
-                                prepareNodeAddedMessage(msg, next.id(), pendingMsgs.msgs,
-                                    pendingMsgs.customDiscardId);
+                                prepareNodeAddedMessage(msg, next.id(), pendingMsgs.msgs);
 
                             try {
-                                SecurityUtils.serializeVersion(1);
-
                                 long tsNanos = System.nanoTime();
 
                                 if (timeoutHelper == null)
@@ -3770,15 +3660,11 @@ class ServerImpl extends TcpDiscoveryImpl {
                                 if (latencyCheck && log.isInfoEnabled())
                                     log.info("Latency check message has been written to socket: " + msg.id());
 
-                                spi.writeToSocket(newNextNode ? newNext : next,
-                                    sock,
-                                    out,
-                                    msg,
-                                    timeoutHelper.nextTimeoutChunk(spi.getSocketTimeout()));
+                                spi.writeMessage(ses, msg, timeoutHelper.nextTimeoutChunk(spi.getSocketTimeout()));
 
                                 long tsNanos0 = System.nanoTime();
 
-                                int res = spi.readReceipt(sock, timeoutHelper.nextTimeoutChunk(ackTimeout0));
+                                int res = spi.readReceipt(ses, timeoutHelper.nextTimeoutChunk(ackTimeout0));
 
                                 updateLastSentMessageTime();
 
@@ -3804,8 +3690,6 @@ class ServerImpl extends TcpDiscoveryImpl {
                                 }
                             }
                             finally {
-                                SecurityUtils.restoreDefaultSerializeVersion();
-
                                 clearNodeAddedMessage(msg);
                             }
 
@@ -3828,7 +3712,7 @@ class ServerImpl extends TcpDiscoveryImpl {
                             onException("Failed to send message to next node [next=" + next.id() + ", msg=" + msg + ']',
                                 e);
 
-                            if (spi.failureDetectionTimeoutEnabled() && timeoutHelper.checkFailureTimeoutReached(e))
+                            if (spi.failureDetectionTimeoutEnabled() && IgniteSpiOperationTimeoutHelper.checkFailureTimeoutReached(e))
                                 break;
 
                             if (!spi.failureDetectionTimeoutEnabled()) {
@@ -3850,13 +3734,14 @@ class ServerImpl extends TcpDiscoveryImpl {
                                 if (log.isDebugEnabled())
                                     log.debug("Closing socket to next (not sent): " + next);
 
-                                U.closeQuiet(sock);
+                                U.closeQuiet(ses);
 
-                                sock = null;
+                                ses = null;
 
-                                if (log.isDebugEnabled())
+                                if (log.isDebugEnabled()) {
                                     log.debug("Message has not been sent [next=" + next.id() + ", msg=" + msg +
                                         (!spi.failureDetectionTimeoutEnabled() ? ", i=" + reconCnt : "") + ']');
+                                }
                             }
                         }
                     } // Try to reconnect.
@@ -3864,27 +3749,38 @@ class ServerImpl extends TcpDiscoveryImpl {
 
                 if (!sent) {
                     if (sndState == null && spi.getEffectiveConnectionRecoveryTimeout() > 0)
-                        sndState = new CrossRingMessageSendState();
-                    else if (sndState != null && sndState.checkTimeout()) {
-                        segmentLocalNodeOnSendFail(failedNodes);
-
+                        sndState = createConnectionRecoveryState(newNext);
+                    else if (sndState != null && checkConnectionRecoveryFailed(sndState, failedNodes))
                         return; // Nothing to do here.
-                    }
 
-                    boolean failedNextNode = sndState == null || sndState.markNextNodeFailed();
+                    // The next node might be reset a result of the parallel remote DC ping process.
+                    boolean failedNextNode = next != null && (sndState == null || sndState.markNextNodeFailed());
 
                     if (failedNextNode && !failedNodes.contains(next)) {
                         failedNodes.add(next);
 
+                        TcpDiscoveryNode next0 = next;
+
+                        if (allRemoteDCsTraversed(sndState, failedNodes, next)) {
+                            if (log.isInfoEnabled()) {
+                                log.info("During the connection recovery, all remote DCs have been traversed, none available. " +
+                                    "Current node will skip failed DCs. Ring connection recovery time remaining: "
+                                    + Math.max(0, U.nanosToMillis(sndState.failTimeNanos - System.nanoTime())) + "ms.");
+                            }
+
+                            skipDCs(sndState, ring.serverNodes().stream().map(ClusterNode::dataCenterId)
+                                .filter(dcId -> !dcId.equals(locNode.dataCenterId())).collect(Collectors.toSet()), failedNodes);
+                        }
+
                         if (state == CONNECTED) {
                             Exception err = errs != null ?
                                 U.exceptionWithSuppressed("Failed to send message to next node [msg=" + msg +
-                                    ", next=" + U.toShortString(next) + ']', errs) :
+                                    ", next=" + U.toShortString(next0) + ']', errs) :
                                 null;
 
                             // If node existed on connection initialization we should check
                             // whether it has not gone yet.
-                            U.warn(log, "Failed to send message to next node [msg=" + msg + ", next=" + next +
+                            U.warn(log, "Failed to send message to next node [msg=" + msg + ", next=" + next0 +
                                 ", errMsg=" + (err != null ? err.getMessage() : "N/A") + ']');
                         }
                     }
@@ -3899,11 +3795,11 @@ class ServerImpl extends TcpDiscoveryImpl {
                         else {
                             newNextNode = false;
 
-                            next = ring.nextNode(failedNodes);
+                            newNextNode(ring.nextNode(failedNodes));
                         }
                     }
 
-                    next = null;
+                    newNextNode(null);
 
                     errs = null;
                 }
@@ -3956,6 +3852,87 @@ class ServerImpl extends TcpDiscoveryImpl {
             }
         }
 
+        /** */
+        protected CrossRingMessageSendState createConnectionRecoveryState(TcpDiscoveryNode newNextNode) {
+            CrossRingMessageSendState recoveryState = new CrossRingMessageSendState();
+
+            // Edge node scenario. The next node belongs to a neighboring DC, which may be completely unavailable.
+            // To avoid sequential node failures within the current DC, we need to determine if the neighboring DC is reachable.
+            // We perform parallel pings to nodes in the other DC using the same timeout.
+            if (!F.isEmpty(locNode.dataCenterId())) {
+                assert !F.isEmpty(next.dataCenterId());
+
+                if (!next.dataCenterId().equals(locNode.dataCenterId())) {
+                    Stream<TcpDiscoveryNode> otherDcsSrvrs = ring.serverNodes().stream()
+                        .filter(n -> !n.dataCenterId().equals(locNode.dataCenterId()));
+
+                    synchronized (mux) {
+                        otherDcsSrvrs = otherDcsSrvrs.filter(n -> !failedNodes.containsKey(n));
+
+                        recoveryState.pingRemoteDCs(otherDcsSrvrs.collect(toList()));
+                    }
+                }
+            }
+
+            return recoveryState;
+        }
+
+        /** @return {@code True} if current node fails to recover the ring connection. */
+        private boolean checkConnectionRecoveryFailed(
+            CrossRingMessageSendState connRecoveryState,
+            List<TcpDiscoveryNode> failedNodes
+        ) {
+            if (connRecoveryState.timeoutReached()) {
+                // Ensure of the ping pool release.
+                connRecoveryState.stopRemoteDcPing();
+
+                segmentLocalNodeOnSendFail(failedNodes);
+
+                return true;
+            }
+
+            if (!connRecoveryState.remoteDcPingStarted() || !connRecoveryState.remoteDcPingFinished()
+                || connRecoveryState.unavailableDCs != null)
+                return false;
+
+            Collection<String> rmtDcIds = connRecoveryState.rmtDcPingRes.keySet().stream().map(ClusterNode::dataCenterId)
+                .collect(Collectors.toSet());
+
+            Collection<String> failedDCs = U.newHashSet(rmtDcIds.size());
+
+            Map<String, Integer> aliveNodesPerDC = connRecoveryState.availableNodesPerDc();
+
+            for (String dcId : rmtDcIds) {
+                int aliveNodesCnt = Optional.ofNullable(aliveNodesPerDC.get(dcId)).orElse(0);
+
+                if (aliveNodesCnt == 0)
+                    failedDCs.add(dcId);
+            }
+
+            String msg = "During the connection recovery, nodes ping of DCs '" + String.join(", ", rmtDcIds)
+                + "' from current edge node has finished. Alive nodes: " + connRecoveryState.availableNodes()
+                + ", unavailable nodes: " + connRecoveryState.unavailableNodes()
+                + ". Time left to recover the ring connection: "
+                + Math.max(0, U.nanosToMillis(connRecoveryState.failTimeNanos - System.nanoTime())) + "ms.";
+
+            if (failedDCs.isEmpty()) {
+                msg += " At least one node from each DC has responded. Connection recovery will keep trying to restore the ring.";
+
+                if (log.isInfoEnabled())
+                    log.info(msg);
+            }
+            else {
+                msg += " No node of the following remote DCs responded. Considering DCs '" + String.join(", ", failedDCs)
+                    + "' as unavailable. Current node will skip those DCs and close the ring without them.";
+
+                log.warning(msg);
+
+                skipDCs(connRecoveryState, failedDCs, failedNodes);
+            }
+
+            return false;
+        }
+
         /**
          * Called when local node became the only alive node in topology.
          *
@@ -3969,16 +3946,16 @@ class ServerImpl extends TcpDiscoveryImpl {
             UUID locNodeId = getLocalNodeId();
 
             for (TcpDiscoveryAbstractMessage pendingMsg : pendingMsgs) {
-                prepareNodeAddedMessage(pendingMsg, locNodeId, pendingMsgs.msgs,
-                    pendingMsgs.customDiscardId);
+                prepareNodeAddedMessage(pendingMsg, locNodeId, pendingMsgs.msgs);
 
                 pendingMsg.senderNodeId(locNodeId);
 
                 msgWorker.addMessage(pendingMsg);
 
-                if (log.isDebugEnabled())
+                if (log.isDebugEnabled()) {
                     log.debug("Pending message has been sent to local node [msg=" + curMsg.id() +
                         ", pendingMsg=" + pendingMsg + ']');
+                }
 
                 if (debugMode) {
                     debugLog(curMsg, "Pending message has been sent to local node [msg=" + curMsg.id() +
@@ -4038,6 +4015,45 @@ class ServerImpl extends TcpDiscoveryImpl {
         }
 
         /**
+         * Sets next node in the ring.
+         *
+         * @param node New next node.
+         */
+        private void newNextNode(@Nullable TcpDiscoveryNode node) {
+            next = node;
+            nextAddrs = node == null ? null : spi.getEffectiveNodeAddresses(node);
+        }
+
+        /** Skips nodes of failed data centers. */
+        protected void skipDCs(
+            CrossRingMessageSendState connRecoveryState,
+            Collection<String> failedDCs,
+            Collection<TcpDiscoveryNode> failedNodes
+        ) {
+            assert connRecoveryState.unavailableDCs == null : "Forced DC skipping should not be requested yet.";
+
+            connRecoveryState.stopRemoteDcPing();
+
+            connRecoveryState.unavailableDCs = failedDCs;
+
+            for (TcpDiscoveryNode n : ring.serverNodes()) {
+                if (!failedDCs.contains(n.dataCenterId()))
+                    continue;
+
+                assert !locNode.equals(n);
+
+                if (!failedNodes.contains(n))
+                    failedNodes.add(n);
+            }
+
+            newNextNode(null);
+
+            // Let's keep the recovery state consistent.
+            connRecoveryState.state = RingMessageSendState.FORWARD_PASS;
+            connRecoveryState.failedNodes = failedNodes.size();
+        }
+
+        /**
          * @param msg Message.
          * @return Whether to redirect message to client nodes.
          */
@@ -4078,7 +4094,7 @@ class ServerImpl extends TcpDiscoveryImpl {
                 if (pendingMsg.msg instanceof TcpDiscoveryNodeAddedMessage) {
                     TcpDiscoveryNodeAddedMessage addMsg = (TcpDiscoveryNodeAddedMessage)pendingMsg.msg;
 
-                    if (addMsg.node().id().equals(nodeId) && addMsg.id().compareTo(pendingMsgs.discardId) > 0)
+                    if (addMsg.node().id().equals(nodeId))
                         return true;
                 }
             }
@@ -4098,19 +4114,9 @@ class ServerImpl extends TcpDiscoveryImpl {
 
             final UUID locNodeId = getLocalNodeId();
 
-            msg.spanContainer().span()
-                .addTag(SpanTags.tag(SpanTags.EVENT_NODE, SpanTags.ID), () -> node.id().toString())
-                .addTag(SpanTags.tag(SpanTags.EVENT_NODE, SpanTags.CONSISTENT_ID),
-                    () -> node.consistentId().toString());
-
             if (locNodeId.equals(node.id())) {
                 if (log.isDebugEnabled())
                     log.debug("Received join request for local node, dropping: " + msg);
-
-                msg.spanContainer().span()
-                    .addLog(() -> "Dropped")
-                    .setStatus(SpanStatus.ABORTED)
-                    .end();
 
                 return;
             }
@@ -4144,20 +4150,16 @@ class ServerImpl extends TcpDiscoveryImpl {
                             locNodeId, locNode.addresses(), locNode.hostNames()));
                     }
                     catch (IgniteSpiException e) {
-                        if (log.isDebugEnabled())
+                        if (log.isDebugEnabled()) {
                             log.debug("Failed to send loopback problem message to node " +
                                 "[node=" + node + ", err=" + e.getMessage() + ']');
+                        }
 
                         onException("Failed to send loopback problem message to node " +
                             "[node=" + node + ", err=" + e.getMessage() + ']', e);
                     }
 
                     // Ignore join request.
-                    msg.spanContainer().span()
-                        .addLog(() -> "Ignored")
-                        .setStatus(SpanStatus.ABORTED)
-                        .end();
-
                     return;
                 }
             }
@@ -4175,11 +4177,6 @@ class ServerImpl extends TcpDiscoveryImpl {
 
                             // Ignore this join request since existing node is about to fail
                             // and new node can continue.
-                            msg.spanContainer().span()
-                                .addLog(() -> "Ignored")
-                                .setStatus(SpanStatus.ABORTED)
-                                .end();
-
                             return;
                         }
 
@@ -4187,10 +4184,11 @@ class ServerImpl extends TcpDiscoveryImpl {
                             trySendMessageDirectly(node, createTcpDiscoveryDuplicateIdMessage(locNodeId, existingNode));
                         }
                         catch (IgniteSpiException e) {
-                            if (log.isDebugEnabled())
+                            if (log.isDebugEnabled()) {
                                 log.debug("Failed to send duplicate ID message to node " +
                                     "[node=" + node + ", existingNode=" + existingNode +
                                     ", err=" + e.getMessage() + ']');
+                            }
 
                             onException("Failed to send duplicate ID message to node " +
                                 "[node=" + node + ", existingNode=" + existingNode + ']', e);
@@ -4201,11 +4199,6 @@ class ServerImpl extends TcpDiscoveryImpl {
                             ", existingNode=" + existingNode + ']');
 
                         // Ignore join request.
-                        msg.spanContainer().span()
-                            .addLog(() -> "Ignored")
-                            .setStatus(SpanStatus.ABORTED)
-                            .end();
-
                         return;
                     }
 
@@ -4214,7 +4207,7 @@ class ServerImpl extends TcpDiscoveryImpl {
                             node.clientRouterNodeId(),
                             null);
 
-                        reconMsg.verify(getLocalNodeId());
+                        reconMsg.verifierNodeId(getLocalNodeId());
 
                         Collection<TcpDiscoveryAbstractMessage> msgs = msgHist.messages(null, node);
 
@@ -4224,18 +4217,20 @@ class ServerImpl extends TcpDiscoveryImpl {
                             reconMsg.success(true);
                         }
 
-                        if (log.isDebugEnabled())
+                        if (log.isDebugEnabled()) {
                             log.debug("Send reconnect message to already joined client " +
                                 "[clientNode=" + existingNode + ", msg=" + reconMsg + ']');
+                        }
 
                         if (getLocalNodeId().equals(node.clientRouterNodeId())) {
                             ClientMessageWorker wrk = clientMsgWorkers.get(node.id());
 
                             if (wrk != null)
                                 wrk.addMessage(reconMsg);
-                            else if (log.isDebugEnabled())
+                            else if (log.isDebugEnabled()) {
                                 log.debug("Failed to find client message worker " +
                                     "[clientNode=" + existingNode + ", msg=" + reconMsg + ']');
+                            }
                         }
                         else {
                             if (sendMessageToRemotes(reconMsg))
@@ -4245,39 +4240,32 @@ class ServerImpl extends TcpDiscoveryImpl {
                     else if (log.isDebugEnabled())
                         log.debug("Ignoring join request message since node is already in topology: " + msg);
 
-                    msg.spanContainer().span()
-                        .addLog(() -> "Ignored")
-                        .setStatus(SpanStatus.ABORTED)
-                        .end();
-
                     return;
                 }
                 else {
-                    if (!node.isClient() && !node.isDaemon()) {
+                    if (!node.isClient()) {
                         if (nodesIdsHist.contains(node.id())) {
                             try {
                                 trySendMessageDirectly(node, createTcpDiscoveryDuplicateIdMessage(locNodeId, node));
                             }
                             catch (IgniteSpiException e) {
-                                if (log.isDebugEnabled())
+                                if (log.isDebugEnabled()) {
                                     log.debug("Failed to send duplicate ID message to node " +
                                         "[node=" + node +
                                         ", err=" + e.getMessage() + ']');
+                                }
 
                                 onException("Failed to send duplicate ID message to node: " + node, e);
                             }
-
-                            msg.spanContainer().span()
-                                .addLog(() -> "Ignored")
-                                .setStatus(SpanStatus.ABORTED)
-                                .end();
 
                             return;
                         }
                     }
                 }
 
-                if (spi.nodeAuth != null) {
+                IgniteNodeValidationResult err = ensureJoinEnabled(node);
+
+                if (spi.nodeAuth != null && err == null) {
                     // Authenticate node first.
                     try {
                         SecurityCredentials cred = unmarshalCredentials(node);
@@ -4290,9 +4278,10 @@ class ServerImpl extends TcpDiscoveryImpl {
                                 ", addrs=" + U.addressesAsString(node) + ']');
 
                             // Always output in debug.
-                            if (log.isDebugEnabled())
+                            if (log.isDebugEnabled()) {
                                 log.debug("Authentication failed [nodeId=" + node.id() + ", addrs=" +
                                     U.addressesAsString(node));
+                            }
 
                             try {
                                 trySendMessageDirectly(
@@ -4301,41 +4290,29 @@ class ServerImpl extends TcpDiscoveryImpl {
                                 );
                             }
                             catch (IgniteSpiException e) {
-                                if (log.isDebugEnabled())
+                                if (log.isDebugEnabled()) {
                                     log.debug("Failed to send unauthenticated message to node " +
                                         "[node=" + node + ", err=" + e.getMessage() + ']');
+                                }
 
                                 onException("Failed to send unauthenticated message to node " +
                                     "[node=" + node + ", err=" + e.getMessage() + ']', e);
                             }
 
                             // Ignore join request.
-                            msg.spanContainer().span()
-                                .addLog(() -> "Ignored")
-                                .setStatus(SpanStatus.ABORTED)
-                                .end();
-
                             return;
                         }
                         else {
-                            String authFailedMsg = null;
-
                             if (!(subj instanceof Serializable)) {
                                 // Node has not pass authentication.
                                 LT.warn(log, "Authentication subject is not Serializable [nodeId=" + node.id() +
                                     ", addrs=" + U.addressesAsString(node) + ']');
 
-                                authFailedMsg = "Authentication subject is not serializable";
-                            }
-                            else if (node.clientRouterNodeId() == null &&
-                                !subj.systemOperationAllowed(SecurityPermission.JOIN_AS_SERVER))
-                                authFailedMsg = "Node is not authorised to join as a server node";
-
-                            if (authFailedMsg != null) {
                                 // Always output in debug.
-                                if (log.isDebugEnabled())
-                                    log.debug(authFailedMsg + " [nodeId=" + node.id() +
+                                if (log.isDebugEnabled()) {
+                                    log.debug("Authentication subject is not serializable [nodeId=" + node.id() +
                                         ", addrs=" + U.addressesAsString(node));
+                                }
 
                                 try {
                                     trySendMessageDirectly(
@@ -4344,17 +4321,13 @@ class ServerImpl extends TcpDiscoveryImpl {
                                     );
                                 }
                                 catch (IgniteSpiException e) {
-                                    if (log.isDebugEnabled())
+                                    if (log.isDebugEnabled()) {
                                         log.debug("Failed to send unauthenticated message to node " +
                                             "[node=" + node + ", err=" + e.getMessage() + ']');
+                                    }
                                 }
 
                                 // Ignore join request.
-                                msg.spanContainer().span()
-                                    .addLog(() -> "Ignored")
-                                    .setStatus(SpanStatus.ABORTED)
-                                    .end();
-
                                 return;
                             }
 
@@ -4366,368 +4339,26 @@ class ServerImpl extends TcpDiscoveryImpl {
                         LT.error(log, e, "Authentication failed [nodeId=" + node.id() + ", addrs=" +
                             U.addressesAsString(node) + ']');
 
-                        if (log.isDebugEnabled())
+                        if (log.isDebugEnabled()) {
                             log.debug("Failed to authenticate node (will ignore join request) [node=" + node +
                                 ", err=" + e + ']');
+                        }
 
                         onException("Failed to authenticate node (will ignore join request) [node=" + node +
                             ", err=" + e + ']', e);
 
                         // Ignore join request.
-                        msg.spanContainer().span()
-                            .addLog(() -> "Ignored")
-                            .setStatus(SpanStatus.ABORTED)
-                            .end();
-
                         return;
                     }
                 }
 
-                IgniteNodeValidationResult err;
-
-                err = spi.getSpiContext().validateNode(node);
-
-                if (err == null) {
-                    try {
-                        DiscoveryDataBag data = msg.gridDiscoveryData().unmarshalJoiningNodeData(
-                            spi.marshaller(),
-                            U.resolveClassLoader(spi.ignite().configuration()),
-                            false,
-                            log
-                        );
-
-                        err = spi.getSpiContext().validateNode(node, data);
-                    }
-                    catch (IgniteCheckedException e) {
-                        err = new IgniteNodeValidationResult(node.id(), e.getMessage());
-                    }
-                }
+                if (err == null)
+                    err = validateJoiningNode(msg);
 
                 if (err != null) {
-                    final IgniteNodeValidationResult err0 = err;
-
-                    if (log.isDebugEnabled())
-                        log.debug("Node validation failed [res=" + err + ", node=" + node + ']');
-
-                    utilityPool.execute(
-                        new Runnable() {
-                            @Override public void run() {
-                                spi.getSpiContext().recordEvent(new NodeValidationFailedEvent(locNode, node, err0));
-
-                                boolean ping = node.id().equals(err0.nodeId()) ? pingNode(node) : pingNode(err0.nodeId());
-
-                                if (!ping) {
-                                    if (log.isDebugEnabled())
-                                        log.debug("Conflicting node has already left, need to wait for event. " +
-                                            "Will ignore join request for now since it will be recent [req=" + msg +
-                                            ", err=" + err0.message() + ']');
-
-                                    // Ignore join request.
-                                    return;
-                                }
-
-                                LT.warn(log, err0.message());
-
-                                // Always output in debug.
-                                if (log.isDebugEnabled())
-                                    log.debug(err0.message());
-
-                                try {
-                                    trySendMessageDirectly(node,
-                                        new TcpDiscoveryCheckFailedMessage(err0.nodeId(), err0.sendMessage()));
-                                }
-                                catch (IgniteSpiException e) {
-                                    if (log.isDebugEnabled())
-                                        log.debug("Failed to send hash ID resolver validation failed message to node " +
-                                            "[node=" + node + ", err=" + e.getMessage() + ']');
-
-                                    onException("Failed to send hash ID resolver validation failed message to node " +
-                                        "[node=" + node + ", err=" + e.getMessage() + ']', e);
-                                }
-                            }
-                        }
-                    );
+                    sendJoiningNodeCheckFailedResponse(msg, err);
 
                     // Ignore join request.
-                    msg.spanContainer().span()
-                        .addLog(() -> "Ignored")
-                        .setStatus(SpanStatus.ABORTED)
-                        .end();
-
-                    return;
-                }
-
-                final String locMarsh = locNode.attribute(ATTR_MARSHALLER);
-                final String rmtMarsh = node.attribute(ATTR_MARSHALLER);
-
-                if (!F.eq(locMarsh, rmtMarsh)) {
-                    utilityPool.execute(
-                        new Runnable() {
-                            @Override public void run() {
-                                String errMsg = "Local node's marshaller differs from remote node's marshaller " +
-                                    "(to make sure all nodes in topology have identical marshaller, " +
-                                    "configure marshaller explicitly in configuration) " +
-                                    "[locMarshaller=" + locMarsh + ", rmtMarshaller=" + rmtMarsh +
-                                    ", locNodeAddrs=" + U.addressesAsString(locNode) +
-                                    ", rmtNodeAddrs=" + U.addressesAsString(node) +
-                                    ", locNodeId=" + locNode.id() + ", rmtNodeId=" + msg.creatorNodeId() + ']';
-
-                                LT.warn(log, errMsg);
-
-                                // Always output in debug.
-                                if (log.isDebugEnabled())
-                                    log.debug(errMsg);
-
-                                try {
-                                    String sndMsg = "Local node's marshaller differs from remote node's marshaller " +
-                                        "(to make sure all nodes in topology have identical marshaller, " +
-                                        "configure marshaller explicitly in configuration) " +
-                                        "[locMarshaller=" + rmtMarsh + ", rmtMarshaller=" + locMarsh +
-                                        ", locNodeAddrs=" + U.addressesAsString(node) + ", locPort=" + node.discoveryPort() +
-                                        ", rmtNodeAddr=" + U.addressesAsString(locNode) + ", locNodeId=" + node.id() +
-                                        ", rmtNodeId=" + locNode.id() + ']';
-
-                                    trySendMessageDirectly(node,
-                                        new TcpDiscoveryCheckFailedMessage(locNodeId, sndMsg));
-                                }
-                                catch (IgniteSpiException e) {
-                                    if (log.isDebugEnabled())
-                                        log.debug("Failed to send marshaller check failed message to node " +
-                                            "[node=" + node + ", err=" + e.getMessage() + ']');
-
-                                    onException("Failed to send marshaller check failed message to node " +
-                                        "[node=" + node + ", err=" + e.getMessage() + ']', e);
-                                }
-                            }
-                        }
-                    );
-
-                    // Ignore join request.
-                    msg.spanContainer().span()
-                        .addLog(() -> "Ignored")
-                        .setStatus(SpanStatus.ABORTED)
-                        .end();
-
-                    return;
-                }
-
-                // If node have no value for this attribute then we treat it as true.
-                final Boolean locMarshUseDfltSuid = locNode.attribute(ATTR_MARSHALLER_USE_DFLT_SUID);
-                boolean locMarshUseDfltSuidBool = locMarshUseDfltSuid == null ? true : locMarshUseDfltSuid;
-
-                final Boolean rmtMarshUseDfltSuid = node.attribute(ATTR_MARSHALLER_USE_DFLT_SUID);
-                boolean rmtMarshUseDfltSuidBool = rmtMarshUseDfltSuid == null ? true : rmtMarshUseDfltSuid;
-
-                Boolean locLateAssign = locNode.attribute(ATTR_LATE_AFFINITY_ASSIGNMENT);
-                // Can be null only in tests.
-                boolean locLateAssignBool = locLateAssign != null ? locLateAssign : false;
-
-                if (locMarshUseDfltSuidBool != rmtMarshUseDfltSuidBool) {
-                    utilityPool.execute(
-                        new Runnable() {
-                            @Override public void run() {
-                                String errMsg = "Local node's " + IGNITE_OPTIMIZED_MARSHALLER_USE_DEFAULT_SUID +
-                                    " property value differs from remote node's value " +
-                                    "(to make sure all nodes in topology have identical marshaller settings, " +
-                                    "configure system property explicitly) " +
-                                    "[locMarshUseDfltSuid=" + locMarshUseDfltSuid +
-                                    ", rmtMarshUseDfltSuid=" + rmtMarshUseDfltSuid +
-                                    ", locNodeAddrs=" + U.addressesAsString(locNode) +
-                                    ", rmtNodeAddrs=" + U.addressesAsString(node) +
-                                    ", locNodeId=" + locNode.id() + ", rmtNodeId=" + msg.creatorNodeId() + ']';
-
-                                String sndMsg = "Local node's " + IGNITE_OPTIMIZED_MARSHALLER_USE_DEFAULT_SUID +
-                                    " property value differs from remote node's value " +
-                                    "(to make sure all nodes in topology have identical marshaller settings, " +
-                                    "configure system property explicitly) " +
-                                    "[locMarshUseDfltSuid=" + rmtMarshUseDfltSuid +
-                                    ", rmtMarshUseDfltSuid=" + locMarshUseDfltSuid +
-                                    ", locNodeAddrs=" + U.addressesAsString(node) + ", locPort=" + node.discoveryPort() +
-                                    ", rmtNodeAddr=" + U.addressesAsString(locNode) + ", locNodeId=" + node.id() +
-                                    ", rmtNodeId=" + locNode.id() + ']';
-
-                                nodeCheckError(
-                                    node,
-                                    errMsg,
-                                    sndMsg);
-                            }
-                        });
-
-                    // Ignore join request.
-                    msg.spanContainer().span()
-                        .addLog(() -> "Ignored")
-                        .setStatus(SpanStatus.ABORTED)
-                        .end();
-
-                    return;
-                }
-
-                // Validate compact footer flags.
-                Boolean locMarshCompactFooter = locNode.attribute(ATTR_MARSHALLER_COMPACT_FOOTER);
-                final boolean locMarshCompactFooterBool = locMarshCompactFooter != null ? locMarshCompactFooter : false;
-
-                Boolean rmtMarshCompactFooter = node.attribute(ATTR_MARSHALLER_COMPACT_FOOTER);
-                final boolean rmtMarshCompactFooterBool = rmtMarshCompactFooter != null ? rmtMarshCompactFooter : false;
-
-                if (locMarshCompactFooterBool != rmtMarshCompactFooterBool) {
-                    utilityPool.execute(
-                        new Runnable() {
-                            @Override public void run() {
-                                String errMsg = "Local node's binary marshaller \"compactFooter\" property differs from " +
-                                    "the same property on remote node (make sure all nodes in topology have the same value " +
-                                    "of \"compactFooter\" property) [locMarshallerCompactFooter=" + locMarshCompactFooterBool +
-                                    ", rmtMarshallerCompactFooter=" + rmtMarshCompactFooterBool +
-                                    ", locNodeAddrs=" + U.addressesAsString(locNode) +
-                                    ", rmtNodeAddrs=" + U.addressesAsString(node) +
-                                    ", locNodeId=" + locNode.id() + ", rmtNodeId=" + msg.creatorNodeId() + ']';
-
-                                String sndMsg = "Local node's binary marshaller \"compactFooter\" property differs from " +
-                                    "the same property on remote node (make sure all nodes in topology have the same value " +
-                                    "of \"compactFooter\" property) [locMarshallerCompactFooter=" + rmtMarshCompactFooterBool +
-                                    ", rmtMarshallerCompactFooter=" + locMarshCompactFooterBool +
-                                    ", locNodeAddrs=" + U.addressesAsString(node) + ", locPort=" + node.discoveryPort() +
-                                    ", rmtNodeAddr=" + U.addressesAsString(locNode) + ", locNodeId=" + node.id() +
-                                    ", rmtNodeId=" + locNode.id() + ']';
-
-                                nodeCheckError(
-                                    node,
-                                    errMsg,
-                                    sndMsg);
-                            }
-                        });
-
-                    // Ignore join request.
-                    msg.spanContainer().span()
-                        .addLog(() -> "Ignored")
-                        .setStatus(SpanStatus.ABORTED)
-                        .end();
-
-                    return;
-                }
-
-                // Validate String serialization mechanism used by the BinaryMarshaller.
-                final Boolean locMarshStrSerialVer2 = locNode.attribute(ATTR_MARSHALLER_USE_BINARY_STRING_SER_VER_2);
-                final boolean locMarshStrSerialVer2Bool = locMarshStrSerialVer2 != null ? locMarshStrSerialVer2 : false;
-
-                final Boolean rmtMarshStrSerialVer2 = node.attribute(ATTR_MARSHALLER_USE_BINARY_STRING_SER_VER_2);
-                final boolean rmtMarshStrSerialVer2Bool = rmtMarshStrSerialVer2 != null ? rmtMarshStrSerialVer2 : false;
-
-                if (locMarshStrSerialVer2Bool != rmtMarshStrSerialVer2Bool) {
-                    utilityPool.execute(
-                        new Runnable() {
-                            @Override public void run() {
-                                String errMsg = "Local node's " + IGNITE_BINARY_MARSHALLER_USE_STRING_SERIALIZATION_VER_2 +
-                                    " property value differs from remote node's value " +
-                                    "(to make sure all nodes in topology have identical marshaller settings, " +
-                                    "configure system property explicitly) " +
-                                    "[locMarshStrSerialVer2=" + locMarshStrSerialVer2 +
-                                    ", rmtMarshStrSerialVer2=" + rmtMarshStrSerialVer2 +
-                                    ", locNodeAddrs=" + U.addressesAsString(locNode) +
-                                    ", rmtNodeAddrs=" + U.addressesAsString(node) +
-                                    ", locNodeId=" + locNode.id() + ", rmtNodeId=" + msg.creatorNodeId() + ']';
-
-                                String sndMsg = "Local node's " + IGNITE_BINARY_MARSHALLER_USE_STRING_SERIALIZATION_VER_2 +
-                                    " property value differs from remote node's value " +
-                                    "(to make sure all nodes in topology have identical marshaller settings, " +
-                                    "configure system property explicitly) " +
-                                    "[locMarshStrSerialVer2=" + rmtMarshStrSerialVer2 +
-                                    ", rmtMarshStrSerialVer2=" + locMarshStrSerialVer2 +
-                                    ", locNodeAddrs=" + U.addressesAsString(node) + ", locPort=" + node.discoveryPort() +
-                                    ", rmtNodeAddr=" + U.addressesAsString(locNode) + ", locNodeId=" + node.id() +
-                                    ", rmtNodeId=" + locNode.id() + ']';
-
-                                nodeCheckError(
-                                    node,
-                                    errMsg,
-                                    sndMsg);
-                            }
-                        });
-
-                    // Ignore join request.
-                    msg.spanContainer().span()
-                        .addLog(() -> "Ignored")
-                        .setStatus(SpanStatus.ABORTED)
-                        .end();
-
-                    return;
-                }
-
-                Boolean rmtLateAssign = node.attribute(ATTR_LATE_AFFINITY_ASSIGNMENT);
-                // Can be null only in tests.
-                boolean rmtLateAssignBool = rmtLateAssign != null ? rmtLateAssign : false;
-
-                if (locLateAssignBool != rmtLateAssignBool) {
-                    String errMsg = "Local node's cache affinity assignment mode differs from " +
-                        "the same property on remote node (make sure all nodes in topology have the same " +
-                        "cache affinity assignment mode) [locLateAssign=" + locLateAssignBool +
-                        ", rmtLateAssign=" + rmtLateAssignBool +
-                        ", locNodeAddrs=" + U.addressesAsString(locNode) +
-                        ", rmtNodeAddrs=" + U.addressesAsString(node) +
-                        ", locNodeId=" + locNode.id() + ", rmtNodeId=" + msg.creatorNodeId() + ']';
-
-                    String sndMsg = "Local node's cache affinity assignment mode differs from " +
-                        "the same property on remote node (make sure all nodes in topology have the same " +
-                        "cache affinity assignment mode) [locLateAssign=" + rmtLateAssignBool +
-                        ", rmtLateAssign=" + locLateAssign +
-                        ", locNodeAddrs=" + U.addressesAsString(node) + ", locPort=" + node.discoveryPort() +
-                        ", rmtNodeAddr=" + U.addressesAsString(locNode) + ", locNodeId=" + node.id() +
-                        ", rmtNodeId=" + locNode.id() + ']';
-
-                    nodeCheckError(node, errMsg, sndMsg);
-
-                    // Ignore join request.
-                    msg.spanContainer().span()
-                        .addLog(() -> "Ignored")
-                        .setStatus(SpanStatus.ABORTED)
-                        .end();
-
-                    return;
-                }
-
-                final Boolean locSrvcProcModeAttr = locNode.attribute(ATTR_EVENT_DRIVEN_SERVICE_PROCESSOR_ENABLED);
-                // Can be null only in module tests of discovery spi (without node startup).
-                final Boolean locSrvcProcMode = locSrvcProcModeAttr != null ? locSrvcProcModeAttr : false;
-
-                final Boolean rmtSrvcProcModeAttr = node.attribute(ATTR_EVENT_DRIVEN_SERVICE_PROCESSOR_ENABLED);
-                final boolean rmtSrvcProcMode = rmtSrvcProcModeAttr != null ? rmtSrvcProcModeAttr : false;
-
-                if (!F.eq(locSrvcProcMode, rmtSrvcProcMode)) {
-                    utilityPool.execute(
-                        new Runnable() {
-                            @Override public void run() {
-                                String errMsg = "Local node's " + IGNITE_EVENT_DRIVEN_SERVICE_PROCESSOR_ENABLED +
-                                    " property value differs from remote node's value " +
-                                    "(to make sure all nodes in topology have identical service processor mode, " +
-                                    "configure system property explicitly) " +
-                                    "[locSrvcProcMode=" + locSrvcProcMode +
-                                    ", rmtSrvcProcMode=" + rmtSrvcProcMode +
-                                    ", locNodeAddrs=" + U.addressesAsString(locNode) +
-                                    ", rmtNodeAddrs=" + U.addressesAsString(node) +
-                                    ", locNodeId=" + locNode.id() + ", rmtNodeId=" + msg.creatorNodeId() + ']';
-
-                                String sndMsg = "Local node's " + IGNITE_EVENT_DRIVEN_SERVICE_PROCESSOR_ENABLED +
-                                    " property value differs from remote node's value " +
-                                    "(to make sure all nodes in topology have identical service processor mode, " +
-                                    "configure system property explicitly) " +
-                                    "[locSrvcProcMode=" + rmtSrvcProcMode +
-                                    ", rmtSrvcProcMode=" + locSrvcProcMode +
-                                    ", locNodeAddrs=" + U.addressesAsString(node) + ", locPort=" + node.discoveryPort() +
-                                    ", rmtNodeAddr=" + U.addressesAsString(locNode) + ", locNodeId=" + node.id() +
-                                    ", rmtNodeId=" + locNode.id() + ']';
-
-                                nodeCheckError(
-                                    node,
-                                    errMsg,
-                                    sndMsg);
-                            }
-                        });
-
-                    // Ignore join request.
-                    msg.spanContainer().span()
-                        .addLog(() -> "Ignored")
-                        .setStatus(SpanStatus.ABORTED)
-                        .end();
-
                     return;
                 }
 
@@ -4742,13 +4373,9 @@ class ServerImpl extends TcpDiscoveryImpl {
                 TcpDiscoveryNodeAddedMessage nodeAddedMsg = new TcpDiscoveryNodeAddedMessage(locNodeId,
                     node, data, spi.gridStartTime);
 
-                nodeAddedMsg = tracing.messages().branch(nodeAddedMsg, msg);
-
                 nodeAddedMsg.client(msg.client());
 
                 processNodeAddedMessage(nodeAddedMsg);
-
-                tracing.messages().finishProcessing(nodeAddedMsg);
             }
             else {
                 if (sendMessageToRemotes(msg))
@@ -4768,29 +4395,239 @@ class ServerImpl extends TcpDiscoveryImpl {
             return attr != null ? attr : dflt;
         }
 
-        /**
-         * @param node Joining node.
-         * @param errMsg Message to log.
-         * @param sndMsg Message to send.
-         */
-        private void nodeCheckError(TcpDiscoveryNode node, String errMsg, String sndMsg) {
-            LT.warn(log, errMsg);
+        /** */
+        private IgniteNodeValidationResult validateMarshallerName(TcpDiscoveryJoinRequestMessage req) {
+            String locMarsh = locNode.attribute(ATTR_MARSHALLER);
+            String rmtMarsh = req.node().attribute(ATTR_MARSHALLER);
 
-            // Always output in debug.
-            if (log.isDebugEnabled())
-                log.debug(errMsg);
+            if (Objects.equals(locMarsh, rmtMarsh))
+                return null;
 
-            try {
-                trySendMessageDirectly(node, new TcpDiscoveryCheckFailedMessage(locNode.id(), sndMsg));
+            String errMsg = "Local node's marshaller differs from remote node's marshaller " +
+                "(to make sure all nodes in topology have identical marshaller, " +
+                "configure marshaller explicitly in configuration) " +
+                "[locMarshaller=" + locMarsh + ", rmtMarshaller=" + rmtMarsh +
+                ", locNodeAddrs=" + U.addressesAsString(locNode) +
+                ", rmtNodeAddrs=" + U.addressesAsString(req.node()) +
+                ", locNodeId=" + locNode.id() + ", rmtNodeId=" + req.creatorNodeId() + ']';
+
+            String sndMsg = "Local node's marshaller differs from remote node's marshaller " +
+                "(to make sure all nodes in topology have identical marshaller, " +
+                "configure marshaller explicitly in configuration) " +
+                "[locMarshaller=" + rmtMarsh + ", rmtMarshaller=" + locMarsh +
+                ", locNodeAddrs=" + U.addressesAsString(req.node()) + ", locPort=" + req.node().discoveryPort() +
+                ", rmtNodeAddr=" + U.addressesAsString(locNode) + ", locNodeId=" + req.node().id() +
+                ", rmtNodeId=" + locNode.id() + ']';
+
+            return new IgniteNodeValidationResult(req.node().id(), errMsg, sndMsg);
+        }
+
+        /** */
+        private IgniteNodeValidationResult validateMarshallerSuid(TcpDiscoveryJoinRequestMessage req) {
+            boolean locMarshUseDfltSuid = booleanAttribute(locNode, ATTR_MARSHALLER_USE_DFLT_SUID, true);
+            boolean rmtMarshUseDfltSuid = booleanAttribute(req.node(), ATTR_MARSHALLER_USE_DFLT_SUID, true);
+
+            if (locMarshUseDfltSuid == rmtMarshUseDfltSuid)
+                return null;
+
+            String errMsg = "Local node's " + IGNITE_OPTIMIZED_MARSHALLER_USE_DEFAULT_SUID +
+                " property value differs from remote node's value " +
+                "(to make sure all nodes in topology have identical marshaller settings, " +
+                "configure system property explicitly) " +
+                "[locMarshUseDfltSuid=" + locMarshUseDfltSuid +
+                ", rmtMarshUseDfltSuid=" + rmtMarshUseDfltSuid +
+                ", locNodeAddrs=" + U.addressesAsString(locNode) +
+                ", rmtNodeAddrs=" + U.addressesAsString(req.node()) +
+                ", locNodeId=" + locNode.id() + ", rmtNodeId=" + req.creatorNodeId() + ']';
+
+            String sndMsg = "Local node's " + IGNITE_OPTIMIZED_MARSHALLER_USE_DEFAULT_SUID +
+                " property value differs from remote node's value " +
+                "(to make sure all nodes in topology have identical marshaller settings, " +
+                "configure system property explicitly) " +
+                "[locMarshUseDfltSuid=" + rmtMarshUseDfltSuid +
+                ", rmtMarshUseDfltSuid=" + locMarshUseDfltSuid +
+                ", locNodeAddrs=" + U.addressesAsString(req.node()) + ", locPort=" + req.node().discoveryPort() +
+                ", rmtNodeAddr=" + U.addressesAsString(locNode) + ", locNodeId=" + req.node().id() +
+                ", rmtNodeId=" + locNode.id() + ']';
+
+            return new IgniteNodeValidationResult(req.node().id(), errMsg, sndMsg);
+        }
+
+        /** */
+        private IgniteNodeValidationResult validateMarshallerCompactFooter(TcpDiscoveryJoinRequestMessage req) {
+            boolean locMarshCompactFooter = booleanAttribute(locNode, ATTR_MARSHALLER_COMPACT_FOOTER, false);
+            boolean rmtMarshCompactFooter = booleanAttribute(req.node(), ATTR_MARSHALLER_COMPACT_FOOTER, false);
+
+            if (locMarshCompactFooter == rmtMarshCompactFooter)
+                return null;
+
+            String errMsg = "Local node's binary marshaller \"compactFooter\" property differs from " +
+                "the same property on remote node (make sure all nodes in topology have the same value " +
+                "of \"compactFooter\" property) [locMarshallerCompactFooter=" + locMarshCompactFooter +
+                ", rmtMarshallerCompactFooter=" + rmtMarshCompactFooter +
+                ", locNodeAddrs=" + U.addressesAsString(locNode) +
+                ", rmtNodeAddrs=" + U.addressesAsString(req.node()) +
+                ", locNodeId=" + locNode.id() + ", rmtNodeId=" + req.creatorNodeId() + ']';
+
+            String sndMsg = "Local node's binary marshaller \"compactFooter\" property differs from " +
+                "the same property on remote node (make sure all nodes in topology have the same value " +
+                "of \"compactFooter\" property) [locMarshallerCompactFooter=" + rmtMarshCompactFooter +
+                ", rmtMarshallerCompactFooter=" + locMarshCompactFooter +
+                ", locNodeAddrs=" + U.addressesAsString(req.node()) + ", locPort=" + req.node().discoveryPort() +
+                ", rmtNodeAddr=" + U.addressesAsString(locNode) + ", locNodeId=" + req.node().id() +
+                ", rmtNodeId=" + locNode.id() + ']';
+
+            return new IgniteNodeValidationResult(req.node().id(), errMsg, sndMsg);
+        }
+
+        /** */
+        private IgniteNodeValidationResult validateStringSerializationVersion(TcpDiscoveryJoinRequestMessage req) {
+            boolean locMarshStrSerialVer2 = booleanAttribute(locNode, ATTR_MARSHALLER_USE_BINARY_STRING_SER_VER_2, false);
+            boolean rmtMarshStrSerialVer2 = booleanAttribute(req.node(), ATTR_MARSHALLER_USE_BINARY_STRING_SER_VER_2, false);
+
+            if (locMarshStrSerialVer2 == rmtMarshStrSerialVer2)
+                return null;
+
+            String errMsg = "Local node's " + IGNITE_BINARY_MARSHALLER_USE_STRING_SERIALIZATION_VER_2 +
+                " property value differs from remote node's value " +
+                "(to make sure all nodes in topology have identical marshaller settings, " +
+                "configure system property explicitly) " +
+                "[locMarshStrSerialVer2=" + locMarshStrSerialVer2 +
+                ", rmtMarshStrSerialVer2=" + rmtMarshStrSerialVer2 +
+                ", locNodeAddrs=" + U.addressesAsString(locNode) +
+                ", rmtNodeAddrs=" + U.addressesAsString(req.node()) +
+                ", locNodeId=" + locNode.id() + ", rmtNodeId=" + req.creatorNodeId() + ']';
+
+            String sndMsg = "Local node's " + IGNITE_BINARY_MARSHALLER_USE_STRING_SERIALIZATION_VER_2 +
+                " property value differs from remote node's value " +
+                "(to make sure all nodes in topology have identical marshaller settings, " +
+                "configure system property explicitly) " +
+                "[locMarshStrSerialVer2=" + rmtMarshStrSerialVer2 +
+                ", rmtMarshStrSerialVer2=" + locMarshStrSerialVer2 +
+                ", locNodeAddrs=" + U.addressesAsString(req.node()) + ", locPort=" + req.node().discoveryPort() +
+                ", rmtNodeAddr=" + U.addressesAsString(locNode) + ", locNodeId=" + req.node().id() +
+                ", rmtNodeId=" + locNode.id() + ']';
+
+            return new IgniteNodeValidationResult(req.node().id(), errMsg, sndMsg);
+        }
+
+        /** */
+        private IgniteNodeValidationResult validateLateAffinityAssignment(TcpDiscoveryJoinRequestMessage req) {
+            boolean locLateAssign = booleanAttribute(locNode, ATTR_LATE_AFFINITY_ASSIGNMENT, false);
+            boolean rmtLateAssign = booleanAttribute(req.node(), ATTR_LATE_AFFINITY_ASSIGNMENT, false);
+
+            if (locLateAssign == rmtLateAssign)
+                return null;
+
+            String errMsg = "Local node's cache affinity assignment mode differs from " +
+                "the same property on remote node (make sure all nodes in topology have the same " +
+                "cache affinity assignment mode) [locLateAssign=" + locLateAssign +
+                ", rmtLateAssign=" + rmtLateAssign +
+                ", locNodeAddrs=" + U.addressesAsString(locNode) +
+                ", rmtNodeAddrs=" + U.addressesAsString(req.node()) +
+                ", locNodeId=" + locNode.id() + ", rmtNodeId=" + req.creatorNodeId() + ']';
+
+            String sndMsg = "Local node's cache affinity assignment mode differs from " +
+                "the same property on remote node (make sure all nodes in topology have the same " +
+                "cache affinity assignment mode) [locLateAssign=" + rmtLateAssign +
+                ", rmtLateAssign=" + locLateAssign +
+                ", locNodeAddrs=" + U.addressesAsString(req.node()) + ", locPort=" + req.node().discoveryPort() +
+                ", rmtNodeAddr=" + U.addressesAsString(locNode) + ", locNodeId=" + req.node().id() +
+                ", rmtNodeId=" + locNode.id() + ']';
+
+            return new IgniteNodeValidationResult(req.node().id(), errMsg, sndMsg);
+        }
+
+        /** */
+        private IgniteNodeValidationResult validateDataCenterId(TcpDiscoveryJoinRequestMessage req) {
+            if (req.node().isClient())
+                return null;
+
+            String locNodeDcId = locNode.dataCenterId();
+            String rmtNodeDcId = req.node().dataCenterId();
+
+            if (locNodeDcId == null && rmtNodeDcId == null || locNodeDcId != null && rmtNodeDcId != null)
+                return null;
+
+            String locNodeHasDcId = "Data Center ID is specified for local node but not for remote node";
+            String rmtNodeHasDcId = "Data Center ID is specified for remote node but not for local node";
+
+            String errMsg = locNodeDcId == null ? locNodeHasDcId : rmtNodeHasDcId +
+                "[locNodeDcId=" + locNodeDcId +
+                ", rmtNodeDcId=" + rmtNodeDcId +
+                ", locNodeAddrs=" + U.addressesAsString(locNode) +
+                ", rmtNodeAddrs=" + U.addressesAsString(req.node()) +
+                ", locNodeId=" + locNode.id() + ", rmtNodeId=" + req.creatorNodeId() + ']';
+
+            String sndMsg = rmtNodeDcId == null ? rmtNodeHasDcId : locNodeHasDcId +
+                "[locNodeDcId=" + rmtNodeDcId +
+                ", rmtNodeDcId=" + locNodeDcId +
+                ", locNodeAddrs=" + U.addressesAsString(req.node()) + ", locPort=" + req.node().discoveryPort() +
+                ", rmtNodeAddr=" + U.addressesAsString(locNode) + ", locNodeId=" + req.node().id() +
+                ", rmtNodeId=" + locNode.id() + ']';
+
+            return new IgniteNodeValidationResult(req.node().id(), errMsg, sndMsg);
+        }
+
+        /** */
+        private IgniteNodeValidationResult validateByIgniteComponents(TcpDiscoveryJoinRequestMessage req) {
+            return spi.getSpiContext().validateNode(req.node());
+        }
+
+        /** */
+        private IgniteNodeValidationResult validateByIgniteComponentsWithJoiningNodeData(TcpDiscoveryJoinRequestMessage req) {
+            return spi.getSpiContext().validateNode(req.node(), req.gridDiscoveryData().bagWithJoiningNodeData());
+        }
+
+        /** */
+        private IgniteNodeValidationResult validateJoiningNode(TcpDiscoveryJoinRequestMessage msg) {
+            for (Function<TcpDiscoveryJoinRequestMessage, IgniteNodeValidationResult> validator : nodeValidators) {
+                IgniteNodeValidationResult validationRes = validator.apply(msg);
+
+                if (validationRes != null)
+                    return validationRes;
             }
-            catch (IgniteSpiException e) {
+
+            return null;
+        }
+
+        /** */
+        private void sendJoiningNodeCheckFailedResponse(TcpDiscoveryJoinRequestMessage req, IgniteNodeValidationResult validationErr) {
+            utilityPool.execute(() -> {
+                TcpDiscoveryNode node = req.node();
+
+                spi.getSpiContext().recordEvent(new NodeValidationFailedEvent(locNode, node, validationErr));
+
+                boolean ping = node.id().equals(validationErr.nodeId()) ? pingNode(node) : pingNode(validationErr.nodeId());
+
+                if (!ping) {
+                    if (log.isDebugEnabled()) {
+                        log.debug("Conflicting node has already left, need to wait for event. " +
+                            "Will ignore join request for now since it will be recent [req=" + req +
+                            ", err=" + validationErr.message() + ']');
+                    }
+
+                    return;
+                }
+
+                LT.warn(log, validationErr.message());
+
+                // Always output in debug.
                 if (log.isDebugEnabled())
-                    log.debug("Failed to send marshaller check failed message to node " +
-                        "[node=" + node + ", err=" + e.getMessage() + ']');
+                    log.debug(validationErr.message());
 
-                onException("Failed to send marshaller check failed message to node " +
-                    "[node=" + node + ", err=" + e.getMessage() + ']', e);
-            }
+                try {
+                    trySendMessageDirectly(node, new TcpDiscoveryCheckFailedMessage(node.id(), validationErr.sendMessage()));
+                }
+                catch (IgniteSpiException e) {
+                    if (log.isDebugEnabled())
+                        log.debug("Failed to send check failed message to node " +
+                            "[node=" + node + ", err=" + e.getMessage() + ", checkErr " + validationErr.message() + ']');
+
+                    onException("Failed to send check failed message to node " +
+                        "[node=" + node + ", err=" + e.getMessage() + ", checkErr" + validationErr.message() + ']', e);
+                }
+            });
         }
 
         /** */
@@ -4875,7 +4712,7 @@ class ServerImpl extends TcpDiscoveryImpl {
                 return;
             }
 
-            trySendMessageDirectlyToAddrs(spi.getNodeAddresses(node, U.sameMacs(locNode, node)), node, msg);
+            trySendMessageDirectlyToAddrs(spi.getEffectiveNodeAddresses(node), node, msg);
         }
 
         /**
@@ -4889,7 +4726,7 @@ class ServerImpl extends TcpDiscoveryImpl {
             if (worker == null)
                 throw new IgniteSpiException("Client node already disconnected: " + clientNodeId);
 
-            msg.verify(getLocalNodeId()); // Client worker require verified messages.
+            msg.verifierNodeId(getLocalNodeId()); // Client worker require verified messages.
 
             worker.addMessage(msg);
         }
@@ -4914,11 +4751,6 @@ class ServerImpl extends TcpDiscoveryImpl {
             TcpDiscoveryNode node = msg.node();
 
             assert node != null;
-
-            msg.spanContainer().span()
-                .addTag(SpanTags.tag(SpanTags.EVENT_NODE, SpanTags.ID), () -> node.id().toString())
-                .addTag(SpanTags.tag(SpanTags.EVENT_NODE, SpanTags.CONSISTENT_ID),
-                    () -> node.consistentId().toString());
 
             if (node.internalOrder() < locNode.internalOrder()) {
                 if (!locNode.id().equals(node.id())) {
@@ -4948,26 +4780,14 @@ class ServerImpl extends TcpDiscoveryImpl {
                         addFinishMsg.clientNodeAttributes(node.attributes());
                     }
 
-                    addFinishMsg = tracing.messages().branch(addFinishMsg, msg);
-
-                    addFinishMsg.spanContainer().span()
-                        .addTag(SpanTags.tag(SpanTags.EVENT_NODE, SpanTags.ID), () -> node.id().toString())
-                        .addTag(SpanTags.tag(SpanTags.EVENT_NODE, SpanTags.CONSISTENT_ID),
-                            () -> node.consistentId().toString());
-
                     processNodeAddFinishedMessage(addFinishMsg);
-
-                    tracing.messages().finishProcessing(addFinishMsg);
 
                     addMessage(new TcpDiscoveryDiscardMessage(locNodeId, msg.id(), false));
 
                     return;
                 }
 
-                msg.verify(locNodeId);
-
-                msg.spanContainer().span()
-                    .addLog(() -> "Verified");
+                msg.verifierNodeId(locNodeId);
             }
             else if (!locNodeId.equals(node.id()) && ring.node(node.id()) != null) {
                 // Local node already has node from message in local topology.
@@ -4987,23 +4807,13 @@ class ServerImpl extends TcpDiscoveryImpl {
                         + locNode + ", msg=" + msg + ']');
                 }
 
-                msg.spanContainer().span()
-                    .addLog(() -> "Bypassed to crd")
-                    .setStatus(SpanStatus.OK)
-                    .end();
-
                 return;
             }
 
             if (msg.verified() && !locNodeId.equals(node.id())) {
-                if (!node.isClient() && !node.isDaemon() && nodesIdsHist.contains(node.id())) {
+                if (!node.isClient() && nodesIdsHist.contains(node.id())) {
                     U.warn(log, "Discarding node added message since local node has already seen " +
                         "joining node in topology [node=" + node + ", locNode=" + locNode + ", msg=" + msg + ']');
-
-                    msg.spanContainer().span()
-                        .addLog(() -> "Discarded")
-                        .setStatus(SpanStatus.ABORTED)
-                        .end();
 
                     return;
                 }
@@ -5018,11 +4828,6 @@ class ServerImpl extends TcpDiscoveryImpl {
                         debugLog(msg, "Discarding node added message since new node's order is less than " +
                             "max order in ring [ring=" + ring + ", node=" + node + ", locNode=" + locNode +
                             ", msg=" + msg + ']');
-
-                    msg.spanContainer().span()
-                        .addLog(() -> "Discarded")
-                        .setStatus(SpanStatus.ABORTED)
-                        .end();
 
                     return;
                 }
@@ -5051,11 +4856,7 @@ class ServerImpl extends TcpDiscoveryImpl {
                         else {
                             SecurityContext subj = spi.nodeAuth.authenticateNode(node, cred);
 
-                            SecurityContext coordSubj = nodeSecurityContext(
-                                spi.marshaller(), U.resolveClassLoader(spi.ignite().configuration()), node
-                            );
-
-                            if (!permissionsEqual(getPermissions(coordSubj), getPermissions(subj))) {
+                            if (subj == null) {
                                 // Node has not pass authentication.
                                 LT.warn(log, "Authentication failed [nodeId=" + node.id() +
                                     ", addrs=" + U.addressesAsString(node) + ']');
@@ -5113,10 +4914,9 @@ class ServerImpl extends TcpDiscoveryImpl {
                     if (dataPacket.hasJoiningNodeData()) {
                         if (spiState == CONNECTED) {
                             // Node already connected to the cluster can apply joining nodes' disco data immediately
-                            spi.onExchange(dataPacket, U.resolveClassLoader(spi.ignite().configuration()));
+                            spi.onExchange(dataPacket, U.resolveClassLoader(ctx.config()));
 
-                            if (!node.isDaemon())
-                                spi.collectExchangeData(dataPacket);
+                            spi.collectExchangeData(dataPacket);
                         }
                         else if (spiState == CONNECTING)
                             // Node joining to the cluster should postpone applying disco data of other joiners till
@@ -5141,64 +4941,14 @@ class ServerImpl extends TcpDiscoveryImpl {
                         if (top != null && !top.isEmpty()) {
                             spi.gridStartTime = msg.gridStartTime();
 
-                            if (spi.nodeAuth != null && spi.nodeAuth.isGlobalNodeAuthentication()) {
-                                TcpDiscoveryAbstractMessage authFail =
-                                    new TcpDiscoveryAuthFailedMessage(locNodeId, spi.locHost, node.id());
-
-                                try {
-                                    ClassLoader ldr = U.resolveClassLoader(spi.ignite().configuration());
-
-                                    SecurityContext rmCrd = nodeSecurityContext(
-                                        spi.marshaller(), ldr, node
-                                    );
-
-                                    SecurityContext locCrd = nodeSecurityContext(
-                                        spi.marshaller(), ldr, locNode
-                                    );
-
-                                    if (!permissionsEqual(getPermissions(locCrd), getPermissions(rmCrd))) {
-                                        // Node has not pass authentication.
-                                        LT.warn(log,
-                                            "Failed to authenticate local node " +
-                                                "(local authentication result is different from rest of topology) " +
-                                                "[nodeId=" + node.id() + ", addrs=" + U.addressesAsString(node) + ']');
-
-                                        joinRes.set(authFail);
-
-                                        spiState = AUTH_FAILED;
-
-                                        mux.notifyAll();
-
-                                        return;
-                                    }
-                                }
-                                catch (IgniteException e) {
-                                    U.error(log, "Failed to verify node permissions consistency (will drop the node): " + node, e);
-
-                                    joinRes.set(authFail);
-
-                                    spiState = AUTH_FAILED;
-
-                                    mux.notifyAll();
-
-                                    return;
-                                }
-                            }
-
                             for (TcpDiscoveryNode n : top) {
                                 assert n.internalOrder() < node.internalOrder() :
                                     "Invalid node [topNode=" + n + ", added=" + node + ']';
 
+                                spi.restoreRemoteNodeVersion(n);
+
                                 // Make all preceding nodes and local node visible.
                                 n.visible(true);
-
-                                if (nodeCompactRepresentationSupported) {
-                                    nodeCompactRepresentationSupported =
-                                        nodeSupports(
-                                            n,
-                                            TCP_DISCOVERY_MESSAGE_NODE_COMPACT_REPRESENTATION
-                                        );
-                                }
                             }
 
                             joiningNodes.clear();
@@ -5218,25 +4968,13 @@ class ServerImpl extends TcpDiscoveryImpl {
                             joiningNodesDiscoDataList = new ArrayList<>();
 
                             topHist.clear();
-                            topHist.putAll(msg.topologyHistory());
+                            topHist.putAll(upcast(msg.topologyHistory()));
 
-                            pendingMsgs.reset(msg.messages(), msg.discardedMessageId(),
-                                msg.discardedCustomMessageId());
-
-                            // Clear data to minimize message size.
-                            msg.messages(null, null, null);
-                            msg.topology(null);
-                            msg.topologyHistory(null);
-                            msg.clearDiscoveryData();
+                            pendingMsgs.reset(msg.messages());
                         }
                         else {
                             if (log.isDebugEnabled())
                                 log.debug("Discarding node added message with empty topology: " + msg);
-
-                            msg.spanContainer().span()
-                                .addLog(() -> "Discarded")
-                                .setStatus(SpanStatus.ABORTED)
-                                .end();
 
                             return;
                         }
@@ -5248,11 +4986,6 @@ class ServerImpl extends TcpDiscoveryImpl {
                                 ", msg=" + msg +
                                 ", locNode=" + locNode + ']');
 
-                        msg.spanContainer().span()
-                            .addLog(() -> "Discarded")
-                            .setStatus(SpanStatus.ABORTED)
-                            .end();
-
                         return;
                     }
                 }
@@ -5262,17 +4995,6 @@ class ServerImpl extends TcpDiscoveryImpl {
 
             if (sendMessageToRemotes(msg))
                 sendMessageAcrossRing(msg);
-        }
-
-        /**
-         * @param secCtx Security context.
-         * @return Security permission set.
-         */
-        private @Nullable SecurityPermissionSet getPermissions(SecurityContext secCtx) {
-            if (secCtx == null || secCtx.subject() == null)
-                return null;
-
-            return secCtx.subject().permissions();
         }
 
         /**
@@ -5300,12 +5022,6 @@ class ServerImpl extends TcpDiscoveryImpl {
             if (log.isDebugEnabled())
                 log.debug("Node to finish add: " + node);
 
-            //we will need to recalculate this value since the topology changed
-            if (nodeCompactRepresentationSupported) {
-                nodeCompactRepresentationSupported =
-                    nodeSupports(node, TCP_DISCOVERY_MESSAGE_NODE_COMPACT_REPRESENTATION);
-            }
-
             boolean locNodeCoord = isLocalNodeCoordinator();
 
             UUID locNodeId = getLocalNodeId();
@@ -5327,7 +5043,7 @@ class ServerImpl extends TcpDiscoveryImpl {
                 else
                     msg.topologyVersion(ring.incrementTopologyVersion());
 
-                msg.verify(locNodeId);
+                msg.verifierNodeId(locNodeId);
             }
 
             long topVer = msg.topologyVersion();
@@ -5336,6 +5052,8 @@ class ServerImpl extends TcpDiscoveryImpl {
 
             if (msg.verified()) {
                 assert topVer > 0 : "Invalid topology version: " + msg;
+
+                clearNodeSensitiveData(node);
 
                 if (node.order() == 0)
                     node.order(topVer);
@@ -5356,13 +5074,15 @@ class ServerImpl extends TcpDiscoveryImpl {
             if (msg.verified() && !locNodeId.equals(nodeId) && state != CONNECTING && fireEvt) {
                 spi.stats.onNodeJoined();
 
+                if (node.isClient())
+                    spi.stats.onClientNodeJoined();
+
                 // Make sure that node with greater order will never get EVT_NODE_JOINED
                 // on node with less order.
                 assert node.internalOrder() > locNode.internalOrder() : "Invalid order [node=" + node +
                     ", locNode=" + locNode + ", msg=" + msg + ", ring=" + ring + ']';
 
-                if (spi.locNodeVer.equals(node.version()))
-                    node.version(spi.locNodeVer);
+                spi.restoreRemoteNodeVersion(node);
 
                 if (!locNodeCoord) {
                     boolean b = ring.topologyVersion(topVer);
@@ -5377,11 +5097,11 @@ class ServerImpl extends TcpDiscoveryImpl {
                 }
 
                 if (state == CONNECTED) {
-                    boolean notified = notifyDiscovery(EVT_NODE_JOINED, topVer, node, msg.spanContainer());
+                    boolean notified = notifyDiscovery(EVT_NODE_JOINED, topVer, node);
 
                     notifiedDiscovery.set(notified);
 
-                    if (!node.isClient() && !node.isDaemon())
+                    if (!node.isClient())
                         nodesIdsHist.add(node.id());
                 }
 
@@ -5415,17 +5135,17 @@ class ServerImpl extends TcpDiscoveryImpl {
                 }
 
                 if (gridDiscoveryData != null)
-                    spi.onExchange(gridDiscoveryData, U.resolveClassLoader(spi.ignite().configuration()));
+                    spi.onExchange(gridDiscoveryData, U.resolveClassLoader(ctx.config()));
 
                 if (joiningNodesDiscoDataList != null) {
                     for (DiscoveryDataPacket dataPacket : joiningNodesDiscoDataList)
-                        spi.onExchange(dataPacket, U.resolveClassLoader(spi.ignite().configuration()));
+                        spi.onExchange(dataPacket, U.resolveClassLoader(ctx.config()));
                 }
 
                 nullifyDiscoData();
 
                 // Discovery manager must create local joined event before spiStart completes.
-                boolean notified = notifyDiscovery(EVT_NODE_JOINED, topVer, locNode, msg.spanContainer());
+                boolean notified = notifyDiscovery(EVT_NODE_JOINED, topVer, locNode);
 
                 notifiedDiscovery.set(notified);
             }
@@ -5445,9 +5165,10 @@ class ServerImpl extends TcpDiscoveryImpl {
             assert msg != null;
 
             if (msg.maxHopsReached()) {
-                if (log.isInfoEnabled())
+                if (log.isInfoEnabled()) {
                     log.info("Latency check has been discarded (max hops reached) [id=" + msg.id() +
-                        ", maxHops=" + msg.maxHops() + ']');
+                        ", maxHops=" + msg.maximalHops() + ']');
+                }
 
                 return;
             }
@@ -5474,9 +5195,6 @@ class ServerImpl extends TcpDiscoveryImpl {
             UUID locNodeId = getLocalNodeId();
 
             UUID leavingNodeId = msg.creatorNodeId();
-
-            msg.spanContainer().span()
-                .addTag(SpanTags.tag(SpanTags.EVENT_NODE, SpanTags.ID), () -> leavingNodeId.toString());
 
             if (locNodeId.equals(leavingNodeId)) {
                 if (msg.senderNodeId() == null) {
@@ -5535,11 +5253,6 @@ class ServerImpl extends TcpDiscoveryImpl {
                 if (log.isDebugEnabled())
                     log.debug("Discarding node left message since node was not found: " + msg);
 
-                msg.spanContainer().span()
-                    .addLog(() -> "Discarded")
-                    .setStatus(SpanStatus.ABORTED)
-                    .end();
-
                 return;
             }
 
@@ -5547,29 +5260,15 @@ class ServerImpl extends TcpDiscoveryImpl {
 
             if (locNodeCoord) {
                 if (msg.verified()) {
-                    msg.spanContainer().span()
-                        .addLog(() -> "Ring failed")
-                        .setStatus(SpanStatus.ABORTED)
-                        .end();
-
                     addMessage(new TcpDiscoveryDiscardMessage(locNodeId, msg.id(), false));
 
                     return;
                 }
 
-                msg.verify(locNodeId);
-
-                msg.spanContainer().span()
-                    .addLog(() -> "Verified");
+                msg.verifierNodeId(locNodeId);
             }
 
             if (msg.verified() && !locNodeId.equals(leavingNodeId)) {
-                //we will need to recalculate this value since the topology changed
-                if (!nodeCompactRepresentationSupported) {
-                    nodeCompactRepresentationSupported =
-                        allNodesSupport(TCP_DISCOVERY_MESSAGE_NODE_COMPACT_REPRESENTATION);
-                }
-
                 TcpDiscoveryNode leftNode = ring.removeNode(leavingNodeId);
 
                 interruptPing(leavingNode);
@@ -5608,9 +5307,9 @@ class ServerImpl extends TcpDiscoveryImpl {
                     if (wrk != null)
                         wrk.addMessage(msg);
                 }
-                else if (leftNode.equals(next) && sock != null) {
+                else if (leftNode.equals(next) && ses != null) {
                     try {
-                        spi.writeToSocket(sock, out, msg, spi.failureDetectionTimeoutEnabled() ?
+                        spi.writeMessage(ses, msg, spi.failureDetectionTimeoutEnabled() ?
                             spi.failureDetectionTimeout() : spi.getSocketTimeout());
 
                         if (log.isDebugEnabled())
@@ -5627,9 +5326,9 @@ class ServerImpl extends TcpDiscoveryImpl {
                     finally {
                         forceSndPending = true;
 
-                        next = null;
+                        newNextNode(null);
 
-                        U.closeQuiet(sock);
+                        U.closeQuiet(ses);
                     }
                 }
 
@@ -5639,7 +5338,7 @@ class ServerImpl extends TcpDiscoveryImpl {
 
                 spi.stats.onNodeLeft();
 
-                boolean notified = notifyDiscovery(EVT_NODE_LEFT, topVer, leftNode, msg.spanContainer());
+                boolean notified = notifyDiscovery(EVT_NODE_LEFT, topVer, leftNode);
 
                 notifiedDiscovery.set(notified);
 
@@ -5666,7 +5365,7 @@ class ServerImpl extends TcpDiscoveryImpl {
                 if (log.isDebugEnabled())
                     log.debug("Unable to send message across the ring (topology has no remote nodes): " + msg);
 
-                U.closeQuiet(sock);
+                U.closeQuiet(ses);
 
                 processPendingMessagesLocally(msg);
             }
@@ -5773,16 +5472,10 @@ class ServerImpl extends TcpDiscoveryImpl {
                     return;
                 }
 
-                msg.verify(locNodeId);
+                msg.verifierNodeId(locNodeId);
             }
 
             if (msg.verified()) {
-                //we will need to recalculate this value since the topology changed
-                if (!nodeCompactRepresentationSupported) {
-                    nodeCompactRepresentationSupported =
-                        allNodesSupport(TCP_DISCOVERY_MESSAGE_NODE_COMPACT_REPRESENTATION);
-                }
-
                 failedNode = ring.removeNode(failedNodeId);
 
                 interruptPing(failedNode);
@@ -5839,7 +5532,7 @@ class ServerImpl extends TcpDiscoveryImpl {
                     joiningNodes.remove(failedNode.id());
                 }
 
-                boolean notified = notifyDiscovery(EVT_NODE_FAILED, topVer, failedNode, msg.spanContainer());
+                boolean notified = notifyDiscovery(EVT_NODE_FAILED, topVer, failedNode);
 
                 notifiedDiscovery.set(notified);
 
@@ -5852,7 +5545,7 @@ class ServerImpl extends TcpDiscoveryImpl {
                 if (log.isDebugEnabled())
                     log.debug("Unable to send message across the ring (topology has no remote nodes): " + msg);
 
-                U.closeQuiet(sock);
+                U.closeQuiet(ses);
 
                 processPendingMessagesLocally(msg);
             }
@@ -5920,7 +5613,7 @@ class ServerImpl extends TcpDiscoveryImpl {
 
                                 if (F.contains(msg.failedNodes(), msg.creatorNodeId())) {
                                     msg0 = createTcpDiscoveryStatusCheckMessage(
-                                        msg.creatorNode(),
+                                        null,
                                         msg.creatorNodeId(),
                                         msg.failedNodeId());
 
@@ -5939,7 +5632,7 @@ class ServerImpl extends TcpDiscoveryImpl {
                                 }
 
                                 try {
-                                    trySendMessageDirectly(msg0.creatorNodeAddrs(), msg0.creatorNodeId(), msg0);
+                                    trySendMessageDirectly(msg0.creatorNodeAddresses(), msg0.creatorNodeId(), msg0);
 
                                     if (log.isDebugEnabled())
                                         log.debug("Responded to status check message " +
@@ -6067,30 +5760,32 @@ class ServerImpl extends TcpDiscoveryImpl {
 
             long tsNanos = System.nanoTime();
 
-            if (spiStateCopy() == CONNECTED && msg.hasMetrics())
-                processMsgCacheMetrics(msg, tsNanos);
+            if (spiStateCopy() == CONNECTED && !F.isEmpty(msg.serversFullMetricsMessages()))
+                processCacheMetricsMessage(msg, tsNanos);
 
             if (sendMessageToRemotes(msg)) {
                 if (laps == 0 && spiStateCopy() == CONNECTED) {
                     // Message is on its first ring or just created on coordinator.
-                    msg.setMetrics(locNodeId, spi.metricsProvider.metrics());
-                    msg.setCacheMetrics(locNodeId, spi.metricsProvider.cacheMetrics());
+                    msg.addServerMetrics(locNodeId, spi.metricsProvider.metrics());
+                    msg.addServerCacheMetrics(locNodeId, spi.metricsProvider.cacheMetrics());
 
                     for (Map.Entry<UUID, ClientMessageWorker> e : clientMsgWorkers.entrySet()) {
                         UUID nodeId = e.getKey();
                         ClusterMetrics metrics = e.getValue().metrics();
 
                         if (metrics != null)
-                            msg.setClientMetrics(locNodeId, nodeId, metrics);
+                            msg.addClientMetrics(locNodeId, nodeId, metrics);
 
                         msg.addClientNodeId(nodeId);
                     }
                 }
                 else {
                     // Message is on its second ring.
-                    removeMetrics(msg, locNodeId);
+                    msg.removeServerMetrics(locNodeId);
 
-                    Collection<UUID> clientNodeIds = msg.clientNodeIds();
+                    Collection<UUID> clientNodeIds = F.isEmpty(msg.clientNodeIds())
+                        ? Collections.emptySet()
+                        : msg.clientNodeIds();
 
                     for (TcpDiscoveryNode clientNode : ring.clientNodes()) {
                         if (clientNode.visible()) {
@@ -6145,14 +5840,14 @@ class ServerImpl extends TcpDiscoveryImpl {
         private void processDiscardMessage(TcpDiscoveryDiscardMessage msg) {
             assert msg != null;
 
-            IgniteUuid msgId = msg.msgId();
+            IgniteUuid msgId = msg.messageId();
 
             assert msgId != null;
 
             if (isLocalNodeCoordinator()) {
                 if (!getLocalNodeId().equals(msg.verifierNodeId()))
                     // Message is not verified or verified by former coordinator.
-                    msg.verify(getLocalNodeId());
+                    msg.verifierNodeId(getLocalNodeId());
                 else
                     // Discard the message.
                     return;
@@ -6191,7 +5886,8 @@ class ServerImpl extends TcpDiscoveryImpl {
 
                         try {
                             res = pingNode(msg.nodeToPing());
-                        } catch (IgniteSpiException e) {
+                        }
+                        catch (IgniteSpiException e) {
                             log.error("Failed to ping node [nodeToPing=" + msg.nodeToPing() + ']', e);
 
                             res = false;
@@ -6200,7 +5896,7 @@ class ServerImpl extends TcpDiscoveryImpl {
                         TcpDiscoveryClientPingResponse pingRes = new TcpDiscoveryClientPingResponse(
                             getLocalNodeId(), msg.nodeToPing(), res);
 
-                        pingRes.verify(getLocalNodeId());
+                        pingRes.verifierNodeId(getLocalNodeId());
 
                         worker.addMessage(pingRes);
                     }
@@ -6214,14 +5910,11 @@ class ServerImpl extends TcpDiscoveryImpl {
          */
         private void processCustomMessage(TcpDiscoveryCustomEventMessage msg, boolean waitForNotification) {
             if (isLocalNodeCoordinator()) {
-                if (posponeUndeliveredMessages(msg))
+                if (postponeUndeliveredMessages(msg))
                     return;
 
                 if (!msg.verified()) {
-                    msg.verify(getLocalNodeId());
-
-                    msg.spanContainer().span()
-                        .addLog(() -> "Verified");
+                    msg.verifierNodeId(getLocalNodeId());
 
                     msg.topologyVersion(ring.topologyVersion());
 
@@ -6236,36 +5929,24 @@ class ServerImpl extends TcpDiscoveryImpl {
                             processCustomMessage(msg, waitForNotification);
                         }
                     }
-
-                    msg.message(null, msg.messageBytes());
                 }
                 else {
                     addMessage(new TcpDiscoveryDiscardMessage(getLocalNodeId(), msg.id(), true));
 
-                    DiscoverySpiCustomMessage msgObj = null;
+                    DiscoverySpiCustomMessage customMsg = msg.message();
 
-                    try {
-                        msgObj = msg.message(spi.marshaller(), U.resolveClassLoader(spi.ignite().configuration()));
-                    }
-                    catch (Throwable e) {
-                        U.error(log, "Failed to unmarshal discovery custom message.", e);
-                    }
-
-                    if (msgObj != null) {
-                        DiscoverySpiCustomMessage nextMsg = msgObj.ackMessage();
+                    if (customMsg != null) {
+                        DiscoverySpiCustomMessage nextMsg = customMsg.ackMessage();
 
                         if (nextMsg != null) {
-                            try {
-                                TcpDiscoveryCustomEventMessage ackMsg = new TcpDiscoveryCustomEventMessage(
-                                    getLocalNodeId(), nextMsg, U.marshal(spi.marshaller(), nextMsg));
+                            TcpDiscoveryCustomEventMessage ackMsg = nextMsg instanceof DiscoveryServerOnlyCustomMessage
+                                ? new TcpDiscoveryServerOnlyCustomEventMessage(getLocalNodeId(), nextMsg)
+                                : new TcpDiscoveryCustomEventMessage(getLocalNodeId(), nextMsg);
 
-                                ackMsg.topologyVersion(msg.topologyVersion());
+                            ackMsg.topologyVersion(msg.topologyVersion());
+                            ackMsg.attachOperationContextSnapshot(msg.opCtxSnp);
 
-                                processCustomMessage(ackMsg, waitForNotification);
-                            }
-                            catch (IgniteCheckedException e) {
-                                U.error(log, "Failed to marshal discovery custom message.", e);
-                            }
+                            processCustomMessage(ackMsg, waitForNotification);
                         }
                     }
                 }
@@ -6291,9 +5972,6 @@ class ServerImpl extends TcpDiscoveryImpl {
                     notifyDiscoveryListener(msg, waitForNotification);
                 }
 
-                // Clear msg field to prevent possible memory leak.
-                msg.message(null, msg.messageBytes());
-
                 if (sendMessageToRemotes(msg))
                     sendMessageAcrossRing(msg);
             }
@@ -6305,15 +5983,11 @@ class ServerImpl extends TcpDiscoveryImpl {
          * @param msg Processed message.
          * @return {@code true} If message was appended to pending queue.
          */
-        private boolean posponeUndeliveredMessages(final TcpDiscoveryCustomEventMessage msg) {
+        private boolean postponeUndeliveredMessages(final TcpDiscoveryCustomEventMessage msg) {
             boolean joiningEmpty;
 
             synchronized (mux) {
                 joiningEmpty = joiningNodes.isEmpty();
-
-                if (log.isDebugEnabled())
-                    log.debug("Delay custom message processing, there are joining nodes [msg=" + msg +
-                        ", joiningNodes=" + joiningNodes + ']');
             }
 
             boolean delayMsg = msg.topologyVersion() == 0L && !joiningEmpty;
@@ -6322,6 +5996,10 @@ class ServerImpl extends TcpDiscoveryImpl {
                 synchronized (mux) {
                     pendingCustomMsgs.add(msg);
                 }
+
+                if (log.isDebugEnabled())
+                    log.debug("Delay custom message processing, there are joining nodes [msg=" + msg +
+                        ", joiningNodes=" + joiningNodes + ']');
 
                 return true;
             }
@@ -6393,8 +6071,11 @@ class ServerImpl extends TcpDiscoveryImpl {
             if (joiningEmpty && isLocalNodeCoordinator()) {
                 TcpDiscoveryCustomEventMessage msg;
 
-                while ((msg = pollPendingCustomMessage()) != null)
-                    processCustomMessage(msg, true);
+                while ((msg = pollPendingCustomMessage()) != null) {
+                    try (Scope ignored = distrOpCtx.restoreSnapshot(msg.opCtxSnp)) {
+                        processCustomMessage(msg, true);
+                    }
+                }
             }
         }
 
@@ -6416,7 +6097,7 @@ class ServerImpl extends TcpDiscoveryImpl {
 
             TcpDiscoverySpiState spiState = spiStateCopy();
 
-            Map<Long, Collection<ClusterNode>> hist;
+            NavigableMap<Long, Collection<ClusterNode>> hist;
 
             synchronized (mux) {
                 hist = new TreeMap<>(topHist);
@@ -6430,14 +6111,7 @@ class ServerImpl extends TcpDiscoveryImpl {
                 if (node == null)
                     return;
 
-                DiscoverySpiCustomMessage msgObj;
-
-                try {
-                    msgObj = msg.message(spi.marshaller(), U.resolveClassLoader(spi.ignite().configuration()));
-                }
-                catch (Throwable t) {
-                    throw new IgniteException("Failed to unmarshal discovery custom message: " + msg, t);
-                }
+                DiscoverySpiCustomMessage customMsg = msg.message();
 
                 IgniteFuture<?> fut = lsnr.onDiscovery(
                     new DiscoveryNotification(
@@ -6446,13 +6120,12 @@ class ServerImpl extends TcpDiscoveryImpl {
                         node,
                         snapshot,
                         hist,
-                        msgObj,
-                        msg.spanContainer())
+                        customMsg)
                     );
 
                 notifiedDiscovery.set(true);
 
-                if (waitForNotification || msgObj.isMutable()) {
+                if (waitForNotification || customMsg.isMutable()) {
                     blockingSectionBegin();
 
                     try {
@@ -6460,15 +6133,6 @@ class ServerImpl extends TcpDiscoveryImpl {
                     }
                     finally {
                         blockingSectionEnd();
-                    }
-                }
-
-                if (msgObj.isMutable()) {
-                    try {
-                        msg.message(msgObj, U.marshal(spi.marshaller(), msgObj));
-                    }
-                    catch (Throwable t) {
-                        throw new IgniteException("Failed to marshal mutable discovery message: " + msgObj, t);
                     }
                 }
             }
@@ -6485,7 +6149,7 @@ class ServerImpl extends TcpDiscoveryImpl {
 
             TcpDiscoveryMetricsUpdateMessage msg = new TcpDiscoveryMetricsUpdateMessage(getConfiguredNodeId());
 
-            msg.verify(getLocalNodeId());
+            msg.verifierNodeId(getLocalNodeId());
 
             msgWorker.addMessage(msg);
 
@@ -6527,6 +6191,38 @@ class ServerImpl extends TcpDiscoveryImpl {
         @Override public String toString() {
             return String.format("%s, nextNode=[%s]", super.toString(), next);
         }
+    }
+
+    /** @return {@code True} if we've checked all nodes from remote DCs and should close the ring to local DC. */
+    private boolean allRemoteDCsTraversed(
+        @Nullable CrossRingMessageSendState connRecoveryState,
+        Collection<TcpDiscoveryNode> failedNodes,
+        TcpDiscoveryNode curNextNode
+    ) {
+        String locDcId = locNode.dataCenterId();
+
+        // Do not make any decision if: no ping started at all; the ping isn't finished yet; a decision is already made.
+        if (connRecoveryState == null || locDcId == null || !connRecoveryState.remoteDcPingStarted()
+            || locDcId.equals(curNextNode.dataCenterId()))
+            return false;
+
+        assert failedNodes.contains(curNextNode);
+
+        TcpDiscoveryNode newNext = ring.nextNode(failedNodes);
+        String nextNextDcId = newNext == null ? null : newNext.dataCenterId();
+
+        // Entire next DC traversed. We've met next, other DC or even closed back to local DC.
+        return nextNextDcId == null || locDcId.equals(nextNextDcId);
+    }
+
+    /**
+     * @param node Node to connect.
+     * @return {@code null} if connection allowed, error otherwise.
+     */
+    private IgniteNodeValidationResult ensureJoinEnabled(TcpDiscoveryNode node) {
+        return (node.isClient() ? cliConnEnabled : srvConnEnabled).getOrDefault(true)
+            ? null
+            : new IgniteNodeValidationResult(node.id(), CONN_DISABLED_BY_ADMIN_ERR_MSG);
     }
 
     /**
@@ -6595,27 +6291,18 @@ class ServerImpl extends TcpDiscoveryImpl {
          * @throws IgniteSpiException In case of error.
          */
         TcpServer(IgniteLogger log) throws IgniteSpiException {
-            super(spi.ignite().name(), "tcp-disco-srvr-[]", log, getWorkerRegistry(spi));
+            super(ctx.igniteInstanceName(), "tcp-disco-srvr-[]", log, ctx.workersRegistry());
 
             int lastPort = spi.locPortRange == 0 ? spi.locPort : spi.locPort + spi.locPortRange - 1;
 
             for (port = spi.locPort; port <= lastPort; port++) {
                 try {
-                    if (spi.isSslEnabled()) {
-                        SSLServerSocket sslSock = (SSLServerSocket)spi.sslSrvSockFactory
-                            .createServerSocket(port, 0, spi.locHost);
-
-                        sslSock.setNeedClientAuth(true);
-
-                        srvrSock = sslSock;
-                    }
-                    else
-                        srvrSock = new ServerSocket(port, 0, spi.locHost);
+                    srvrSock = new ServerSocket(port, 0, spi.locHost);
 
                     if (log.isInfoEnabled()) {
                         log.info("Successfully bound to TCP port [port=" + port +
                             ", localHost=" + spi.locHost +
-                            ", locNodeId=" + spi.ignite().configuration().getNodeId() +
+                            ", locNodeId=" + spi.cfgNodeId +
                             ']');
                     }
 
@@ -6650,17 +6337,38 @@ class ServerImpl extends TcpDiscoveryImpl {
                     blockingSectionBegin();
 
                     try {
-                        sock = srvrSock.accept();
+                        sock = IgniteUtils.acceptServerSocket(srvrSock);
                     }
                     finally {
                         blockingSectionEnd();
                     }
 
-                    long tsNanos = System.nanoTime();
+                    if (spi.isSslEnabled()) {
+                        try {
+                            SSLSocket sslSock = (SSLSocket)spi.sslSocketFactory()
+                                .createSocket(sock, sock.getInetAddress().getHostAddress(), sock.getPort(), true);
 
-                    if (log.isInfoEnabled())
+                            sock = sslSock;
+
+                            sslSock.setUseClientMode(false);
+                            sslSock.setNeedClientAuth(true);
+                        }
+                        catch (IOException | RuntimeException e) {
+                            LT.warn(log, "Failed to set up TLS on an accepted discovery socket [rmtAddr=" +
+                                sock.getRemoteSocketAddress() + ']', e);
+
+                            U.closeQuiet(sock);
+
+                            onIdle();
+
+                            continue;
+                        }
+                    }
+
+                    if (log.isInfoEnabled()) {
                         log.info("TCP discovery accepted incoming connection " +
                             "[rmtAddr=" + sock.getInetAddress() + ", rmtPort=" + sock.getPort() + ']');
+                    }
 
                     SocketReader reader = new SocketReader(sock);
 
@@ -6668,9 +6376,10 @@ class ServerImpl extends TcpDiscoveryImpl {
                         readers.add(reader);
                     }
 
-                    if (log.isInfoEnabled())
+                    if (log.isInfoEnabled()) {
                         log.info("TCP discovery spawning a new thread for connection " +
                             "[rmtAddr=" + sock.getInetAddress() + ", rmtPort=" + sock.getPort() + ']');
+                    }
 
                     reader.start();
 
@@ -6698,17 +6407,15 @@ class ServerImpl extends TcpDiscoveryImpl {
                 throw t;
             }
             finally {
-                if (spi.ignite() instanceof IgniteEx) {
-                    if (err == null && !spi.isNodeStopping0() && spiStateCopy() != DISCONNECTING)
-                        err = new IllegalStateException("Worker " + name() + " is terminated unexpectedly.");
+                if (err == null && !spi.isNodeStopping0() && spiStateCopy() != DISCONNECTING)
+                    err = new IllegalStateException("Worker " + name() + " is terminated unexpectedly.");
 
-                    FailureProcessor failure = ((IgniteEx)spi.ignite()).context().failure();
+                FailureProcessor failure = ctx.failure();
 
-                    if (err instanceof OutOfMemoryError)
-                        failure.process(new FailureContext(CRITICAL_ERROR, err));
-                    else if (err != null)
-                        failure.process(new FailureContext(SYSTEM_WORKER_TERMINATION, err));
-                }
+                if (err instanceof OutOfMemoryError)
+                    failure.process(new FailureContext(CRITICAL_ERROR, err));
+                else if (err != null)
+                    failure.process(new FailureContext(SYSTEM_WORKER_TERMINATION, err));
 
                 U.closeQuiet(srvrSock);
             }
@@ -6728,6 +6435,9 @@ class ServerImpl extends TcpDiscoveryImpl {
      * Thread that reads messages from the socket created for incoming connections.
      */
     private class SocketReader extends IgniteSpiThread {
+        /** IO session. */
+        private final TcpDiscoveryIoSession ses;
+
         /** Socket to read data from. */
         private final Socket sock;
 
@@ -6740,9 +6450,11 @@ class ServerImpl extends TcpDiscoveryImpl {
          * @param sock Socket to read data from.
          */
         SocketReader(Socket sock) {
-            super(spi.ignite().name(), "tcp-disco-sock-reader-[]", log);
+            super(ctx.igniteInstanceName(), "tcp-disco-sock-reader-[]", log);
 
             this.sock = sock;
+
+            ses = new TcpDiscoveryIoSession(ctx, sock);
 
             setPriority(spi.threadPri);
         }
@@ -6755,80 +6467,36 @@ class ServerImpl extends TcpDiscoveryImpl {
 
             SocketAddress rmtAddr = sock.getRemoteSocketAddress();
 
-            if (log.isInfoEnabled())
+            if (log.isInfoEnabled()) {
                 log.info("Started serving remote node connection [rmtAddr=" + rmtAddr +
                     ", rmtPort=" + sock.getPort() + ']');
+            }
 
             boolean srvSock;
 
             try {
-                InputStream in;
-
                 try {
                     // Set socket options.
                     spi.configureSocketOptions(sock);
 
-                    int timeout = sock.getSoTimeout();
-
-                    sock.setSoTimeout((int)spi.netTimeout);
-
                     for (IgniteInClosure<Socket> connLsnr : spi.incomeConnLsnrs)
                         connLsnr.apply(sock);
 
-                    int rcvBufSize = sock.getReceiveBufferSize();
-
-                    in = new BufferedInputStream(sock.getInputStream(), rcvBufSize > 0 ? rcvBufSize : 8192);
-
-                    byte[] buf = new byte[4];
-                    int read = 0;
-
-                    while (read < buf.length) {
-                        int r = in.read(buf, read, buf.length - read);
-
-                        if (r >= 0)
-                            read += r;
-                        else {
-                            if (log.isDebugEnabled())
-                                log.debug("Failed to read magic header (too few bytes received) " +
-                                    "[rmtAddr=" + rmtAddr +
-                                    ", locAddr=" + sock.getLocalSocketAddress() + ']');
-
-                            LT.warn(log, "Failed to read magic header (too few bytes received) [rmtAddr=" +
-                                rmtAddr + ", locAddr=" + sock.getLocalSocketAddress() + ']');
-
-                            return;
-                        }
-                    }
-
-                    if (!Arrays.equals(buf, U.IGNITE_HEADER)) {
-                        if (log.isDebugEnabled())
-                            log.debug("Unknown connection detected (is some other software connecting to " +
-                                "this Ignite port?" +
-                                (!spi.isSslEnabled() ? " missed SSL configuration?" : "" ) +
-                                ") [rmtAddr=" + rmtAddr + ", locAddr=" + sock.getLocalSocketAddress() + ']');
-
-                        LT.warn(log, "Unknown connection detected (is some other software connecting to " +
-                            "this Ignite port?" +
-                            (!spi.isSslEnabled() ? " missing SSL configuration on remote node?" : "" ) +
-                            ") [rmtAddr=" + sock.getInetAddress() + ']', true);
-
+                    if (!spi.readMagicHeader(ses, spi.netTimeout))
                         return;
-                    }
 
-                    // Restore timeout.
-                    sock.setSoTimeout(timeout);
-
-                    TcpDiscoveryAbstractMessage msg = spi.readMessage(sock, in, spi.netTimeout);
+                    TcpDiscoveryAbstractMessage msg = spi.readMessage(ses, spi.netTimeout);
 
                     // Ping.
                     if (msg instanceof TcpDiscoveryPingRequest) {
                         if (!spi.isNodeStopping0()) {
                             TcpDiscoveryPingRequest req = (TcpDiscoveryPingRequest)msg;
 
-                            if (log.isInfoEnabled())
+                            if (log.isInfoEnabled()) {
                                 log.info("Received ping request from the remote node " +
                                     "[rmtNodeId=" + msg.creatorNodeId() +
                                     ", rmtAddr=" + rmtAddr + ", rmtPort=" + sock.getPort() + "]");
+                            }
 
                             TcpDiscoveryPingResponse res = new TcpDiscoveryPingResponse(locNodeId);
 
@@ -6842,14 +6510,15 @@ class ServerImpl extends TcpDiscoveryImpl {
                                     res.clientExists(clientWorker.ping(timeoutHelper));
                             }
 
-                            spi.writeToSocket(sock, res, timeoutHelper.nextTimeoutChunk(spi.getSocketTimeout()));
+                            spi.writeMessage(ses, res, timeoutHelper.nextTimeoutChunk(spi.getSocketTimeout()));
 
                             if (!(sock instanceof SSLSocket))
                                 sock.shutdownOutput();
 
-                            if (log.isInfoEnabled())
+                            if (log.isInfoEnabled()) {
                                 log.info("Finished writing ping response " + "[rmtNodeId=" + msg.creatorNodeId() +
                                     ", rmtAddr=" + rmtAddr + ", rmtPort=" + sock.getPort() + "]");
+                            }
                         }
                         else if (log.isDebugEnabled())
                             log.debug("Ignore ping request, node is stopping.");
@@ -6869,25 +6538,55 @@ class ServerImpl extends TcpDiscoveryImpl {
                     U.enhanceThreadName(U.id8(nodeId) + ' ' + sock.getInetAddress().getHostAddress()
                         + ":" + sock.getPort() + (req.client() ? " client" : ""));
 
-                    TcpDiscoveryHandshakeResponse res =
-                        new TcpDiscoveryHandshakeResponse(locNodeId, locNode.internalOrder());
+                    TcpDiscoveryHandshakeResponse res = new TcpDiscoveryHandshakeResponse(
+                        locNodeId,
+                        locNode.internalOrder(),
+                        locNode.features()
+                    );
 
-                    res.setDiscoveryDataPacketCompression(allNodesSupport(IgniteFeatures.DATA_PACKET_COMPRESSION));
+                    if (req.client()) {
+                        if (req.dcId() != null && !Objects.equals(req.dcId(), locNode.dataCenterId())) {
+                            List<TcpDiscoveryNode> dcNodes = ring.serverNodes().stream()
+                                .filter(TcpDiscoveryNode::visible)
+                                .filter(node -> node.dataCenterId() != null && node.dataCenterId().equals(req.dcId()))
+                                .collect(
+                                    collectingAndThen(
+                                        toList(),
+                                        l -> {
+                                            Collections.shuffle(l);
+                                            return l;
+                                        }
+                                    ));
 
-                    if (req.client())
-                        res.clientAck(true);
-                    else if (req.changeTopology()) {
+                            if (!dcNodes.isEmpty()) {
+                                Collection<InetSocketAddress> addrs = new ArrayList<>(dcNodes.size());
+
+                                for (TcpDiscoveryNode dcNode : dcNodes)
+                                    addrs.addAll(dcNode.socketAddresses());
+
+                                res.redirectAddresses(addrs);
+
+                                spi.writeMessage(ses, res, spi.getEffectiveSocketTimeout(srvSock));
+
+                                return;
+                            }
+                        }
+                    }
+                    else if (req.previousNodeId() != null) {
                         // Node cannot connect to it's next (for local node it's previous).
                         // Need to check connectivity to it.
                         long rcvdTime = lastRingMsgReceivedTime;
                         long now = System.nanoTime();
-                        long timeThreshold = rcvdTime + U.millisToNanos(effectiveExchangeTimeout());
+                        long timeoutThreshold = rcvdTime + U.millisToNanos(effectiveExchangeTimeout());
+                        // Incoming node has set the previous-to-check node as itself and requests the forced connection.
+                        // The forced incoming reconnect means we should not check previous node.
+                        boolean forcedConnection = nodeId.equals(req.previousNodeId());
 
                         // We got message from previous in less than effective exchange timeout.
-                        boolean ok = timeThreshold > now;
+                        boolean prevNodeIsAvailable = !forcedConnection && timeoutThreshold > now;
                         TcpDiscoveryNode previous = null;
 
-                        if (ok) {
+                        if (prevNodeIsAvailable) {
                             // Check case when previous node suddenly died. This will speed up
                             // node failing.
                             Set<TcpDiscoveryNode> failed;
@@ -6901,8 +6600,7 @@ class ServerImpl extends TcpDiscoveryImpl {
                             InetSocketAddress liveAddr = null;
 
                             if (previous != null && !previous.id().equals(nodeId) &&
-                                (req.checkPreviousNodeId() == null || previous.id().equals(req.checkPreviousNodeId()))) {
-                                Collection<InetSocketAddress> nodeAddrs = spi.getNodeAddresses(previous, false);
+                                (req.previousNodeId() == null || previous.id().equals(req.previousNodeId()))) {
 
                                 // The connection recovery connection to one node is connCheckTick.
                                 // We need to suppose network delays. So we use half of this time.
@@ -6913,29 +6611,42 @@ class ServerImpl extends TcpDiscoveryImpl {
                                         "previous [" + previous + "] with timeout " + backwardCheckTimeout);
                                 }
 
-                                liveAddr = checkConnection(new ArrayList<>(nodeAddrs), backwardCheckTimeout);
-
-                                if (log.isInfoEnabled()) {
-                                    log.info("Connection check to previous node done: [liveAddr=" + liveAddr
-                                        + ", previousNode=" + U.toShortString(previous) + ", addressesToCheck=" +
-                                        nodeAddrs + ", connectingNodeId=" + nodeId + ']');
-                                }
+                                liveAddr = checkConnection(previous, backwardCheckTimeout);
                             }
 
-                            // If local node was able to connect to previous, confirm that it's alive.
-                            ok = liveAddr != null && (!liveAddr.getAddress().isLoopbackAddress()
-                                || !locNode.socketAddresses().contains(liveAddr));
+                            prevNodeIsAvailable = liveAddr != null;
+
+                            assert !(prevNodeIsAvailable && liveAddr.getAddress().isLoopbackAddress()
+                                && spi.locNodeAddrs.contains(liveAddr));
                         }
 
-                        res.previousNodeAlive(ok);
+                        if (forcedConnection) {
+                            // If new node is considered as failed or if it is not in the ring we answer with
+                            // the previous status is ok meaning that connection is impossible.
+                            synchronized (mux) {
+                                prevNodeIsAvailable = failedNodes.keySet().stream().anyMatch(n -> n.id().equals(nodeId));
+                            }
 
-                        if (log.isInfoEnabled()) {
-                            log.info("Previous node alive status [alive=" + ok +
-                                ", checkPreviousNodeId=" + req.checkPreviousNodeId() +
+                            prevNodeIsAvailable = prevNodeIsAvailable || ring.serverNodes().stream().noneMatch(n -> n.id().equals(nodeId));
+
+                            String logMsg = "Incoming node [id=" + nodeId + "] has requested a forced connection " +
+                                "without checking the previous node. This may happen if an edge node in local DC " +
+                                "tries to close the ring into this DC.";
+
+                            if (prevNodeIsAvailable)
+                                log.warning(logMsg + " But the ring has no server with such node id. Denying.");
+                            else if (log.isInfoEnabled())
+                                log.info(logMsg);
+                        }
+                        else if (log.isInfoEnabled()) {
+                            log.info("Previous node alive status [alive=" + prevNodeIsAvailable +
+                                ", checkPreviousNodeId=" + req.previousNodeId() +
                                 ", actualPreviousNode=" + previous +
                                 ", lastMessageReceivedTime=" + rcvdTime + ", now=" + now +
                                 ", connCheckInterval=" + connCheckInterval + ']');
                         }
+
+                        res.previousNodeAlive(prevNodeIsAvailable);
                     }
 
                     if (log.isDebugEnabled()) {
@@ -6943,7 +6654,9 @@ class ServerImpl extends TcpDiscoveryImpl {
                             spi.getEffectiveSocketTimeout(srvSock) + " to " + rmtAddr + ":" + sock.getPort());
                     }
 
-                    spi.writeToSocket(sock, res, spi.getEffectiveSocketTimeout(srvSock));
+                    spi.writeMessage(ses, res, spi.getEffectiveSocketTimeout(srvSock));
+
+                    ses.applyMessageSerializationContext(req.nodeFeatures());
 
                     // It can happen if a remote node is stopped and it has a loopback address in the list of addresses,
                     // the local node sends a handshake request message on the loopback address, so we get here.
@@ -6957,7 +6670,7 @@ class ServerImpl extends TcpDiscoveryImpl {
                     }
 
                     if (req.client()) {
-                        ClientMessageWorker clientMsgWrk0 = new ClientMessageWorker(sock, nodeId, log);
+                        ClientMessageWorker clientMsgWrk0 = new ClientMessageWorker(ses, nodeId, log);
 
                         while (true) {
                             ClientMessageWorker old = clientMsgWorkers.putIfAbsent(nodeId, clientMsgWrk0);
@@ -6983,7 +6696,7 @@ class ServerImpl extends TcpDiscoveryImpl {
                                 log.debug("Already have client message worker, closing connection " +
                                     "[locNodeId=" + locNodeId +
                                     ", rmtNodeId=" + nodeId +
-                                    ", workerSock=" + old.sock +
+                                    ", workerSes=" + old.ses +
                                     ", sock=" + sock + ']');
 
                             return;
@@ -7041,21 +6754,26 @@ class ServerImpl extends TcpDiscoveryImpl {
 
                     onException("Caught exception on handshake [err=" + e + ", sock=" + sock + ']', e);
 
-                    if (e.hasCause(SocketTimeoutException.class))
+                    if (e instanceof UnsupportedNodeVersionException unsupportedVerEx) {
+                        LT.warn(log, "Failed to initialize a connection with the remote node. The remote node is running" +
+                            " components with an incompatible versions, so the nodes cannot agree on serialization protocol" +
+                            " [rmtAddr=" + rmtAddr + ", errMsg=" + unsupportedVerEx.getMessage() + ']', e);
+                    }
+                    else if (e.hasCause(SocketTimeoutException.class)) {
                         LT.warn(log, "Socket operation timed out on handshake " +
                             "(consider increasing 'networkTimeout' configuration property) " +
                             "[netTimeout=" + spi.netTimeout + ']');
-
-                    else if (e.hasCause(ClassNotFoundException.class))
+                    }
+                    else if (e.hasCause(ClassNotFoundException.class)) {
                         LT.warn(log, "Failed to read message due to ClassNotFoundException " +
                             "(make sure same versions of all classes are available on all nodes) " +
                             "[rmtAddr=" + rmtAddr +
                             ", err=" + X.cause(e, ClassNotFoundException.class).getMessage() + ']');
-
+                    }
+                    else if (e.hasCause(ObjectStreamException.class) || (!sock.isClosed() && !e.hasCause(IOException.class))) {
                         // Always report marshalling problems.
-                    else if (e.hasCause(ObjectStreamException.class) ||
-                        (!sock.isClosed() && !e.hasCause(IOException.class)))
                         LT.error(log, e, "Failed to initialize connection [sock=" + sock + ']');
+                    }
 
                     return;
                 }
@@ -7064,10 +6782,8 @@ class ServerImpl extends TcpDiscoveryImpl {
 
                 while (!isInterrupted()) {
                     try {
-                        SecurityUtils.serializeVersion(1);
-
-                        TcpDiscoveryAbstractMessage msg = U.unmarshal(spi.marshaller(), in,
-                            U.resolveClassLoader(spi.ignite().configuration()));
+                        // Use inifinite timeout for accepting new messages.
+                        TcpDiscoveryAbstractMessage msg = spi.readMessage(ses, 0);
 
                         msg.senderNodeId(nodeId);
 
@@ -7084,12 +6800,17 @@ class ServerImpl extends TcpDiscoveryImpl {
                         if (msg instanceof TcpDiscoveryConnectionCheckMessage) {
                             ringMessageReceived();
 
-                            spi.writeToSocket(msg, sock, RES_OK, sockTimeout);
+                            spi.writeReceipt(ses, RES_OK, sockTimeout);
 
                             continue;
                         }
                         else if (msg instanceof TcpDiscoveryJoinRequestMessage) {
                             TcpDiscoveryJoinRequestMessage req = (TcpDiscoveryJoinRequestMessage)msg;
+
+                            // Current node holds connection with the node that is joining the cluster. Therefore, it can
+                            // save certificates with which the connection was established to joining node attributes.
+                            if (spi.nodeAuth != null && nodeId.equals(req.node().id()))
+                                enrichNodeWithAttribute(req.node(), ATTR_NODE_CERTIFICATES, ses.extractCertificates());
 
                             if (!req.responded()) {
                                 boolean ok = processJoinRequestMessage(req, clientMsgWrk);
@@ -7105,7 +6826,7 @@ class ServerImpl extends TcpDiscoveryImpl {
                             TcpDiscoverySpiState state = spiStateCopy();
 
                             if (state == CONNECTED) {
-                                spi.writeToSocket(msg, sock, RES_OK, sockTimeout);
+                                spi.writeReceipt(ses, RES_OK, sockTimeout);
 
                                 if (clientMsgWrk != null && clientMsgWrk.runner() == null && !clientMsgWrk.isDone())
                                     new MessageWorkerThreadWithCleanup<>(clientMsgWrk, log).start();
@@ -7119,21 +6840,21 @@ class ServerImpl extends TcpDiscoveryImpl {
 
                                 // If message is received from previous node and node is connecting forward to next node.
                                 if (!getLocalNodeId().equals(msg0.routerNodeId()) && state == CONNECTING) {
-                                    spi.writeToSocket(msg, sock, RES_OK, sockTimeout);
+                                    spi.writeReceipt(ses, RES_OK, sockTimeout);
 
                                     msgWorker.addMessage(msg);
 
                                     continue;
                                 }
 
-                                spi.writeToSocket(msg, sock, RES_CONTINUE_JOIN, sockTimeout);
+                                spi.writeReceipt(ses, RES_CONTINUE_JOIN, sockTimeout);
 
                                 break;
                             }
                         }
                         else if (msg instanceof TcpDiscoveryDuplicateIdMessage) {
                             // Send receipt back.
-                            spi.writeToSocket(msg, sock, RES_OK, sockTimeout);
+                            spi.writeReceipt(ses, RES_OK, sockTimeout);
 
                             boolean ignored = false;
 
@@ -7162,7 +6883,7 @@ class ServerImpl extends TcpDiscoveryImpl {
                         }
                         else if (msg instanceof TcpDiscoveryAuthFailedMessage) {
                             // Send receipt back.
-                            spi.writeToSocket(msg, sock, RES_OK, sockTimeout);
+                            spi.writeReceipt(ses, RES_OK, sockTimeout);
 
                             synchronized (mux) {
                                 if (spiState == CONNECTING) {
@@ -7173,7 +6894,7 @@ class ServerImpl extends TcpDiscoveryImpl {
                                     mux.notifyAll();
                                 }
                                 else {
-                                    UUID targetNode = ((TcpDiscoveryAuthFailedMessage)msg).getTargetNodeId();
+                                    UUID targetNode = ((TcpDiscoveryAuthFailedMessage)msg).targetNodeId();
 
                                     if (targetNode == null || targetNode.equals(locNodeId)) {
                                         if (log.isDebugEnabled())
@@ -7190,7 +6911,7 @@ class ServerImpl extends TcpDiscoveryImpl {
                         }
                         else if (msg instanceof TcpDiscoveryCheckFailedMessage) {
                             // Send receipt back.
-                            spi.writeToSocket(msg, sock, RES_OK, sockTimeout);
+                            spi.writeReceipt(ses, RES_OK, sockTimeout);
 
                             boolean ignored = false;
 
@@ -7210,7 +6931,7 @@ class ServerImpl extends TcpDiscoveryImpl {
                                     ClientMessageWorker worker = clientMsgWorkers.get(msg.creatorNodeId());
 
                                     if (worker != null) {
-                                        msg.verify(getLocalNodeId());
+                                        msg.verifierNodeId(getLocalNodeId());
 
                                         worker.addMessage(msg);
                                     }
@@ -7233,7 +6954,7 @@ class ServerImpl extends TcpDiscoveryImpl {
                         }
                         else if (msg instanceof TcpDiscoveryLoopbackProblemMessage) {
                             // Send receipt back.
-                            spi.writeToSocket(msg, sock, RES_OK, sockTimeout);
+                            spi.writeReceipt(ses, RES_OK, sockTimeout);
 
                             boolean ignored = false;
 
@@ -7293,12 +7014,12 @@ class ServerImpl extends TcpDiscoveryImpl {
                         if (clientMsgWrk != null) {
                             TcpDiscoveryClientAckResponse ack = new TcpDiscoveryClientAckResponse(locNodeId, msg.id());
 
-                            ack.verify(locNodeId);
+                            ack.verifierNodeId(locNodeId);
 
                             clientMsgWrk.addMessage(ack);
                         }
                         else
-                            spi.writeToSocket(msg, sock, RES_OK, sockTimeout);
+                            spi.writeReceipt(ses, RES_OK, sockTimeout);
 
                         if (metricsUpdateMsg != null)
                             processClientMetricsUpdateMessage(metricsUpdateMsg);
@@ -7321,8 +7042,10 @@ class ServerImpl extends TcpDiscoveryImpl {
                                 ", err=" + X.cause(e, ClassNotFoundException.class).getMessage() + ']');
 
                         // Always report marshalling errors.
-                        boolean err = e.hasCause(ObjectStreamException.class) ||
-                            (nodeAlive(nodeId) && spiStateCopy() == CONNECTED && !X.hasCause(e, IOException.class));
+                        // Can receive unknown message on handshake. It's ok - must continue to try find proper port.
+                        boolean err = e.hasCause(ObjectStreamException.class)
+                            || e.hasCause(UnknownMessageException.class)
+                            || (nodeAlive(nodeId) && spiStateCopy() == CONNECTED && !X.hasCause(e, IOException.class));
 
                         if (err)
                             LT.error(log, e, "Failed to read message [sock=" + sock + ", locNodeId=" + locNodeId +
@@ -7351,10 +7074,10 @@ class ServerImpl extends TcpDiscoveryImpl {
 
                         return;
                     }
-                    finally {
-                        SecurityUtils.restoreDefaultSerializeVersion();
-                    }
                 }
+            }
+            catch (UnknownMessageException e) {
+                ctx.failure().process(new FailureContext(SYSTEM_WORKER_TERMINATION, e));
             }
             finally {
                 if (clientMsgWrk != null) {
@@ -7367,11 +7090,12 @@ class ServerImpl extends TcpDiscoveryImpl {
                     U.interrupt(clientMsgWrk.runner());
                 }
 
-                U.close(sock, log);
+                ses.close(log);
 
-                if (log.isInfoEnabled())
+                if (log.isInfoEnabled()) {
                     log.info("Finished serving remote node connection [rmtAddr=" + rmtAddr +
                         ", rmtPort=" + sock.getPort() + ", rmtNodeId=" + nodeId + ']');
+                }
 
                 if (isLocalNodeCoordinator() && !ring.hasRemoteServerNodes())
                     U.enhanceThreadName(msgWorkerThread, "crd");
@@ -7385,9 +7109,20 @@ class ServerImpl extends TcpDiscoveryImpl {
             lastRingMsgReceivedTime = System.nanoTime();
         }
 
-        /** @return Alive address if was able to connected to. {@code Null} otherwise. */
-        private InetSocketAddress checkConnection(List<InetSocketAddress> addrs, int timeout) {
+        /**
+         * Asynchronously searches for an alive address of a node using a maximal timeout.
+         *
+         * @param node Node to ping.
+         * @param timeout Overall operation timeout.
+         * @return An address successfully connected to. {@code Null} if no alive address was detected within the timeout.
+         * @see #pingNode(InetSocketAddress, UUID, UUID, long, boolean)
+         */
+        private InetSocketAddress checkConnection(TcpDiscoveryNode node, int timeout) {
+            IgniteSpiOperationTimeoutHelper timeoutHelper = new IgniteSpiOperationTimeoutHelper(timeout);
+
             AtomicReference<InetSocketAddress> liveAddrHolder = new AtomicReference<>();
+
+            List<InetSocketAddress> addrs = new ArrayList<>(spi.getEffectiveNodeAddresses(node));
 
             CountDownLatch latch = new CountDownLatch(addrs.size());
 
@@ -7404,7 +7139,7 @@ class ServerImpl extends TcpDiscoveryImpl {
 
                 --threadsLeft;
 
-                utilityPool.execute(new Thread() {
+                utilityPool.execute(new Runnable() {
                     private final int addrsToCheck = addrPerThread;
 
                     /** */
@@ -7414,15 +7149,20 @@ class ServerImpl extends TcpDiscoveryImpl {
                         for (int i = 0; i < addrsToCheck; ++i) {
                             InetSocketAddress addr = addrs.get(addrIdx.getAndIncrement());
 
-                            try (Socket sock = new Socket()) {
+                            try {
                                 if (liveAddrHolder.get() == null) {
-                                    sock.connect(addr, perAddrTimeout);
+                                    UUID id = pingNode(addr, node.id(), null, timeoutHelper.nextTimeoutChunk(perAddrTimeout),
+                                        true).get1();
 
-                                    liveAddrHolder.compareAndSet(null, addr);
+                                    assert id == null || id.equals(node.id());
+
+                                    if (id != null)
+                                        liveAddrHolder.compareAndSet(null, addr);
                                 }
                             }
-                            catch (Exception ignored) {
-                                // No-op.
+                            catch (Exception e) {
+                                U.warn(log, "Failed to check connection to previous node [nodeId=" + node.id() + ", order="
+                                    + node.order() + ", address=" + addr + ']', e);
                             }
                             finally {
                                 latch.countDown();
@@ -7437,6 +7177,16 @@ class ServerImpl extends TcpDiscoveryImpl {
             }
             catch (InterruptedException ignored) {
                 // No-op.
+            }
+
+            if (liveAddrHolder.get() == null) {
+                U.warn(log, "Failed to check connection to previous node [connectingNodeId=" + nodeId
+                    + ", previousNode=" + U.toShortString(node) + ", previousNodeKnownAddresses=" + addrs + ']');
+            }
+            else if (log.isInfoEnabled()) {
+                log.info("Connection check to previous node done [connectingNodeId=" + nodeId + ", previousNode="
+                    + U.toShortString(node) + ", firstRespondedAddress=" + liveAddrHolder.get() +
+                    ", previousNodeKnownAddresses=" + addrs + ']');
             }
 
             return liveAddrHolder.get();
@@ -7469,26 +7219,29 @@ class ServerImpl extends TcpDiscoveryImpl {
                         Collection<TcpDiscoveryAbstractMessage> pending = msgHist.messages(msg.lastMessageId(), node);
 
                         if (pending != null) {
-                            msg.verify(locNodeId);
+                            msg.verifierNodeId(locNodeId);
                             msg.pendingMessages(pending);
                             msg.success(true);
 
-                            if (log.isDebugEnabled())
+                            if (log.isDebugEnabled()) {
                                 log.debug("Accept client reconnect, restored pending messages " +
                                     "[locNodeId=" + locNodeId + ", clientNodeId=" + nodeId + ']');
+                            }
                         }
                         else if (!isLocalNodeCoordinator()) {
-                            if (log.isDebugEnabled())
+                            if (log.isDebugEnabled()) {
                                 log.debug("Failed to restore pending messages for reconnecting client. " +
                                     "Forwarding reconnection message to coordinator " +
                                     "[locNodeId=" + locNodeId + ", clientNodeId=" + nodeId + ']');
+                            }
                         }
                         else {
-                            msg.verify(locNodeId);
+                            msg.verifierNodeId(locNodeId);
 
-                            if (log.isDebugEnabled())
+                            if (log.isDebugEnabled()) {
                                 log.debug("Failing reconnecting client node because failed to restore pending " +
                                     "messages [locNodeId=" + locNodeId + ", clientNodeId=" + nodeId + ']');
+                            }
 
                             TcpDiscoveryNodeFailedMessage nodeFailedMsg = new TcpDiscoveryNodeFailedMessage(locNodeId,
                                 node.id(), node.internalOrder());
@@ -7497,7 +7250,7 @@ class ServerImpl extends TcpDiscoveryImpl {
                         }
                     }
                     else {
-                        msg.verify(locNodeId);
+                        msg.verifierNodeId(locNodeId);
 
                         if (log.isDebugEnabled())
                             log.debug("Reconnecting client node is already failed [nodeId=" + nodeId + ']');
@@ -7508,9 +7261,10 @@ class ServerImpl extends TcpDiscoveryImpl {
 
                         if (wrk != null)
                             wrk.addMessage(msg);
-                        else if (log.isDebugEnabled())
+                        else if (log.isDebugEnabled()) {
                             log.debug("Failed to reconnect client node (disconnected during the process) [locNodeId=" +
                                 locNodeId + ", clientNodeId=" + nodeId + ']');
+                        }
                     }
                     else
                         msgWorker.addMessage(msg);
@@ -7527,9 +7281,10 @@ class ServerImpl extends TcpDiscoveryImpl {
 
                     if (wrk != null)
                         wrk.addMessage(msg);
-                    else if (log.isDebugEnabled())
+                    else if (log.isDebugEnabled()) {
                         log.debug("Failed to reconnect client node (disconnected during the process) [locNodeId=" +
                             locNodeId + ", clientNodeId=" + nodeId + ']');
+                    }
                 }
                 else if (ring.hasRemoteNodes() && !isLocalNodeCoordinator())
                     msgWorker.addMessage(msg);
@@ -7547,7 +7302,7 @@ class ServerImpl extends TcpDiscoveryImpl {
             ClientMessageWorker wrk = clientMsgWorkers.get(msg.creatorNodeId());
 
             if (wrk != null)
-                wrk.metrics(msg.metrics());
+                wrk.metrics(new ClusterMetricsSnapshot(msg.metricsMessage()));
             else if (log.isDebugEnabled())
                 log.debug("Received client metrics update message from unknown client node: " + msg);
         }
@@ -7557,10 +7312,13 @@ class ServerImpl extends TcpDiscoveryImpl {
          * @param clientMsgWrk Client message worker to start.
          * @return Whether connection was successful.
          * @throws IOException If IO failed.
+         * @throws IgniteCheckedException If node is not yet initialized or is stopping.
          */
         @SuppressWarnings({"IfMayBeConditional"})
-        private boolean processJoinRequestMessage(TcpDiscoveryJoinRequestMessage msg,
-            @Nullable ClientMessageWorker clientMsgWrk) throws IOException {
+        private boolean processJoinRequestMessage(
+            TcpDiscoveryJoinRequestMessage msg,
+            @Nullable ClientMessageWorker clientMsgWrk
+        ) throws IOException, IgniteCheckedException {
             assert msg != null;
             assert !msg.responded();
 
@@ -7575,13 +7333,13 @@ class ServerImpl extends TcpDiscoveryImpl {
                 // Check that joining node can accept incoming connections.
                 if (node.clientRouterNodeId() == null) {
                     if (!pingJoiningNode(node)) {
-                        spi.writeToSocket(msg, sock, RES_JOIN_IMPOSSIBLE, sockTimeout);
+                        spi.writeReceipt(ses, RES_JOIN_IMPOSSIBLE, sockTimeout);
 
                         return false;
                     }
                 }
 
-                spi.writeToSocket(msg, sock, RES_OK, sockTimeout);
+                spi.writeReceipt(ses, RES_OK, sockTimeout);
 
                 if (log.isDebugEnabled())
                     log.debug("Responded to join request message [msg=" + msg + ", res=" + RES_OK + ']');
@@ -7618,7 +7376,7 @@ class ServerImpl extends TcpDiscoveryImpl {
                     // Local node is stopping. Remote node should try next one.
                     res = RES_CONTINUE_JOIN;
 
-                spi.writeToSocket(msg, sock, res, sockTimeout);
+                spi.writeReceipt(ses, res, sockTimeout);
 
                 if (log.isDebugEnabled())
                     log.debug("Responded to join request message [msg=" + msg + ", res=" + res + ']');
@@ -7637,19 +7395,20 @@ class ServerImpl extends TcpDiscoveryImpl {
          * @return {@code True} if ping was successful and {@code false} if ping failed for any reason.
          */
         private boolean pingJoiningNode(TcpDiscoveryNode node) {
-            for (InetSocketAddress addr : spi.getNodeAddresses(node, false)) {
+            for (InetSocketAddress addr : spi.getEffectiveNodeAddresses(node)) {
                 try {
                     if (!(addr.getAddress().isLoopbackAddress() && locNode.socketAddresses().contains(addr))) {
-                        IgniteBiTuple<UUID, Boolean> t = pingNode(addr, node.id(), null);
+                        IgniteBiTuple<UUID, Boolean> t = pingNode(addr, node.id(), null, 0, true);
 
                         if (t != null)
                             return true;
                     }
                 }
                 catch (IgniteCheckedException e) {
-                    if (log.isDebugEnabled())
+                    if (log.isDebugEnabled()) {
                         log.debug("Failed to ping joining node, closing connection. [node=" + node +
                             ", err=" + e.getMessage() + ']');
+                    }
                 }
             }
 
@@ -7662,14 +7421,14 @@ class ServerImpl extends TcpDiscoveryImpl {
         @Override public void interrupt() {
             super.interrupt();
 
-            U.closeQuiet(sock);
+            U.closeQuiet(ses);
         }
 
         /** {@inheritDoc} */
         @Override protected void cleanup() {
             super.cleanup();
 
-            U.closeQuiet(sock);
+            U.closeQuiet(ses);
 
             synchronized (mux) {
                 readers.remove(this);
@@ -7690,7 +7449,7 @@ class ServerImpl extends TcpDiscoveryImpl {
          * Constructor.
          */
         StatisticsPrinter() {
-            super(spi.ignite().name(), "tcp-disco-stats-printer", log);
+            super(ctx.igniteInstanceName(), "tcp-disco-stats-printer", log);
 
             assert spi.statsPrintFreq > 0;
 
@@ -7714,12 +7473,12 @@ class ServerImpl extends TcpDiscoveryImpl {
     }
 
     /** */
-    private class ClientMessageWorker extends MessageWorker<T2<TcpDiscoveryAbstractMessage, byte[]>> {
+    private class ClientMessageWorker extends MessageWorker<ClientMessageHolder> {
         /** Node ID. */
         private final UUID clientNodeId;
 
-        /** Socket. */
-        private final Socket sock;
+        /** Session shared with the socket reader serving the same client connection. */
+        private final TcpDiscoveryIoSession ses;
 
         /** Current client metrics. */
         private volatile ClusterMetrics metrics;
@@ -7734,19 +7493,30 @@ class ServerImpl extends TcpDiscoveryImpl {
         private IgniteProductVersion clientVer;
 
         /**
-         * @param sock Socket.
+         * @param ses IO session of the connection to the client.
          * @param clientNodeId Node ID.
          * @param log Logger.
          */
-        private ClientMessageWorker(Socket sock, UUID clientNodeId, IgniteLogger log) {
-            super("tcp-disco-client-message-worker-[" + U.id8(clientNodeId)
-                + ' ' + sock.getInetAddress().getHostAddress()
-                + ":" + sock.getPort() + ']', log, Math.max(spi.metricsUpdateFreq, 10), null);
+        private ClientMessageWorker(TcpDiscoveryIoSession ses, UUID clientNodeId, IgniteLogger log) {
+            super(
+                "tcp-disco-client-message-worker-[" + U.id8(clientNodeId) +
+                    ' ' + ses.socket().getInetAddress().getHostAddress() +
+                    ":" + ses.socket().getPort() + ']',
+                log,
+                Math.max(spi.metricsUpdateFreq, 10),
+                null,
+                new LinkedBlockingDeque<>()
+            );
 
-            this.sock = sock;
+            this.ses = ses;
             this.clientNodeId = clientNodeId;
 
             lastMetricsUpdateMsgTimeNanos = System.nanoTime();
+        }
+
+        /** */
+        TcpDiscoveryIoSession session() {
+            return ses;
         }
 
         /**
@@ -7772,24 +7542,19 @@ class ServerImpl extends TcpDiscoveryImpl {
             this.metrics = metrics;
         }
 
-        /**
-         * @param msg Message.
-         */
+        /** @param msg Discovery Message. */
         void addMessage(TcpDiscoveryAbstractMessage msg) {
-            addMessage(msg, null);
+            addMessage(new ClientMessageHolder(msg));
         }
 
-        /**
-         * @param msg Message.
-         * @param msgBytes Optional message bytes.
-         */
-        void addMessage(TcpDiscoveryAbstractMessage msg, @Nullable byte[] msgBytes) {
-            T2<TcpDiscoveryAbstractMessage, byte[]> t = new T2<>(msg, msgBytes);
+        /** @param msgHolder Holder of a Discovery Message to send to the client. */
+        void addMessage(ClientMessageHolder msgHolder) {
+            TcpDiscoveryAbstractMessage msg = msgHolder.message();
 
             if (msg.highPriority())
-                queue.addFirst(t);
+                queue.addFirst(msgHolder);
             else
-                queue.add(t);
+                queue.add(msgHolder);
 
             DebugLogger log = messageLogger(msg);
 
@@ -7798,18 +7563,13 @@ class ServerImpl extends TcpDiscoveryImpl {
         }
 
         /** {@inheritDoc} */
-        @Override protected void processMessage(T2<TcpDiscoveryAbstractMessage, byte[]> msgT) {
+        @Override protected void processMessage(ClientMessageHolder msgHolder) {
             boolean success = false;
 
-            TcpDiscoveryAbstractMessage msg = msgT.get1();
+            TcpDiscoveryAbstractMessage msg = msgHolder.message();
 
             try {
                 assert msg.verified() : msg;
-
-                byte[] msgBytes = msgT.get2();
-
-                if (msgBytes == null)
-                    msgBytes = U.marshal(spi.marshaller(), msg);
 
                 DebugLogger msgLog = messageLogger(msg);
 
@@ -7819,29 +7579,33 @@ class ServerImpl extends TcpDiscoveryImpl {
 
                         if (node != null)
                             clientVer = IgniteUtils.productVersion(node);
-                        else if (msgLog.isDebugEnabled())
+                        else if (msgLog.isDebugEnabled()) {
                             msgLog.debug("Skip sending message ack to client, fail to get client node " +
-                                "[sock=" + sock + ", locNodeId=" + getLocalNodeId() +
+                                "[ses=" + ses + ", locNodeId=" + getLocalNodeId() +
                                 ", rmtNodeId=" + clientNodeId + ", msg=" + msg + ']');
+                        }
                     }
 
                     if (clientVer != null) {
-                        if (msgLog.isDebugEnabled())
-                            msgLog.debug("Sending message ack to client [sock=" + sock + ", locNodeId="
+                        if (msgLog.isDebugEnabled()) {
+                            msgLog.debug("Sending message ack to client [ses=" + ses + ", locNodeId="
                                 + getLocalNodeId() + ", rmtNodeId=" + clientNodeId + ", msg=" + msg + ']');
+                        }
 
-                        spi.writeToSocket(sock, msg, msgBytes, spi.failureDetectionTimeoutEnabled() ?
-                            spi.clientFailureDetectionTimeout() : spi.getSocketTimeout());
+                        long timeout = spi.failureDetectionTimeoutEnabled() ? spi.clientFailureDetectionTimeout() : spi.getSocketTimeout();
+
+                        writeMessage(msgHolder, timeout);
                     }
                 }
                 else {
-                    if (msgLog.isDebugEnabled())
-                        msgLog.debug("Redirecting message to client [sock=" + sock + ", locNodeId="
+                    if (msgLog.isDebugEnabled()) {
+                        msgLog.debug("Redirecting message to client [ses=" + ses + ", locNodeId="
                             + getLocalNodeId() + ", rmtNodeId=" + clientNodeId + ", msg=" + msg + ']');
+                    }
 
                     assert topologyInitialized(msg) : msg;
 
-                    spi.writeToSocket(sock, msg, msgBytes, spi.getEffectiveSocketTimeout(false));
+                    writeMessage(msgHolder, spi.getEffectiveSocketTimeout(false));
                 }
 
                 boolean clientFailed = msg instanceof TcpDiscoveryNodeFailedMessage &&
@@ -7853,10 +7617,10 @@ class ServerImpl extends TcpDiscoveryImpl {
             }
             catch (IgniteCheckedException | IOException e) {
                 if (log.isDebugEnabled())
-                    U.error(log, "Client connection failed [sock=" + sock + ", locNodeId="
+                    U.error(log, "Client connection failed [ses=" + ses + ", locNodeId="
                         + getLocalNodeId() + ", rmtNodeId=" + clientNodeId + ", msg=" + msg + ']', e);
 
-                onException("Client connection failed [sock=" + sock + ", locNodeId="
+                onException("Client connection failed [ses=" + ses + ", locNodeId="
                     + getLocalNodeId() + ", rmtNodeId=" + clientNodeId + ", msg=" + msg + ']', e);
             }
             finally {
@@ -7865,9 +7629,22 @@ class ServerImpl extends TcpDiscoveryImpl {
 
                     U.interrupt(runner());
 
-                    U.close(sock, log);
+                    ses.close(log);
                 }
             }
+        }
+
+        /**
+         * @param msgHolder Message holder.
+         * @param timeout Timeout.
+         */
+        private void writeMessage(ClientMessageHolder msgHolder, long timeout) throws IgniteCheckedException, IOException {
+            byte[] msgBytes = msgHolder.messageBytes(ses.serializationContext());
+
+            if (msgBytes != null)
+                spi.write(ses, msgBytes, timeout);
+            else
+                spi.writeMessage(ses, msgHolder.message(), timeout);
         }
 
         /**
@@ -7917,7 +7694,7 @@ class ServerImpl extends TcpDiscoveryImpl {
                 if (pingFut.compareAndSet(null, fut)) {
                     TcpDiscoveryPingRequest pingReq = new TcpDiscoveryPingRequest(getLocalNodeId(), clientNodeId);
 
-                    pingReq.verify(getLocalNodeId());
+                    pingReq.verifierNodeId(getLocalNodeId());
 
                     addMessage(pingReq);
 
@@ -7947,7 +7724,7 @@ class ServerImpl extends TcpDiscoveryImpl {
         @Override protected void tearDown() {
             pingResult(false);
 
-            U.closeQuiet(sock);
+            U.closeQuiet(ses);
         }
 
         /** {@inheritDoc} */
@@ -8057,7 +7834,7 @@ class ServerImpl extends TcpDiscoveryImpl {
      */
     private abstract class MessageWorker<T> extends GridWorker {
         /** Message queue. */
-        protected final BlockingDeque<T> queue = new LinkedBlockingDeque<>();
+        protected final BlockingDeque<T> queue;
 
         /** Polling timeout. */
         private final long pollingTimeout;
@@ -8070,15 +7847,18 @@ class ServerImpl extends TcpDiscoveryImpl {
          * @param log Logger.
          * @param pollingTimeout Messages polling timeout.
          * @param lsnr Listener for life-cycle events.
+         * @param queue The queue used for holding messages and handing off to worker thread.
          */
         protected MessageWorker(
             String name,
             IgniteLogger log,
             long pollingTimeout,
-            @Nullable GridWorkerListener lsnr
+            @Nullable GridWorkerListener lsnr,
+            BlockingDeque<T> queue
         ) {
-            super(spi.ignite().name(), name, log, lsnr);
+            super(ctx.igniteInstanceName(), name, log, lsnr);
 
+            this.queue = queue;
             this.pollingTimeout = pollingTimeout;
         }
 
@@ -8152,24 +7932,6 @@ class ServerImpl extends TcpDiscoveryImpl {
         GridPingFutureAdapter(@Nullable UUID nodeId) {
             this.nodeId = nodeId;
         }
-
-        /**
-         * Returns socket associated with this ping future.
-         *
-         * @return Socket or {@code null} if no socket associated.
-         */
-        public Socket sock() {
-            return sock;
-        }
-
-        /**
-         * Associates socket with this ping future.
-         *
-         * @param sock Socket.
-         */
-        public void sock(Socket sock) {
-            this.sock = sock;
-        }
     }
 
     /**
@@ -8184,9 +7946,6 @@ class ServerImpl extends TcpDiscoveryImpl {
 
         /** */
         BACKWARD_PASS,
-
-        /** */
-        FAILED
     }
 
     /**
@@ -8200,11 +7959,8 @@ class ServerImpl extends TcpDiscoveryImpl {
      * has connection to it's previous and forces local node to try it again.<br>
      * {@link RingMessageSendState#BACKWARD_PASS} => {@link RingMessageSendState#STARTING_POINT} when local node came back
      * to initial next node and no topology changes should be performed.<br>
-     * {@link RingMessageSendState#BACKWARD_PASS} => {@link RingMessageSendState#FAILED} when recovery timeout is over and
-     * all new next nodes have connections to their previous nodes. That means local node has connectivity
-     * issue and should be stopped.<br>
      */
-    private class CrossRingMessageSendState {
+    protected class CrossRingMessageSendState {
         /** */
         private RingMessageSendState state = RingMessageSendState.STARTING_POINT;
 
@@ -8215,8 +7971,37 @@ class ServerImpl extends TcpDiscoveryImpl {
         private final long failTimeNanos;
 
         /**
-         *
+         * Decision upon results of remote DC ping. Contains ids of unavailable DCs.
+         * {@code Null} if state of remote DC is not estimated yet.
          */
+        private @Nullable Collection<String> unavailableDCs;
+
+        /** Remote DCs ping result per node. Values:
+         * <ul>
+         *     <li>Empty map: ping not started.</li>
+         *     <li>-1: ping started, result is unknown yet./li>
+         *     <li>1: ping successfuly finished, node has responded./li>
+         *     <li>0 - ping finished, node has not responded./li>
+         * </ul>
+         */
+        @Nullable private Map<TcpDiscoveryNode, Integer> rmtDcPingRes;
+
+        /**
+         * Thread pool to ping remote DC. We do not use {@link #utilityPool} because we need significantly more threads
+         * to ping a remote DC during the connection recovery. The thread pools here come with an unlimited task queue.
+         * With such a task queue, thread pools prefer putting a task in its queue instead of creating a new worker thread.
+         * To utilize more threads we have to keep the core pool size large enough. But we don't need a wide discovery
+         * thread pool for ordinary, typical tasks.
+         */
+        @Nullable private volatile IgniteThreadPoolExecutor rmtDcPingPool;
+
+        /** Stop remote DC ping flag. */
+        @Nullable private volatile boolean stopRmtDcPing;
+
+        /** Remote DC ping overal time threshold. */
+        private volatile long rmtDcPingMaxTimeNs;
+
+        /** */
         CrossRingMessageSendState() {
             failTimeNanos = U.millisToNanos(spi.getEffectiveConnectionRecoveryTimeout()) + System.nanoTime();
         }
@@ -8236,10 +8021,10 @@ class ServerImpl extends TcpDiscoveryImpl {
         }
 
         /**
-         * @return {@code True} if state is {@link RingMessageSendState#FAILED}.
+         * @return {@code True} if state timeout expired.
          */
-        boolean isFailed() {
-            return state == RingMessageSendState.FAILED;
+        boolean timeoutReached() {
+            return System.nanoTime() >= failTimeNanos;
         }
 
         /**
@@ -8252,22 +8037,6 @@ class ServerImpl extends TcpDiscoveryImpl {
                 state = RingMessageSendState.FORWARD_PASS;
 
                 failedNodes++;
-
-                return true;
-            }
-
-            return false;
-        }
-
-        /**
-         * Checks if message sending has completely failed due to the timeout. Sets {@code RingMessageSendState#FAILED}
-         * if the timeout is reached.
-         *
-         * @return {@code True} if passed timeout is reached. {@code False} otherwise.
-         */
-        boolean checkTimeout() {
-            if (System.nanoTime() >= failTimeNanos) {
-                state = RingMessageSendState.FAILED;
 
                 return true;
             }
@@ -8299,6 +8068,205 @@ class ServerImpl extends TcpDiscoveryImpl {
         /** {@inheritDoc} */
         @Override public String toString() {
             return S.toString(CrossRingMessageSendState.class, this);
+        }
+
+        /** */
+        void pingRemoteDCs(List<TcpDiscoveryNode> nodesToPing) {
+            assert !remoteDcPingStarted();
+            assert !F.isEmpty(nodesToPing);
+
+            rmtDcPingMaxTimeNs = System.nanoTime() + (long)((failTimeNanos - System.nanoTime()) * RMT_DC_PING_TIMEOUT_RATIO);
+
+            rmtDcPingPool = new IgniteThreadPoolExecutor(
+                "disco-remote-dc-ping-worker",
+                ctx.igniteInstanceName(),
+                pingRmtDcPoolSz,
+                pingRmtDcPoolSz,
+                0,
+                new LinkedBlockingQueue<>()
+            );
+
+            if (log.isInfoEnabled()) {
+                log.info("Parallel ping of nodes in remote DCs is starting. Number of nodes to ping: "
+                    + nodesToPing.size() + ". Timeout: " + U.nanosToMillis(rmtDcPingMaxTimeNs - System.nanoTime()) + "ms.");
+            }
+
+            rmtDcPingRes = new ConcurrentHashMap<>(nodesToPing.size(), 1.0f);
+
+            // Mark every node ping started.
+            nodesToPing.forEach(n -> rmtDcPingRes.put(n, -1));
+
+            // In the worst case scenario ping of each node would take the whole timeout.
+            // If nodes number exceeds the pool size, we need to reduce a timeout for each ping to make sure that
+            // all nodes are pinged.
+            int batches = nodesToPing.size() / rmtDcPingPool.getMaximumPoolSize()
+                + (nodesToPing.size() % rmtDcPingPool.getMaximumPoolSize() == 0 ? 0 : 1);
+
+            for (TcpDiscoveryNode node : nodesToPing)
+                scheduleNodePingJob(node, batches);
+        }
+
+        /** */
+        void scheduleNodePingJob(TcpDiscoveryNode node, int batches) {
+            if (stopRmtDcPing)
+                return;
+
+            synchronized (this) {
+                if (stopRmtDcPing)
+                    return;
+
+                try {
+                    rmtDcPingPool.execute(() -> pingNodeJob(node, batches));
+                }
+                catch (Throwable t) {
+                    log.warning("During the connection recovery, attempt to ping " + node + " of DC '"
+                        + node.dataCenterId() + "' failed.", t);
+                }
+            }
+        }
+
+        /** */
+        void pingNodeJob(TcpDiscoveryNode node, int batches) {
+            // Total allowed ping timeout per batches.
+            double nodePingTimeoutNs = ((failTimeNanos - System.nanoTime()) * RMT_DC_PING_TIMEOUT_RATIO) / batches;
+
+            Collection<InetSocketAddress> nodeAddrs = spi.getEffectiveNodeAddresses(node);
+
+            // Timeout per node address.
+            long addrsTimeoutMs = U.nanosToMillis((long)(nodePingTimeoutNs / nodeAddrs.size()));
+
+            try {
+                if (log.isDebugEnabled()) {
+                    log.debug("Pinging " + node + " of DC '" + node.dataCenterId() + ". Total time left: "
+                        + remoteDcPingTimeLeft() + "ms. Nodes to ping left: " + nodesToPingLeft() + '.');
+                }
+
+                for (InetSocketAddress addrs : nodeAddrs) {
+                    // There is no guarantee that a job is executed immediately.
+                    if (System.nanoTime() + U.millisToNanos(addrsTimeoutMs) > failTimeNanos)
+                        addrsTimeoutMs = U.nanosToMillis(failTimeNanos - System.nanoTime());
+
+                    if (remoteDcPingStopped() || addrsTimeoutMs < 1)
+                        return;
+
+                    if (pingNode(addrs, node.id(), null, addrsTimeoutMs, CONNECTION_RECOVERY_TICKS,
+                        RMT_DC_PING_ATTEMPT_DELAY_RATIO, false) != null) {
+                        // Mark node pesponded.
+                        rmtDcPingRes.put(node, 1);
+
+                        if (log.isDebugEnabled())
+                            log.debug("Node " + node + " of DC '" + node.dataCenterId() + "' has responded to the ping.");
+
+                        // At least one node's address responded to ping.
+                        return;
+                    }
+                }
+            }
+            catch (Throwable t) {
+                // No-op.
+            }
+            finally {
+                rmtDcPingRes.compute(node, (n, nodeRes) -> nodeRes == 1 ? nodeRes : 0);
+
+                if (nodesToPingLeft() == 0)
+                    stopRemoteDcPing();
+
+                if (log.isDebugEnabled() && 1 != rmtDcPingRes.get(node)) {
+                    log.debug("Node " + node + " of DC '" + node.dataCenterId()
+                        + "' hasn't responded to the ping within the timeout " + U.nanosToMillis((long)nodePingTimeoutNs) + "ms.");
+                }
+            }
+        }
+
+        /** */
+        void stopRemoteDcPing() {
+            if (stopRmtDcPing)
+                return;
+
+            synchronized (this) {
+                if (stopRmtDcPing)
+                    return;
+
+                stopRmtDcPing = true;
+
+                if (rmtDcPingPool != null) {
+                    rmtDcPingPool.shutdown();
+                    rmtDcPingPool = null;
+                }
+            }
+        }
+
+        /** */
+        private boolean remoteDcPingStopped() {
+            boolean res = stopRmtDcPing || Thread.currentThread().isInterrupted() || remoteDcPingTimeLeft() == 0;
+
+            if (res)
+                stopRemoteDcPing();
+
+            return res;
+        }
+
+        /** */
+        private long remoteDcPingTimeLeft() {
+            assert remoteDcPingStarted();
+
+            return Math.max(0, U.nanosToMillis(rmtDcPingMaxTimeNs - System.nanoTime()));
+        }
+
+        /** */
+        private Collection<UUID> availableNodes() {
+            assert remoteDcPingStarted();
+
+            return rmtDcPingRes.entrySet().stream().filter(e -> 1 == e.getValue())
+                .map(e -> e.getKey().id()).collect(toList());
+        }
+
+        /** */
+        private Collection<UUID> unavailableNodes() {
+            assert remoteDcPingStarted();
+
+            return rmtDcPingRes.entrySet().stream().filter(e -> e.getValue() == null || 0 == e.getValue())
+                .map(e -> e.getKey().id()).collect(toList());
+        }
+
+        /** */
+        public boolean remoteDcPingFinished() {
+            assert remoteDcPingStarted();
+
+            return nodesToPingLeft() == 0;
+        }
+
+        /** */
+        public boolean remoteDcPingStarted() {
+            return rmtDcPingRes != null;
+        }
+
+        /** */
+        private int nodesToPingLeft() {
+            assert remoteDcPingStarted();
+
+            return (int)(rmtDcPingRes.size() - rmtDcPingRes.values().stream().filter(nodeRes -> -1 != nodeRes).count());
+        }
+
+        /** @return Number of nodes per data center. */
+        private Map<String, Integer> availableNodesPerDc() {
+            Collection<UUID> nodesIds = availableNodes();
+
+            if (nodesIds.isEmpty())
+                return Collections.emptyMap();
+
+            Map<String, Integer> res = U.newHashMap(nodesIds.size());
+
+            for (UUID nid : nodesIds) {
+                res.compute(ring.node(nid).dataCenterId(), (dcId, cnt) -> {
+                    if (cnt == null)
+                        cnt = 0;
+
+                    return ++cnt;
+                });
+            }
+
+            return res;
         }
     }
 
@@ -8374,7 +8342,8 @@ class ServerImpl extends TcpDiscoveryImpl {
         private int passedLaps(TcpDiscoveryMetricsUpdateMessage msg) {
             UUID locNodeId = getLocalNodeId();
 
-            boolean hasLocMetrics = hasMetrics(msg, locNodeId);
+            boolean hasLocMetrics = !F.isEmpty(msg.serversFullMetricsMessages())
+                && msg.serversFullMetricsMessages().get(locNodeId) != null;
 
             if (locNodeId.equals(msg.creatorNodeId()) && !hasLocMetrics && msg.senderNodeId() != null)
                 return 2;
@@ -8382,16 +8351,6 @@ class ServerImpl extends TcpDiscoveryImpl {
                 return 0;
             else
                 return 1;
-        }
-
-        /**
-         * @param msg Metrics update message to check.
-         * @param nodeId Node ID for which the check should be performed.
-         * @return {@code True} is the message contains metrics of the node with the provided ID.
-         * {@code False} otherwise.
-         */
-        private boolean hasMetrics(TcpDiscoveryMetricsUpdateMessage msg, UUID nodeId) {
-            return msg.hasMetrics(nodeId) || msg.hasCacheMetrics(nodeId);
         }
     }
 }

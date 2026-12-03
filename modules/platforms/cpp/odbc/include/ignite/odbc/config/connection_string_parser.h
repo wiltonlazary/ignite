@@ -74,9 +74,6 @@ namespace ignite
                     /** Connection attribute keyword for collocated attribute. */
                     static const std::string collocated;
 
-                    /** Connection attribute keyword for lazy attribute. */
-                    static const std::string lazy;
-
                     /** Connection attribute keyword for skipReducerOnUpdate attribute. */
                     static const std::string skipReducerOnUpdate;
 
@@ -104,8 +101,8 @@ namespace ignite
                     /** Connection attribute keyword for password attribute. */
                     static const std::string pwd;
 
-                    /** Connection attribute keyword for nestedTxMode attribute. */
-                    static const std::string nestedTxMode;
+                    /** SQL engine mode. */
+                    static const std::string engineMode;
                 };
 
                 /**

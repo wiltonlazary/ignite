@@ -46,8 +46,8 @@ import org.apache.ignite.cache.query.SqlQuery;
 import org.apache.ignite.cache.query.TextQuery;
 import org.apache.ignite.configuration.CacheConfiguration;
 import org.apache.ignite.internal.IgniteDeploymentCheckedException;
-import org.apache.ignite.internal.binary.BinaryRawReaderEx;
-import org.apache.ignite.internal.binary.BinaryRawWriterEx;
+import org.apache.ignite.internal.binary.BinaryReaderEx;
+import org.apache.ignite.internal.binary.BinaryWriterEx;
 import org.apache.ignite.internal.managers.deployment.GridDeployment;
 import org.apache.ignite.internal.processors.affinity.AffinityTopologyVersion;
 import org.apache.ignite.internal.processors.cache.CacheOperationContext;
@@ -59,7 +59,6 @@ import org.apache.ignite.internal.processors.cache.distributed.dht.topology.Grid
 import org.apache.ignite.internal.processors.cache.query.QueryCursorEx;
 import org.apache.ignite.internal.processors.platform.PlatformAbstractTarget;
 import org.apache.ignite.internal.processors.platform.PlatformContext;
-import org.apache.ignite.internal.processors.platform.PlatformNativeException;
 import org.apache.ignite.internal.processors.platform.PlatformTarget;
 import org.apache.ignite.internal.processors.platform.cache.expiry.PlatformExpiryPolicy;
 import org.apache.ignite.internal.processors.platform.cache.query.PlatformContinuousQuery;
@@ -377,6 +376,9 @@ public class PlatformCache extends PlatformAbstractTarget {
     /** */
     public static final int OP_INVOKE_JAVA = 98;
 
+    /** */
+    public static final int OP_PERSISTENCE_ENABLED = 99;
+
     /** Underlying JCache in binary mode. */
     private final IgniteCacheProxy cache;
 
@@ -448,7 +450,7 @@ public class PlatformCache extends PlatformAbstractTarget {
     }
 
     /** {@inheritDoc} */
-    @Override public long processInStreamOutLong(int type, BinaryRawReaderEx reader, PlatformMemory mem)
+    @Override public long processInStreamOutLong(int type, BinaryReaderEx reader, PlatformMemory mem)
         throws IgniteCheckedException {
         try {
             switch (type) {
@@ -588,7 +590,7 @@ public class PlatformCache extends PlatformAbstractTarget {
                     Map entries = cache.getAll(keys);
 
                     return writeResult(mem, entries, new PlatformWriterClosure<Map>() {
-                        @Override public void write(BinaryRawWriterEx writer, Map val) {
+                        @Override public void write(BinaryWriterEx writer, Map val) {
                             PlatformUtils.writeNullableMap(writer, val);
                         }
                     });
@@ -787,7 +789,7 @@ public class PlatformCache extends PlatformAbstractTarget {
                     Map results = cache.invokeAll(keys, proc);
 
                     return writeResult(mem, results, new PlatformWriterClosure<Map>() {
-                        @Override public void write(BinaryRawWriterEx writer, Map val) {
+                        @Override public void write(BinaryWriterEx writer, Map val) {
                             writeInvokeAllResult(writer, val);
                         }
                     });
@@ -824,7 +826,7 @@ public class PlatformCache extends PlatformAbstractTarget {
                     long id = registerLock(cache.lock(reader.readObjectDetached()));
 
                     return writeResult(mem, id, new PlatformWriterClosure<Long>() {
-                        @Override public void write(BinaryRawWriterEx writer, Long val) {
+                        @Override public void write(BinaryWriterEx writer, Long val) {
                             writer.writeLong(val);
                         }
                     });
@@ -834,7 +836,7 @@ public class PlatformCache extends PlatformAbstractTarget {
                     long id = registerLock(cache.lockAll(PlatformUtils.readCollection(reader)));
 
                     return writeResult(mem, id, new PlatformWriterClosure<Long>() {
-                        @Override public void write(BinaryRawWriterEx writer, Long val) {
+                        @Override public void write(BinaryWriterEx writer, Long val) {
                             writer.writeLong(val);
                         }
                     });
@@ -871,7 +873,8 @@ public class PlatformCache extends PlatformAbstractTarget {
 
                     try {
                         cache.put(reader.readObjectDetached(), reader.readObjectDetached());
-                    } finally {
+                    }
+                    finally {
                         platformCtx.disableThreadLocalForPlatformCacheUpdate();
                     }
 
@@ -880,7 +883,7 @@ public class PlatformCache extends PlatformAbstractTarget {
         }
         catch (Exception e) {
             PlatformOutputStream out = mem.output();
-            BinaryRawWriterEx writer = platformCtx.writer(out);
+            BinaryWriterEx writer = platformCtx.writer(out);
 
             Exception err = convertException(e);
 
@@ -910,7 +913,7 @@ public class PlatformCache extends PlatformAbstractTarget {
             return FALSE;
 
         PlatformOutputStream out = mem.output();
-        BinaryRawWriterEx writer = platformCtx.writer(out);
+        BinaryWriterEx writer = platformCtx.writer(out);
 
         if (clo == null)
             writer.writeObjectDetached(obj);
@@ -928,7 +931,7 @@ public class PlatformCache extends PlatformAbstractTarget {
      * @param loc Local flag.
      * @return Cache async operation future.
      */
-    private void loadCache0(BinaryRawReaderEx reader, boolean loc) {
+    private void loadCache0(BinaryReaderEx reader, boolean loc) {
         PlatformCacheEntryFilter filter = createPlatformCacheEntryFilter(reader);
 
         Object[] args = readLoadCacheArgs(reader);
@@ -946,7 +949,7 @@ public class PlatformCache extends PlatformAbstractTarget {
      * @param loc Local flag.
      * @return Cache async operation future.
      */
-    private IgniteFuture<Void> loadCacheAsync0(BinaryRawReaderEx reader, boolean loc) {
+    private IgniteFuture<Void> loadCacheAsync0(BinaryReaderEx reader, boolean loc) {
         PlatformCacheEntryFilter filter = createPlatformCacheEntryFilter(reader);
 
         Object[] args = readLoadCacheArgs(reader);
@@ -961,7 +964,7 @@ public class PlatformCache extends PlatformAbstractTarget {
      * @param reader Binary reader.
      * @return created object.
      */
-    @Nullable private PlatformCacheEntryFilter createPlatformCacheEntryFilter(BinaryRawReaderEx reader) {
+    @Nullable private PlatformCacheEntryFilter createPlatformCacheEntryFilter(BinaryReaderEx reader) {
         PlatformCacheEntryFilter filter = null;
 
         Object pred = reader.readObjectDetached();
@@ -976,7 +979,7 @@ public class PlatformCache extends PlatformAbstractTarget {
      * @param reader Binary reader.
      * @return Arguments array.
      */
-    @Nullable private Object[] readLoadCacheArgs(BinaryRawReaderEx reader) {
+    @Nullable private Object[] readLoadCacheArgs(BinaryReaderEx reader) {
         Object[] args = null;
 
         int argCnt = reader.readInt();
@@ -992,7 +995,7 @@ public class PlatformCache extends PlatformAbstractTarget {
     }
 
     /** {@inheritDoc} */
-    @Override public PlatformTarget processInStreamOutObject(int type, BinaryRawReaderEx reader)
+    @Override public PlatformTarget processInStreamOutObject(int type, BinaryReaderEx reader)
         throws IgniteCheckedException {
         switch (type) {
             case OP_QRY_SQL:
@@ -1056,7 +1059,7 @@ public class PlatformCache extends PlatformAbstractTarget {
      * @param reader Reader.
      * @return Arguments.
      */
-    @Nullable public static Object[] readQueryArgs(BinaryRawReaderEx reader) {
+    @Nullable public static Object[] readQueryArgs(BinaryReaderEx reader) {
         int cnt = reader.readInt();
 
         if (cnt > 0) {
@@ -1072,7 +1075,7 @@ public class PlatformCache extends PlatformAbstractTarget {
     }
 
     /** {@inheritDoc} */
-    @Override public void processOutStream(int type, BinaryRawWriterEx writer) throws IgniteCheckedException {
+    @Override public void processOutStream(int type, BinaryWriterEx writer) throws IgniteCheckedException {
         switch (type) {
             case OP_GET_NAME:
                 writer.writeObject(cache.getName());
@@ -1265,6 +1268,9 @@ public class PlatformCache extends PlatformAbstractTarget {
 
                 return FALSE;
             }
+
+            case OP_PERSISTENCE_ENABLED:
+                return cache.context().group().persistenceEnabled() ? TRUE : FALSE;
         }
         return super.processInLongOutLong(type, val);
     }
@@ -1281,15 +1287,15 @@ public class PlatformCache extends PlatformAbstractTarget {
         if (e.getCause() instanceof EntryProcessorException)
             return (Exception)e.getCause();
 
-        TransactionDeadlockException deadlockException = X.cause(e, TransactionDeadlockException.class);
+        TransactionDeadlockException deadlockEx = X.cause(e, TransactionDeadlockException.class);
 
-        if (deadlockException != null)
-            return deadlockException;
+        if (deadlockEx != null)
+            return deadlockEx;
 
-        TransactionTimeoutException timeoutException = X.cause(e, TransactionTimeoutException.class);
+        TransactionTimeoutException timeoutEx = X.cause(e, TransactionTimeoutException.class);
 
-        if (timeoutException != null)
-            return timeoutException;
+        if (timeoutEx != null)
+            return timeoutEx;
 
         return super.convertException(e);
     }
@@ -1300,7 +1306,7 @@ public class PlatformCache extends PlatformAbstractTarget {
      * @param writer Writer.
      * @param results Results.
      */
-    private static void writeInvokeAllResult(BinaryRawWriterEx writer, Map<Object, EntryProcessorResult> results) {
+    private static void writeInvokeAllResult(BinaryWriterEx writer, Map<Object, EntryProcessorResult> results) {
         if (results == null) {
             writer.writeInt(-1);
 
@@ -1326,21 +1332,6 @@ public class PlatformCache extends PlatformAbstractTarget {
 
                 PlatformUtils.writeError(ex, writer);
             }
-        }
-    }
-
-    /**
-     * Writes an error to the writer either as a native exception, or as a couple of strings.
-     * @param writer Writer.
-     * @param ex Exception.
-     */
-    private static void writeError(BinaryRawWriterEx writer, Exception ex) {
-        if (ex.getCause() instanceof PlatformNativeException)
-            writer.writeObjectDetached(((PlatformNativeException)ex.getCause()).cause());
-        else {
-            writer.writeObjectDetached(ex.getClass().getName());
-            writer.writeObjectDetached(ex.getMessage());
-            writer.writeObjectDetached(X.getFullStackTrace(ex));
         }
     }
 
@@ -1382,7 +1373,7 @@ public class PlatformCache extends PlatformAbstractTarget {
     private PlatformQueryCursor runQuery(Query qry) throws IgniteCheckedException {
 
         try {
-            QueryCursorEx cursor = (QueryCursorEx) cache.query(qry);
+            QueryCursorEx cursor = (QueryCursorEx)cache.query(qry);
 
             return new PlatformQueryCursor(platformCtx, cursor,
                 qry.getPageSize() > 0 ? qry.getPageSize() : Query.DFLT_PAGE_SIZE);
@@ -1402,7 +1393,7 @@ public class PlatformCache extends PlatformAbstractTarget {
     private PlatformFieldsQueryCursor runFieldsQuery(Query qry)
         throws IgniteCheckedException {
         try {
-            QueryCursorEx cursor = (QueryCursorEx) cache.query(qry);
+            QueryCursorEx cursor = (QueryCursorEx)cache.query(qry);
 
             return new PlatformFieldsQueryCursor(platformCtx, cursor,
                 qry.getPageSize() > 0 ? qry.getPageSize() : Query.DFLT_PAGE_SIZE);
@@ -1419,7 +1410,7 @@ public class PlatformCache extends PlatformAbstractTarget {
      * @return Query.
      * @throws IgniteCheckedException On error.
      */
-    private Query readInitialQuery(BinaryRawReaderEx reader) throws IgniteCheckedException {
+    private Query readInitialQuery(BinaryReaderEx reader) throws IgniteCheckedException {
         int typ = reader.readInt();
 
         switch (typ) {
@@ -1448,7 +1439,7 @@ public class PlatformCache extends PlatformAbstractTarget {
      * @param reader Binary reader.
      * @return Query.
      */
-    private Query readSqlQuery(BinaryRawReaderEx reader) {
+    private Query readSqlQuery(BinaryReaderEx reader) {
         boolean loc = reader.readBoolean();
         String sql = reader.readString();
         String typ = reader.readString();
@@ -1475,7 +1466,7 @@ public class PlatformCache extends PlatformAbstractTarget {
      * @param reader Binary reader.
      * @return Query.
      */
-    private Query readFieldsQuery(BinaryRawReaderEx reader) {
+    private Query readFieldsQuery(BinaryReaderEx reader) {
         boolean loc = reader.readBoolean();
         String sql = reader.readString();
         final int pageSize = reader.readInt();
@@ -1484,7 +1475,6 @@ public class PlatformCache extends PlatformAbstractTarget {
 
         boolean distrJoins = reader.readBoolean();
         boolean enforceJoinOrder = reader.readBoolean();
-        boolean lazy = reader.readBoolean();
         int timeout = reader.readInt();
         boolean replicated = reader.readBoolean();
         boolean collocated = reader.readBoolean();
@@ -1498,7 +1488,6 @@ public class PlatformCache extends PlatformAbstractTarget {
                 .setLocal(loc)
                 .setDistributedJoins(distrJoins)
                 .setEnforceJoinOrder(enforceJoinOrder)
-                .setLazy(lazy)
                 .setReplicatedOnly(replicated)
                 .setCollocated(collocated)
                 .setSchema(schema)
@@ -1534,7 +1523,7 @@ public class PlatformCache extends PlatformAbstractTarget {
      * @param reader Binary reader.
      * @return Query.
      */
-    private Query readScanQuery(BinaryRawReaderEx reader) {
+    private Query readScanQuery(BinaryReaderEx reader) {
         boolean loc = reader.readBoolean();
         final int pageSize = reader.readInt();
 
@@ -1724,10 +1713,10 @@ public class PlatformCache extends PlatformAbstractTarget {
      */
     private static class GetAllWriter implements PlatformFutureUtils.Writer {
         /** <inheritDoc /> */
-        @Override public void write(BinaryRawWriterEx writer, Object obj, Throwable err) {
+        @Override public void write(BinaryWriterEx writer, Object obj, Throwable err) {
             assert obj instanceof Map;
 
-            PlatformUtils.writeNullableMap(writer, (Map) obj);
+            PlatformUtils.writeNullableMap(writer, (Map)obj);
         }
 
         /** <inheritDoc /> */
@@ -1741,7 +1730,7 @@ public class PlatformCache extends PlatformAbstractTarget {
      */
     private static class EntryProcessorInvokeWriter implements PlatformFutureUtils.Writer {
         /** <inheritDoc /> */
-        @Override public void write(BinaryRawWriterEx writer, Object obj, Throwable err) {
+        @Override public void write(BinaryWriterEx writer, Object obj, Throwable err) {
             if (err == null) {
                 writer.writeBoolean(false);  // No error.
 
@@ -1765,7 +1754,7 @@ public class PlatformCache extends PlatformAbstractTarget {
      */
     private static class EntryProcessorInvokeAllWriter implements PlatformFutureUtils.Writer {
         /** <inheritDoc /> */
-        @Override public void write(BinaryRawWriterEx writer, Object obj, Throwable err) {
+        @Override public void write(BinaryWriterEx writer, Object obj, Throwable err) {
             writeInvokeAllResult(writer, (Map)obj);
         }
 

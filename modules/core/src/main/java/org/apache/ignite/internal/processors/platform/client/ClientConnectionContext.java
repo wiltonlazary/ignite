@@ -29,7 +29,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.apache.ignite.IgniteCheckedException;
 import org.apache.ignite.configuration.ThinClientConfiguration;
 import org.apache.ignite.internal.GridKernalContext;
-import org.apache.ignite.internal.binary.BinaryReaderExImpl;
+import org.apache.ignite.internal.binary.BinaryReaderEx;
 import org.apache.ignite.internal.processors.affinity.AffinityTopologyVersion;
 import org.apache.ignite.internal.processors.odbc.ClientListenerAbstractConnectionContext;
 import org.apache.ignite.internal.processors.odbc.ClientListenerMessageParser;
@@ -37,6 +37,8 @@ import org.apache.ignite.internal.processors.odbc.ClientListenerProtocolVersion;
 import org.apache.ignite.internal.processors.odbc.ClientListenerRequestHandler;
 import org.apache.ignite.internal.processors.platform.client.tx.ClientTxContext;
 import org.apache.ignite.internal.util.nio.GridNioSession;
+import org.apache.ignite.internal.util.typedef.internal.U;
+import org.jetbrains.annotations.Nullable;
 
 import static org.apache.ignite.internal.processors.odbc.ClientListenerNioListener.THIN_CLIENT;
 import static org.apache.ignite.internal.processors.platform.client.ClientBitmaskFeature.USER_ATTRIBUTES;
@@ -78,10 +80,6 @@ public class ClientConnectionContext extends ClientListenerAbstractConnectionCon
     /** Default version. */
     public static final ClientListenerProtocolVersion DEFAULT_VER = VER_1_7_0;
 
-    /** Default protocol context. */
-    public static final ClientProtocolContext DEFAULT_PROTOCOL_CONTEXT =
-        new ClientProtocolContext(DEFAULT_VER, ClientBitmaskFeature.allFeaturesAsEnumSet());
-
     /** Supported versions. */
     private static final Collection<ClientListenerProtocolVersion> SUPPORTED_VERS = Arrays.asList(
         VER_1_7_0,
@@ -101,7 +99,7 @@ public class ClientConnectionContext extends ClientListenerAbstractConnectionCon
     private ClientRequestHandler handler;
 
     /** Handle registry. */
-    private final ClientResourceRegistry resReg = new ClientResourceRegistry();
+    private final ClientResourceRegistry resReg;
 
     /** Max cursors. */
     private final int maxCursors;
@@ -120,9 +118,6 @@ public class ClientConnectionContext extends ClientListenerAbstractConnectionCon
 
     /** Active tx count limit. */
     private final int maxActiveTxCnt;
-
-    /** Tx id. */
-    private final AtomicInteger txIdSeq = new AtomicInteger();
 
     /** Transactions by transaction id. */
     private final Map<Integer, ClientTxContext> txs = new ConcurrentHashMap<>();
@@ -156,6 +151,7 @@ public class ClientConnectionContext extends ClientListenerAbstractConnectionCon
         this.maxCursors = maxCursors;
         maxActiveTxCnt = thinCfg.getMaxActiveTxPerConnection();
         maxActiveComputeTasks = thinCfg.getMaxActiveComputeTasksPerConnection();
+        resReg = new ClientResourceRegistry(ctx.log(ClientResourceRegistry.class));
     }
 
     /**
@@ -191,7 +187,7 @@ public class ClientConnectionContext extends ClientListenerAbstractConnectionCon
 
     /** {@inheritDoc} */
     @Override public void initializeFromHandshake(GridNioSession ses,
-        ClientListenerProtocolVersion ver, BinaryReaderExImpl reader)
+        ClientListenerProtocolVersion ver, BinaryReaderEx reader)
         throws IgniteCheckedException {
 
         EnumSet<ClientBitmaskFeature> features = null;
@@ -200,6 +196,9 @@ public class ClientConnectionContext extends ClientListenerAbstractConnectionCon
             byte[] cliFeatures = reader.readByteArray();
 
             features = ClientBitmaskFeature.enumSet(cliFeatures);
+
+            if (!U.isTxAwareQueriesEnabled(ctx))
+                features.remove(ClientBitmaskFeature.TX_AWARE_QUERIES);
         }
 
         currentProtocolContext = new ClientProtocolContext(ver, features);
@@ -227,7 +226,7 @@ public class ClientConnectionContext extends ClientListenerAbstractConnectionCon
 
         authenticate(ses, user, pwd);
 
-        initClientDescriptor("cli");
+        initClientContext("cli");
 
         handler = new ClientRequestHandler(this, currentProtocolContext);
         parser = new ClientMessageParser(this, currentProtocolContext);
@@ -249,8 +248,6 @@ public class ClientConnectionContext extends ClientListenerAbstractConnectionCon
     @Override public void onDisconnected() {
         resReg.clean();
 
-        cleanupTxs();
-
         super.onDisconnected();
     }
 
@@ -271,7 +268,7 @@ public class ClientConnectionContext extends ClientListenerAbstractConnectionCon
     }
 
     /**
-     * Increments the cursor count.
+     * Decrement the cursor count.
      */
     public void decrementCursors() {
         curCnt.decrementAndGet();
@@ -299,30 +296,13 @@ public class ClientConnectionContext extends ClientListenerAbstractConnectionCon
         }
     }
 
-    /**
-     * Next transaction id for this connection.
-     */
-    public int nextTxId() {
-        int txId = txIdSeq.incrementAndGet();
-
-        return txId == 0 ? txIdSeq.incrementAndGet() : txId;
-    }
-
-    /**
-     * Transaction context by transaction id.
-     *
-     * @param txId Tx ID.
-     */
-    public ClientTxContext txContext(int txId) {
+    /** {@inheritDoc} */
+    @Override public @Nullable ClientTxContext txContext(int txId) {
         return txs.get(txId);
     }
 
-    /**
-     * Add new transaction context to connection.
-     *
-     * @param txCtx Tx context.
-     */
-    public void addTxContext(ClientTxContext txCtx) {
+    /** {@inheritDoc} */
+    @Override public void addTxContext(ClientTxContext txCtx) {
         if (txsCnt.incrementAndGet() > maxActiveTxCnt) {
             txsCnt.decrementAndGet();
 
@@ -335,21 +315,15 @@ public class ClientConnectionContext extends ClientListenerAbstractConnectionCon
         txs.put(txCtx.txId(), txCtx);
     }
 
-    /**
-     * Remove transaction context from connection.
-     *
-     * @param txId Tx ID.
-     */
-    public void removeTxContext(int txId) {
+    /** {@inheritDoc} */
+    @Override public void removeTxContext(int txId) {
         txs.remove(txId);
 
         txsCnt.decrementAndGet();
     }
 
-    /**
-     *
-     */
-    private void cleanupTxs() {
+    /** {@inheritDoc} */
+    @Override public void cleanupTxs() {
         for (ClientTxContext txCtx : txs.values())
             txCtx.close();
 
@@ -375,14 +349,21 @@ public class ClientConnectionContext extends ClientListenerAbstractConnectionCon
                     "To enable it set up the ThinClientConfiguration.MaxActiveComputeTasksPerConnection property.");
         }
 
-        if (activeTasksCnt.incrementAndGet() > maxActiveComputeTasks) {
+        int cnt = activeTasksCnt.incrementAndGet();
+
+        if (cnt > maxActiveComputeTasks) {
             activeTasksCnt.decrementAndGet();
+
+            // A rejected task counts as the limit.
+            ctx.clientListener().updateMaxRunningComputeTasks(maxActiveComputeTasks);
 
             throw new IgniteClientException(ClientStatus.TOO_MANY_COMPUTE_TASKS, "Active compute tasks per connection " +
                 "limit (" + maxActiveComputeTasks + ") exceeded. To start a new task you need to wait for some of " +
                 "currently active tasks complete. To change the limit set up the " +
                 "ThinClientConfiguration.MaxActiveComputeTasksPerConnection property.");
         }
+
+        ctx.clientListener().updateMaxRunningComputeTasks(cnt);
     }
 
     /**
@@ -392,5 +373,11 @@ public class ClientConnectionContext extends ClientListenerAbstractConnectionCon
         int cnt = activeTasksCnt.decrementAndGet();
 
         assert cnt >= 0 : "Unexpected active tasks count: " + cnt;
+    }
+
+    /** */
+    public int activeTasksCount() {
+        // The counter briefly exceeds the limit while a task is being rejected, so the value is capped by the limit.
+        return Math.min(activeTasksCnt.get(), maxActiveComputeTasks);
     }
 }

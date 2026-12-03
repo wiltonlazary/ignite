@@ -21,6 +21,8 @@ import javax.cache.expiry.ExpiryPolicy;
 import org.apache.ignite.IgniteCache;
 import org.apache.ignite.binary.BinaryRawReader;
 import org.apache.ignite.internal.processors.cache.DynamicCacheDescriptor;
+import org.apache.ignite.internal.processors.cache.IgniteCacheProxy;
+import org.apache.ignite.internal.processors.cache.IgniteInternalCache;
 import org.apache.ignite.internal.processors.platform.cache.expiry.PlatformExpiryPolicy;
 import org.apache.ignite.internal.processors.platform.client.ClientConnectionContext;
 import org.apache.ignite.internal.processors.platform.client.ClientRequest;
@@ -30,7 +32,7 @@ import org.apache.ignite.internal.processors.platform.client.IgniteClientExcepti
 /**
  * Cache request.
  */
-public class ClientCacheRequest extends ClientRequest {
+public abstract class ClientCacheRequest extends ClientRequest {
     /** "Keep binary" flag mask. */
     private static final byte KEEP_BINARY_FLAG_MASK = 0x01;
 
@@ -72,8 +74,18 @@ public class ClientCacheRequest extends ClientRequest {
      * @param ctx Kernal context.
      * @return Cache.
      */
-    protected IgniteCache cache(ClientConnectionContext ctx) {
+    protected IgniteCache<Object, Object> cache(ClientConnectionContext ctx) {
         return rawCache(ctx).withKeepBinary();
+    }
+
+    /**
+     * Gets the internal cache implementation, with binary mode enabled.
+     *
+     * @param ctx Kernal context.
+     * @return Cache.
+     */
+    protected IgniteInternalCache<?, ?> internalCache(ClientConnectionContext ctx) {
+        return ((IgniteCacheProxy<?, ?>)rawCache(ctx)).internalProxy().keepBinary();
     }
 
     /**
@@ -109,12 +121,16 @@ public class ClientCacheRequest extends ClientRequest {
      * @param ctx Kernal context.
      * @return Cache.
      */
-    protected IgniteCache rawCache(ClientConnectionContext ctx) {
+    protected IgniteCache<Object, Object> rawCache(ClientConnectionContext ctx) {
         DynamicCacheDescriptor cacheDesc = cacheDescriptor(ctx);
 
         String cacheName = cacheDesc.cacheName();
 
         IgniteCache<Object, Object> cache = ctx.kernalContext().grid().cache(cacheName);
+
+        if (cache == null)
+            throw new IgniteClientException(ClientStatus.CACHE_DOES_NOT_EXIST, "Cache does not exist [cacheName= " + cacheName + "]");
+
         if (withExpiryPolicy())
             cache = cache.withExpiryPolicy(expiryPolicy);
         
@@ -142,8 +158,7 @@ public class ClientCacheRequest extends ClientRequest {
         DynamicCacheDescriptor desc = ctx.kernalContext().cache().cacheDescriptor(cacheId);
 
         if (desc == null)
-            throw new IgniteClientException(ClientStatus.CACHE_DOES_NOT_EXIST, "Cache does not exist [cacheId= " +
-                    cacheId + "]", null);
+            throw new IgniteClientException(ClientStatus.CACHE_DOES_NOT_EXIST, "Cache does not exist [cacheId= " + cacheId + "]");
 
         return desc;
     }

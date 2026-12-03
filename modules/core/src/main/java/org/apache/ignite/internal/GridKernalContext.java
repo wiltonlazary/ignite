@@ -23,7 +23,9 @@ import java.util.UUID;
 import java.util.concurrent.Executor;
 import org.apache.ignite.IgniteLogger;
 import org.apache.ignite.configuration.IgniteConfiguration;
+import org.apache.ignite.internal.binary.BinaryMarshaller;
 import org.apache.ignite.internal.cache.query.index.IndexProcessor;
+import org.apache.ignite.internal.cache.transform.CacheObjectTransformerProcessor;
 import org.apache.ignite.internal.managers.checkpoint.GridCheckpointManager;
 import org.apache.ignite.internal.managers.collision.GridCollisionManager;
 import org.apache.ignite.internal.managers.communication.GridIoManager;
@@ -37,7 +39,6 @@ import org.apache.ignite.internal.managers.loadbalancer.GridLoadBalancerManager;
 import org.apache.ignite.internal.managers.systemview.GridSystemViewManager;
 import org.apache.ignite.internal.processors.affinity.GridAffinityProcessor;
 import org.apache.ignite.internal.processors.cache.GridCacheProcessor;
-import org.apache.ignite.internal.processors.cache.mvcc.MvccProcessor;
 import org.apache.ignite.internal.processors.cache.persistence.defragmentation.IgniteDefragmentation;
 import org.apache.ignite.internal.processors.cache.persistence.filename.PdsFoldersResolver;
 import org.apache.ignite.internal.processors.cacheobject.IgniteCacheObjectProcessor;
@@ -66,22 +67,26 @@ import org.apache.ignite.internal.processors.port.GridPortProcessor;
 import org.apache.ignite.internal.processors.query.GridQueryProcessor;
 import org.apache.ignite.internal.processors.resource.GridResourceProcessor;
 import org.apache.ignite.internal.processors.rest.IgniteRestProcessor;
+import org.apache.ignite.internal.processors.rollingupgrade.RollingUpgradeProcessor;
+import org.apache.ignite.internal.processors.rollingupgrade.feature.IgniteNodeFeatureSet;
 import org.apache.ignite.internal.processors.schedule.IgniteScheduleProcessorAdapter;
 import org.apache.ignite.internal.processors.security.IgniteSecurity;
 import org.apache.ignite.internal.processors.segmentation.GridSegmentationProcessor;
-import org.apache.ignite.internal.processors.service.ServiceProcessorAdapter;
+import org.apache.ignite.internal.processors.service.IgniteServiceProcessor;
 import org.apache.ignite.internal.processors.session.GridTaskSessionProcessor;
+import org.apache.ignite.internal.processors.ssl.SslFactoryRegistry;
 import org.apache.ignite.internal.processors.subscription.GridInternalSubscriptionProcessor;
 import org.apache.ignite.internal.processors.task.GridTaskProcessor;
 import org.apache.ignite.internal.processors.timeout.GridTimeoutProcessor;
-import org.apache.ignite.internal.processors.tracing.Tracing;
 import org.apache.ignite.internal.suggestions.GridPerformanceSuggestions;
+import org.apache.ignite.internal.thread.context.DistributedOperationContext;
 import org.apache.ignite.internal.util.IgniteExceptionRegistry;
 import org.apache.ignite.internal.util.tostring.GridToStringExclude;
 import org.apache.ignite.internal.worker.WorkersRegistry;
 import org.apache.ignite.maintenance.MaintenanceRegistry;
 import org.apache.ignite.plugin.PluginNotFoundException;
 import org.apache.ignite.plugin.PluginProvider;
+import org.apache.ignite.plugin.extensions.communication.MessageFactory;
 
 /**
  *
@@ -136,6 +141,9 @@ public interface GridKernalContext extends Iterable<GridComponent> {
      * @return Kernal gateway.
      */
     public GridKernalGateway gateway();
+
+    /** @return Local node features. */
+    public IgniteNodeFeatureSet localNodeFeatures();
 
     /**
      * Gets grid instance managed by kernal.
@@ -208,6 +216,27 @@ public interface GridKernalContext extends Iterable<GridComponent> {
     public MaintenanceRegistry maintenanceRegistry();
 
     /**
+     * Gets core message factory.
+     *
+     * @return Core message factory.
+     */
+    public MessageFactory messageFactory();
+
+    /**
+     * Gets the distributed operation context.
+     *
+     * @return The distributed operation context.
+     */
+    public DistributedOperationContext distributedOperationContext();
+
+    /**
+     * Gets transformation processor.
+     *
+     * @return Transformation processor.
+     */
+    public CacheObjectTransformerProcessor transformer();
+
+    /**
      * Gets system view manager.
      *
      * @return Monitoring manager.
@@ -243,13 +272,6 @@ public interface GridKernalContext extends Iterable<GridComponent> {
     public DistributedConfigurationProcessor distributedConfiguration();
 
     /**
-     * Gets tracing processor.
-     *
-     * @return Tracing processor.
-     */
-    public Tracing tracing();
-
-    /**
      * Gets task session processor.
      *
      * @return Session processor.
@@ -268,7 +290,7 @@ public interface GridKernalContext extends Iterable<GridComponent> {
      *
      * @return Service processor.
      */
-    public ServiceProcessorAdapter service();
+    public IgniteServiceProcessor service();
 
     /**
      * Gets port processor.
@@ -276,6 +298,9 @@ public interface GridKernalContext extends Iterable<GridComponent> {
      * @return Port processor.
      */
     public GridPortProcessor ports();
+
+    /** */
+    public SslFactoryRegistry ssl();
 
     /**
      * Gets schedule processor.
@@ -303,7 +328,7 @@ public interface GridKernalContext extends Iterable<GridComponent> {
      *
      * @return Data streamer processor.
      */
-    public <K, V> DataStreamProcessor<K, V> dataStream();
+    public DataStreamProcessor dataStream();
 
     /**
      * Gets event continuous processor.
@@ -341,11 +366,11 @@ public interface GridKernalContext extends Iterable<GridComponent> {
     public GridQueryProcessor query();
 
     /**
-     * Gets SQL listener processor.
+     * Gets client listener processor.
      *
-     * @return SQL listener processor.
+     * @return Client listener processor.
      */
-    public ClientListenerProcessor sqlListener();
+    public ClientListenerProcessor clientListener();
 
     /**
      * @return Plugin processor.
@@ -498,13 +523,6 @@ public interface GridKernalContext extends Iterable<GridComponent> {
     public void printMemoryStats();
 
     /**
-     * Checks whether this node is daemon.
-     *
-     * @return {@code True} if this node is daemon, {@code false} otherwise.
-     */
-    public boolean isDaemon();
-
-    /**
      * @return Performance suggestions object.
      */
     public GridPerformanceSuggestions performance();
@@ -603,11 +621,6 @@ public interface GridKernalContext extends Iterable<GridComponent> {
     public PlatformProcessor platform();
 
     /**
-     * @return Cache mvcc coordinator processor.
-     */
-    public MvccProcessor coordinators();
-
-    /**
      * @return PDS mode folder name resolver, also generates consistent ID in case new folder naming is used
      */
     public PdsFoldersResolver pdsFolderResolver();
@@ -645,9 +658,21 @@ public interface GridKernalContext extends Iterable<GridComponent> {
     public PerformanceStatisticsProcessor performanceStatistics();
 
     /**
+     * Gets Rolling upgrade processor.
+     *
+     * @return Rolling upgrade processor.
+     */
+    public RollingUpgradeProcessor rollingUpgrade();
+
+    /**
      * Executor that is in charge of processing user async continuations.
      *
      * @return Executor that is in charge of processing user async continuations.
      */
     public Executor getAsyncContinuationExecutor();
+
+    /**
+     * @return Marshaller instance.
+     */
+    public BinaryMarshaller marshaller();
 }

@@ -24,6 +24,7 @@ from ducktape.cluster.cluster_spec import ClusterSpec
 from ducktape.mark._mark import Ignore, Mark, _inject
 
 from ignitetest.utils.version import IgniteVersion
+from ignitetest.utils.ignite_test import IgniteTestContext
 
 
 class IgnoreIf(Ignore):
@@ -48,6 +49,26 @@ class IgnoreIf(Ignore):
 
     def __eq__(self, other):
         return super().__eq__(other) and self.condition == other.condition
+
+
+class Reproducer(Ignore):
+    """
+    Ignore test unless the global that enables it is set.
+    """
+    def __init__(self, global_name):
+        super().__init__()
+        self.global_name = global_name
+
+    def apply(self, seed_context, context_list):
+        assert len(context_list) > 0, "reproducer decorator is not being applied to any test cases"
+
+        for ctx in context_list:
+            ctx.ignore = ctx.ignore or not ctx.globals.get(self.global_name)
+
+        return context_list
+
+    def __eq__(self, other):
+        return super().__eq__(other) and self.global_name == other.global_name
 
 
 class IgniteVersionParametrize(Mark):
@@ -161,7 +182,7 @@ class ParametrizableClusterMetadata(Mark):
             if not ctx.cluster_use_metadata:
                 ctx.cluster_use_metadata = self.metadata
 
-        return context_list
+        return list(map(lambda _ctx: IgniteTestContext.resolve(_ctx), context_list))
 
     @staticmethod
     def _extract_cluster_size(seed_context):
@@ -218,6 +239,20 @@ def ignore_if(condition, *, variable_name='ignite_version'):
     return ignorer
 
 
+def reproducer(global_name):
+    """
+    Mark decorated test method as IGNORE unless the global is set, e.g. --globals '{"<global_name>": true}'.
+    For tests that reproduce a behavior on demand rather than guard it on every run.
+
+    :param global_name: name of the global that enables the test.
+    """
+    def ignorer(func):
+        Mark.mark(func, Reproducer(global_name))
+        return func
+
+    return ignorer
+
+
 def cluster(**kwargs):
     """Test method decorator used to provide hints about how the test will use the given cluster.
 
@@ -227,7 +262,15 @@ def cluster(**kwargs):
       - ``cluster_spec`` provide hint about how many nodes of each type the test will consume
     """
     def cluster_use_metadata_adder(func):
-        Mark.mark(func, ParametrizableClusterMetadata(**kwargs))
-        return func
+        def extended_test(self, *args, **kwargs):
+            self.test_context.before()
+            test_result = func(self, *args, **kwargs)
+            return self.test_context.after(test_result)
+
+        extended_test.__dict__.update(**func.__dict__)
+        extended_test.__name__ = func.__name__
+
+        Mark.mark(extended_test, ParametrizableClusterMetadata(**kwargs))
+        return extended_test
 
     return cluster_use_metadata_adder

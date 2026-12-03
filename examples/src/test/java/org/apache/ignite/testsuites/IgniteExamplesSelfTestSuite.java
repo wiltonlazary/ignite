@@ -35,8 +35,8 @@ import org.apache.ignite.examples.DeploymentExamplesSelfTest;
 import org.apache.ignite.examples.EncryptedCacheExampleSelfTest;
 import org.apache.ignite.examples.EventsExamplesMultiNodeSelfTest;
 import org.apache.ignite.examples.EventsExamplesSelfTest;
+import org.apache.ignite.examples.IgniteServiceExamplesSelfTest;
 import org.apache.ignite.examples.LifecycleExamplesSelfTest;
-import org.apache.ignite.examples.MLTutorialExamplesSelfTest;
 import org.apache.ignite.examples.MemcacheRestExamplesMultiNodeSelfTest;
 import org.apache.ignite.examples.MemcacheRestExamplesSelfTest;
 import org.apache.ignite.examples.MessagingExamplesSelfTest;
@@ -47,8 +47,12 @@ import org.apache.ignite.examples.SpringBeanExamplesSelfTest;
 import org.apache.ignite.examples.SqlExamplesSelfTest;
 import org.apache.ignite.examples.TaskExamplesMultiNodeSelfTest;
 import org.apache.ignite.examples.TaskExamplesSelfTest;
+import org.apache.ignite.testframework.GridTestUtils;
+import org.junit.BeforeClass;
 import org.junit.runner.RunWith;
 import org.junit.runners.Suite;
+
+import static org.apache.ignite.IgniteSystemProperties.IGNITE_OVERRIDE_MCAST_GRP;
 
 /**
  * Examples test suite.
@@ -84,14 +88,11 @@ import org.junit.runners.Suite;
     TaskExamplesMultiNodeSelfTest.class,
     MemcacheRestExamplesMultiNodeSelfTest.class,
     MonteCarloExamplesMultiNodeSelfTest.class,
+    IgniteServiceExamplesSelfTest.class,
 
     // Binary.
     CacheClientBinaryExampleTest.class,
     ComputeClientBinaryExampleTest.class,
-
-    // Machine Learning.
-    IgniteExamplesMLTestSuite.class,
-    MLTutorialExamplesSelfTest.class,
 
     // Encryption.
     EncryptedCacheExampleSelfTest.class,
@@ -100,4 +101,10 @@ import org.junit.runners.Suite;
     OpenCensusMetricsExporterExampleSelfTest.class
 })
 public class IgniteExamplesSelfTestSuite {
+    /** */
+    @BeforeClass
+    public static void init() {
+        System.setProperty(IGNITE_OVERRIDE_MCAST_GRP,
+            GridTestUtils.getNextMulticastGroup(IgniteExamplesSelfTestSuite.class));
+    }
 }

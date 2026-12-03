@@ -31,14 +31,19 @@ import org.apache.ignite.failure.NoOpFailureHandler;
 import org.apache.ignite.failure.StopNodeOrHaltFailureHandler;
 import org.apache.ignite.internal.GridKernalContext;
 import org.apache.ignite.internal.processors.GridProcessorAdapter;
-import org.apache.ignite.internal.processors.cache.persistence.CorruptedPersistenceException;
+import org.apache.ignite.internal.processors.cache.CacheGroupContext;
+import org.apache.ignite.internal.processors.cache.persistence.CorruptedDataStructureException;
 import org.apache.ignite.internal.processors.diagnostic.DiagnosticProcessor;
+import org.apache.ignite.internal.processors.metric.MetricRegistryImpl;
+import org.apache.ignite.internal.processors.metric.impl.AtomicLongMetric;
 import org.apache.ignite.internal.util.typedef.X;
 import org.apache.ignite.internal.util.typedef.internal.U;
 
 import static org.apache.ignite.IgniteSystemProperties.IGNITE_DUMP_THREADS_ON_FAILURE;
 import static org.apache.ignite.IgniteSystemProperties.IGNITE_DUMP_THREADS_ON_FAILURE_THROTTLING_TIMEOUT;
 import static org.apache.ignite.IgniteSystemProperties.IGNITE_FAILURE_HANDLER_RESERVE_BUFFER_SIZE;
+import static org.apache.ignite.internal.processors.metric.impl.MetricUtils.metricName;
+import static org.apache.ignite.internal.util.IgniteUtils.validateRamUsage;
 
 /**
  * General failure processing API
@@ -46,6 +51,10 @@ import static org.apache.ignite.IgniteSystemProperties.IGNITE_FAILURE_HANDLER_RE
 public class FailureProcessor extends GridProcessorAdapter {
     /** @see IgniteSystemProperties#IGNITE_FAILURE_HANDLER_RESERVE_BUFFER_SIZE */
     public static final int DFLT_FAILURE_HANDLER_RESERVE_BUFFER_SIZE = 64 * 1024;
+
+    /** OOM fix recommendation message. */
+    private static final String OOM_FIX_RECOMMENDATION_LOG_MSG = "Insufficient Java heap space. The following Ignite" +
+        " configuration problems have been detected that may caused the node failure: ";
 
     /** Value of the system property that enables threads dumping on failure. */
     private final boolean igniteDumpThreadsOnFailure =
@@ -60,6 +69,16 @@ public class FailureProcessor extends GridProcessorAdapter {
     /** Failure log message. */
     static final String FAILURE_LOG_MSG = "Critical system error detected. " +
         "Will be handled accordingly to configured handler ";
+
+    /** Ignored failures metrics registry name. */
+    static final String IGNORED_FAILURES_REG = metricName("failure", "ignored");
+
+    /** Description template for per-type ignored failures count metrics. */
+    private static final String IGNORED_FAILURES_DESC =
+        "The number of %s failures suppressed in accordance with a configured failure handler.";
+
+    /** Per-type ignored failures count metrics. */
+    private final Map<FailureType, AtomicLongMetric> ignoredFailuresCntMetrics = new EnumMap<>(FailureType.class);
 
     /** Thread dump per failure type timestamps. */
     private final Map<FailureType, Long> threadDumpPerFailureTypeTs;
@@ -118,7 +137,25 @@ public class FailureProcessor extends GridProcessorAdapter {
 
         this.hnd = hnd;
 
+        if (hnd instanceof AbstractFailureHandler failureHnd) {
+            for (FailureType t : failureHnd.getIgnoredFailureTypes()) {
+                ignoredFailuresCntMetrics.put(t, new AtomicLongMetric(metricName(IGNORED_FAILURES_REG, t.name()),
+                    String.format(IGNORED_FAILURES_DESC, t)));
+            }
+        }
+
         U.quietAndInfo(log, "Configured failure handler: [hnd=" + hnd + ']');
+    }
+
+    /** {@inheritDoc} */
+    @Override public void onKernalStart(boolean active) throws IgniteCheckedException {
+        if (ignoredFailuresCntMetrics.isEmpty())
+            return;
+
+        MetricRegistryImpl mreg = ctx.metric().registry(IGNORED_FAILURES_REG);
+
+        for (AtomicLongMetric m : ignoredFailuresCntMetrics.values())
+            mreg.register(m);
     }
 
     /**
@@ -170,6 +207,8 @@ public class FailureProcessor extends GridProcessorAdapter {
             return false;
 
         if (failureTypeIgnored(failureCtx, hnd)) {
+            ignoredFailuresCntMetrics.get(failureCtx.type()).increment();
+
             U.quietAndWarn(ignite.log(), IGNORED_FAILURE_LOG_MSG +
                 "[hnd=" + hnd + ", failureCtx=" + failureCtx + ']', failureCtx.error());
         }
@@ -178,23 +217,42 @@ public class FailureProcessor extends GridProcessorAdapter {
                 "[hnd=" + hnd + ", failureCtx=" + failureCtx + ']', failureCtx.error());
         }
 
-        if (reserveBuf != null && X.hasCause(failureCtx.error(), OutOfMemoryError.class))
-            reserveBuf = null;
+        if (X.hasCause(failureCtx.error(), OutOfMemoryError.class)) {
+            if (reserveBuf != null)
+                reserveBuf = null;
 
-        if (X.hasCause(failureCtx.error(), CorruptedPersistenceException.class))
-            log.error("A critical problem with persistence data structures was detected." +
-                " Please make backup of persistence storage and WAL files for further analysis." +
-                " Persistence storage path: " + ctx.config().getDataStorageConfiguration().getStoragePath() +
-                " WAL path: " + ctx.config().getDataStorageConfiguration().getWalPath() +
-                " WAL archive path: " + ctx.config().getDataStorageConfiguration().getWalArchivePath());
+            String validationResult = validateRamUsage(ctx);
+
+            if (validationResult != null)
+                log.error(OOM_FIX_RECOMMENDATION_LOG_MSG + validationResult, failureCtx.error());
+        }
+
+        CorruptedDataStructureException corruptedDataStructureEx =
+            X.cause(failureCtx.error(), CorruptedDataStructureException.class);
+
+        if (corruptedDataStructureEx != null) {
+            CacheGroupContext grpCtx = ctx.cache().cacheGroup(corruptedDataStructureEx.groupId());
+
+            if (grpCtx != null && grpCtx.dataRegion() != null) {
+                if (grpCtx.dataRegion().config().isPersistenceEnabled()) {
+                    log.error("A critical problem with persistence data structures was detected." +
+                        " Please make backup of persistence storage and WAL files for further analysis." +
+                        " Persistence storage path: " + ctx.config().getDataStorageConfiguration().getStoragePath() +
+                        " WAL path: " + ctx.config().getDataStorageConfiguration().getWalPath() +
+                        " WAL archive path: " + ctx.config().getDataStorageConfiguration().getWalArchivePath());
+                }
+                else
+                    log.error("A critical problem with in-memory data structures was detected.");
+            }
+        }
 
         if (igniteDumpThreadsOnFailure && !throttleThreadDump(failureCtx.type()))
             U.dumpThreads(log, !failureTypeIgnored(failureCtx, hnd));
 
-        DiagnosticProcessor diagnosticProcessor = ctx.diagnostic();
+        DiagnosticProcessor diagnosticProc = ctx.diagnostic();
 
-        if (diagnosticProcessor != null)
-            diagnosticProcessor.onFailure(failureCtx);
+        if (diagnosticProc != null)
+            diagnosticProc.onFailure(failureCtx);
 
         boolean invalidated = hnd.onFailure(ignite, failureCtx);
 
@@ -226,7 +284,7 @@ public class FailureProcessor extends GridProcessorAdapter {
         if (dumpThreadsTrottlingTimeout <= 0)
             return false;
 
-        long curr = U.currentTimeMillis();
+        long curr = System.currentTimeMillis();
 
         Long last = threadDumpPerFailureTypeTs.get(type);
 

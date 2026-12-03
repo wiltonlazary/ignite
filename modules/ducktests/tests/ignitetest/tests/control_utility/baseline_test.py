@@ -63,8 +63,8 @@ class BaselineTests(IgniteTest):
 
         # Set baseline using topology version.
         new_node = self.__start_ignite_nodes(ignite_version, 1, join_cluster=servers)
-        _, version, _ = control_utility.cluster_state()
-        control_utility.set_baseline(version)
+        cluster_state = control_utility.cluster_state()
+        control_utility.set_baseline(cluster_state.topology_version)
         blt_size += 1
 
         baseline = control_utility.baseline()
@@ -125,15 +125,15 @@ class BaselineTests(IgniteTest):
 
         control_utility.activate()
 
-        state, _, _ = control_utility.cluster_state()
+        cluster_state = control_utility.cluster_state()
 
-        assert state.lower() == 'active', 'Unexpected state %s' % state
+        assert cluster_state.state.lower() == 'active', 'Unexpected state %s' % cluster_state.state
 
         control_utility.deactivate()
 
-        state, _, _ = control_utility.cluster_state()
+        cluster_state = control_utility.cluster_state()
 
-        assert state.lower() == 'inactive', 'Unexpected state %s' % state
+        assert cluster_state.state.lower() == 'inactive', 'Unexpected state %s' % cluster_state.state
 
     @cluster(num_nodes=NUM_NODES)
     @ignore_if(lambda version, globals: version < V_2_8_0)
@@ -190,8 +190,9 @@ class BaselineTests(IgniteTest):
             cluster_state="INACTIVE",
             version=IgniteVersion(version),
             data_storage=DataStorageConfiguration(
-                default=DataRegionConfiguration(name='persistent', persistent=True),
-                regions=[DataRegionConfiguration(name='in-memory', persistent=False, max_size=100 * 1024 * 1024)]
+                default=DataRegionConfiguration(name='persistent', persistence_enabled=True),
+                regions=[DataRegionConfiguration(name='in-memory', persistence_enabled=False,
+                                                 max_size=100 * 1024 * 1024)]
             )
         )
 

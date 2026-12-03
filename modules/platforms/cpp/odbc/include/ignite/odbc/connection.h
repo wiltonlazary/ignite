@@ -99,7 +99,7 @@ namespace ignite
              *
              * @param cfg Configuration.
              */
-            void Establish(const config::Configuration cfg);
+            void Establish(const config::Configuration& cfg);
 
             /**
              * Release established connection.
@@ -204,7 +204,7 @@ namespace ignite
              *
              * @param req Request message.
              * @param rsp Response message.
-             * @param timeout Timeout.
+             * @param timeout Timeout. 0 means disabled.
              * @return @c true on success, @c false on timeout.
              * @throw OdbcError on error.
              */

@@ -28,15 +28,30 @@ import org.junit.runners.Suite;
     IndexQueryAllTypesTest.class,
     IndexQueryFailoverTest.class,
     IndexQueryFilterTest.class,
+    IndexQueryInlineSizesTest.class,
     IndexQueryKeepBinaryTest.class,
     IndexQueryLocalTest.class,
     IndexQueryQueryEntityTest.class,
     IndexQueryAliasTest.class,
     IndexQuerySqlIndexTest.class,
     IndexQueryRangeTest.class,
+    IndexQueryPartitionTest.class,
+    IndexQueryRebuildIndexTest.class,
+    IndexQueryBuildIndexTest.class,
+    SqlQueryBuildIndexTest.class,
+    IndexQueryCacheKeyValueFieldsTest.class,
+    IndexQueryCacheKeyValueEscapedFieldsTest.class,
+    IndexQueryCacheKeyValueTransformedFieldsTest.class,
     IndexQueryWrongIndexTest.class,
     MultifieldIndexQueryTest.class,
-    MultiTableIndexQuery.class
+    MultiTableIndexQuery.class,
+    RepeatedFieldIndexQueryTest.class,
+    ThinClientIndexQueryTest.class,
+    RepeatedFieldIndexQueryTest.class,
+    IndexQueryInCriterionTest.class,
+    IndexQueryInCriterionDescTest.class,
+    IndexQueryLimitTest.class,
+    IndexQueryPaginationTest.class
 })
 public class IndexQueryTestSuite {
 }

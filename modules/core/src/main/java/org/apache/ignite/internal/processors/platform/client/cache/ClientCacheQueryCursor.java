@@ -20,7 +20,7 @@ package org.apache.ignite.internal.processors.platform.client.cache;
 import java.util.Iterator;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.apache.ignite.cache.query.QueryCursor;
-import org.apache.ignite.internal.binary.BinaryRawWriterEx;
+import org.apache.ignite.internal.binary.BinaryWriterEx;
 import org.apache.ignite.internal.processors.platform.client.ClientCloseableResource;
 import org.apache.ignite.internal.processors.platform.client.ClientConnectionContext;
 
@@ -67,26 +67,33 @@ abstract class ClientCacheQueryCursor<T> implements ClientCloseableResource {
      *
      * @param writer Writer.
      */
-    void writePage(BinaryRawWriterEx writer) {
-        Iterator<T> iter = iterator();
+    void writePage(BinaryWriterEx writer) {
+        try {
+            Iterator<T> iter = iterator();
 
-        int cntPos = writer.reserveInt();
-        int cnt = 0;
+            int cntPos = writer.reserveInt();
+            int cnt = 0;
 
-        while (cnt < pageSize && iter.hasNext()) {
-            T e = iter.next();
+            while (cnt < pageSize && iter.hasNext()) {
+                T e = iter.next();
 
-            writeEntry(writer, e);
+                writeEntry(writer, e);
 
-            cnt++;
+                cnt++;
+            }
+
+            writer.writeInt(cntPos, cnt);
+
+            writer.writeBoolean(iter.hasNext());
+
+            if (!iter.hasNext())
+                ctx.resources().release(id);
         }
-
-        writer.writeInt(cntPos, cnt);
-
-        writer.writeBoolean(iter.hasNext());
-
-        if (!iter.hasNext())
+        catch (RuntimeException | Error e) {
             ctx.resources().release(id);
+
+            throw e;
+        }
     }
 
     /**
@@ -95,7 +102,7 @@ abstract class ClientCacheQueryCursor<T> implements ClientCloseableResource {
      * @param writer Writer.
      * @param e Entry.
      */
-    abstract void writeEntry(BinaryRawWriterEx writer, T e);
+    abstract void writeEntry(BinaryWriterEx writer, T e);
 
     /**
      * Closes the cursor.

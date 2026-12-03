@@ -20,16 +20,17 @@ package org.apache.ignite.internal.processors.cache.persistence;
 import java.io.File;
 import java.io.Serializable;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Objects;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
+import java.util.function.ToLongFunction;
 import java.util.function.UnaryOperator;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.apache.ignite.DataRegionMetrics;
-import org.apache.ignite.DataStorageMetrics;
 import org.apache.ignite.IgniteCache;
 import org.apache.ignite.IgniteCheckedException;
 import org.apache.ignite.IgniteException;
@@ -37,6 +38,7 @@ import org.apache.ignite.cache.CacheAtomicityMode;
 import org.apache.ignite.cache.CacheMode;
 import org.apache.ignite.cache.affinity.rendezvous.RendezvousAffinityFunction;
 import org.apache.ignite.cache.query.annotations.QuerySqlField;
+import org.apache.ignite.cluster.ClusterState;
 import org.apache.ignite.configuration.BinaryConfiguration;
 import org.apache.ignite.configuration.CacheConfiguration;
 import org.apache.ignite.configuration.DataRegionConfiguration;
@@ -46,30 +48,36 @@ import org.apache.ignite.configuration.WALMode;
 import org.apache.ignite.internal.IgniteEx;
 import org.apache.ignite.internal.pagemem.wal.record.DataRecord;
 import org.apache.ignite.internal.processors.cache.WalStateManager.WALDisableContext;
+import org.apache.ignite.internal.processors.cache.persistence.filename.NodeFileTree;
 import org.apache.ignite.internal.processors.cache.persistence.wal.FileDescriptor;
 import org.apache.ignite.internal.processors.cache.persistence.wal.FileWriteAheadLogManager;
-import org.apache.ignite.internal.processors.cache.persistence.wal.SegmentRouter;
-import org.apache.ignite.internal.processors.metric.MetricRegistry;
 import org.apache.ignite.internal.processors.metric.impl.AtomicLongMetric;
 import org.apache.ignite.internal.processors.metric.impl.LongAdderMetric;
 import org.apache.ignite.internal.processors.metric.impl.LongGauge;
 import org.apache.ignite.internal.util.tostring.GridToStringInclude;
+import org.apache.ignite.internal.util.typedef.F;
 import org.apache.ignite.internal.util.typedef.PAX;
 import org.apache.ignite.internal.util.typedef.internal.S;
 import org.apache.ignite.internal.util.typedef.internal.U;
-import org.apache.ignite.mxbean.DataStorageMetricsMXBean;
+import org.apache.ignite.metric.MetricRegistry;
 import org.apache.ignite.spi.metric.HistogramMetric;
+import org.apache.ignite.spi.metric.LongMetric;
 import org.apache.ignite.testframework.ListeningTestLogger;
+import org.apache.ignite.testframework.LogListener;
 import org.apache.ignite.testframework.junits.common.GridCommonAbstractTest;
 import org.junit.Test;
 
 import static java.util.Collections.emptyList;
+import static org.apache.commons.lang3.StringUtils.repeat;
 import static org.apache.ignite.cache.CacheAtomicityMode.ATOMIC;
 import static org.apache.ignite.cache.CacheMode.PARTITIONED;
 import static org.apache.ignite.cache.CacheWriteSynchronizationMode.FULL_SYNC;
 import static org.apache.ignite.cluster.ClusterState.ACTIVE;
+import static org.apache.ignite.configuration.DataPageEvictionMode.RANDOM_LRU;
+import static org.apache.ignite.internal.processors.cache.CacheGroupMetricsImpl.CACHE_GROUP_METRICS_PREFIX;
 import static org.apache.ignite.internal.processors.cache.persistence.DataStorageMetricsImpl.DATASTORAGE_METRIC_PREFIX;
 import static org.apache.ignite.internal.processors.cache.persistence.wal.serializer.RecordV1Serializer.HEADER_RECORD_SIZE;
+import static org.apache.ignite.internal.processors.metric.impl.MetricUtils.metricName;
 import static org.apache.ignite.testframework.GridTestUtils.setFieldValue;
 import static org.apache.ignite.testframework.GridTestUtils.waitForCondition;
 
@@ -81,7 +89,19 @@ public class IgniteDataStorageMetricsSelfTest extends GridCommonAbstractTest {
     private static final String GROUP1 = "grp1";
 
     /** */
-    private static final String NO_PERSISTENCE = "no-persistence";
+    private static final String GROUP2 = "grp2";
+
+    /** */
+    private static final String NO_PERSISTENCE_1 = "no-persistence-1";
+
+    /** */
+    private static final String NO_PERSISTENCE_2 = "no-persistence-2";
+
+    /** */
+    private static final String PERSISTENCE_REGION_1 = "persistence-1";
+
+    /** */
+    private static final String PERSISTENCE_REGION_2 = "persistence-2";
 
     /** */
     private final ListeningTestLogger listeningLog = new ListeningTestLogger(log);
@@ -111,12 +131,26 @@ public class IgniteDataStorageMetricsSelfTest extends GridCommonAbstractTest {
                 .setMaxSize(maxRegionSize)
                 .setPersistenceEnabled(true)
                 .setMetricsEnabled(true)
-                .setName("dflt-plc"))
-            .setDataRegionConfigurations(new DataRegionConfiguration()
-                .setMaxSize(maxRegionSize)
-                .setPersistenceEnabled(false)
-                .setMetricsEnabled(true)
-                .setName(NO_PERSISTENCE))
+                .setName(PERSISTENCE_REGION_1)
+                .setCdcEnabled(true))
+            .setDataRegionConfigurations(
+                new DataRegionConfiguration()
+                    .setMaxSize(maxRegionSize)
+                    .setPersistenceEnabled(true)
+                    .setMetricsEnabled(true)
+                    .setName(PERSISTENCE_REGION_2),
+                new DataRegionConfiguration()
+                    .setMaxSize(maxRegionSize)
+                    .setPersistenceEnabled(false)
+                    .setMetricsEnabled(true)
+                    .setName(NO_PERSISTENCE_1)
+                    .setPageEvictionMode(RANDOM_LRU),
+                new DataRegionConfiguration()
+                    .setMaxSize(maxRegionSize)
+                    .setPersistenceEnabled(false)
+                    .setMetricsEnabled(true)
+                    .setName(NO_PERSISTENCE_2)
+                    .setPageEvictionMode(RANDOM_LRU))
             .setWalMode(WALMode.LOG_ONLY)
             .setMetricsEnabled(true);
 
@@ -126,7 +160,9 @@ public class IgniteDataStorageMetricsSelfTest extends GridCommonAbstractTest {
 
         cfg.setCacheConfiguration(
             cacheConfiguration(GROUP1, "cache", PARTITIONED, ATOMIC, 1, null),
-            cacheConfiguration(null, "cache-np", PARTITIONED, ATOMIC, 1, NO_PERSISTENCE));
+            cacheConfiguration(GROUP2, "cache2", PARTITIONED, ATOMIC, 1, PERSISTENCE_REGION_2),
+            cacheConfiguration(null, "cache-np", PARTITIONED, ATOMIC, 1, NO_PERSISTENCE_1),
+            cacheConfiguration(null, "cache-np2", PARTITIONED, ATOMIC, 1, NO_PERSISTENCE_2));
 
         cfg.setGridLogger(listeningLog);
 
@@ -169,7 +205,7 @@ public class IgniteDataStorageMetricsSelfTest extends GridCommonAbstractTest {
         ccfg.setDataRegionName(dataRegName);
         ccfg.setAffinity(new RendezvousAffinityFunction(false, 32));
 
-        if (NO_PERSISTENCE.equals(dataRegName))
+        if (NO_PERSISTENCE_1.equals(dataRegName))
             ccfg.setDiskPageCompression(null);
 
         return ccfg;
@@ -182,26 +218,29 @@ public class IgniteDataStorageMetricsSelfTest extends GridCommonAbstractTest {
     public void testPersistenceMetrics() throws Exception {
         final IgniteEx ig = startGrid(0);
 
-        ig.active(true);
+        ig.cluster().state(ClusterState.ACTIVE);
 
         try {
             IgniteCache<Object, Object> cache = ig.cache("cache");
+            IgniteCache<Object, Object> cache2 = ig.cache("cache2");
 
-            for (int i = 0; i < 10; i++)
+            for (int i = 0; i < 10; i++) {
                 cache.put(i, new Person("first-" + i, "last-" + i));
+                cache2.put(i, new Person("first-" + i, "last-" + i));
+            }
 
             IgniteCache<Object, Object> cacheNp = ig.cache("cache-np");
 
             for (int i = 0; i < 10; i++)
                 cacheNp.put(i, new Person("first-" + i, "last-" + i));
 
-            DataRegionMetrics memMetrics = ig.dataRegionMetrics("dflt-plc");
+            DataRegionMetrics memMetrics = ig.dataRegionMetrics(PERSISTENCE_REGION_1);
 
             assertNotNull(memMetrics);
             assertTrue(memMetrics.getDirtyPages() > 0);
             assertTrue(memMetrics.getPagesFillFactor() > 0);
 
-            memMetrics = ig.dataRegionMetrics("no-persistence");
+            memMetrics = ig.dataRegionMetrics(NO_PERSISTENCE_1);
 
             assertNotNull(memMetrics);
             assertTrue(memMetrics.getTotalAllocatedPages() > 0);
@@ -211,14 +250,27 @@ public class IgniteDataStorageMetricsSelfTest extends GridCommonAbstractTest {
 
             assertTrue(waitForCondition(new PAX() {
                 @Override public boolean applyx() {
-                    DataStorageMetrics pMetrics = ig.dataStorageMetrics();
+                    MetricRegistry pMetrics = ig.context().metric().registry(DATASTORAGE_METRIC_PREFIX);
 
                     assertNotNull(pMetrics);
 
-                    return pMetrics.getLastCheckpointTotalPagesNumber() != 0 &&
-                        pMetrics.getLastCheckpointDataPagesNumber() != 0;
+                    return pMetrics.<LongMetric>findMetric("LastCheckpointTotalPagesNumber").value() != 0 &&
+                        pMetrics.<LongMetric>findMetric("LastCheckpointDataPagesNumber").value() != 0;
                 }
             }, 10_000));
+
+            Collection<MetricRegistry> grpRegs = F.viewReadOnly(ig.context().cache().cacheGroups(),
+                ctx -> ig.context().metric().registry(metricName(CACHE_GROUP_METRICS_PREFIX, ctx.cacheOrGroupName())));
+
+            ToLongFunction<String> sumByGrps = metric -> grpRegs.stream()
+                .map(grpReg -> grpReg.<LongMetric>findMetric(metric).value()).mapToLong(v -> v)
+                .sum();
+
+            long storageSize = dsMetricRegistry(ig).<LongMetric>findMetric("StorageSize").value();
+            long sparseStorageSize = dsMetricRegistry(ig).<LongMetric>findMetric("SparseStorageSize").value();
+
+            assertEquals(sumByGrps.applyAsLong("StorageSize"), storageSize);
+            assertEquals(sumByGrps.applyAsLong("SparseStorageSize"), sparseStorageSize);
         }
         finally {
             stopAllGrids();
@@ -234,16 +286,18 @@ public class IgniteDataStorageMetricsSelfTest extends GridCommonAbstractTest {
             "checkpointListenersExecuteTime=(\\d+)ms, " +
             "checkpointLockHoldTime=(\\d+)ms, " +
             "walCpRecordFsyncDuration=(\\d+)ms, " +
-            "writeCheckpointEntryDuration=(\\d+)ms, " +
-            "splitAndSortCpPagesDuration=(\\d+)ms");
+            "splitAndSortCpPagesDuration=(\\d+)ms, " +
+            "writeRecoveryDataDuration=(\\d+)ms, " +
+            "writeCheckpointEntryDuration=(\\d+)ms, ");
 
         AtomicLong expLastCpBeforeLockDuration = new AtomicLong();
         AtomicLong expLastCpLockWaitDuration = new AtomicLong();
-        AtomicLong expLastCpListenersExecuteDuration = new AtomicLong();
+        AtomicLong expLastCpListenersExecDuration = new AtomicLong();
         AtomicLong expLastCpLockHoldDuration = new AtomicLong();
         AtomicLong expLastCpWalRecordFsyncDuration = new AtomicLong();
-        AtomicLong expLastCpWriteEntryDuration = new AtomicLong();
         AtomicLong expLastCpSplitAndSortPagesDuration = new AtomicLong();
+        AtomicLong expLastCpRecoveryDataWriteDuration = new AtomicLong();
+        AtomicLong expLastCpWriteEntryDuration = new AtomicLong();
         AtomicInteger cpCnt = new AtomicInteger();
 
         listeningLog.registerListener(s -> {
@@ -254,11 +308,12 @@ public class IgniteDataStorageMetricsSelfTest extends GridCommonAbstractTest {
 
             expLastCpBeforeLockDuration.set(Long.parseLong(matcher.group(1)));
             expLastCpLockWaitDuration.set(Long.parseLong(matcher.group(2)));
-            expLastCpListenersExecuteDuration.set(Long.parseLong(matcher.group(3)));
+            expLastCpListenersExecDuration.set(Long.parseLong(matcher.group(3)));
             expLastCpLockHoldDuration.set(Long.parseLong(matcher.group(4)));
             expLastCpWalRecordFsyncDuration.set(Long.parseLong(matcher.group(5)));
-            expLastCpWriteEntryDuration.set(Long.parseLong(matcher.group(6)));
-            expLastCpSplitAndSortPagesDuration.set(Long.parseLong(matcher.group(7)));
+            expLastCpSplitAndSortPagesDuration.set(Long.parseLong(matcher.group(6)));
+            expLastCpRecoveryDataWriteDuration.set(Long.parseLong(matcher.group(7)));
+            expLastCpWriteEntryDuration.set(Long.parseLong(matcher.group(8)));
             cpCnt.incrementAndGet();
         });
 
@@ -271,22 +326,24 @@ public class IgniteDataStorageMetricsSelfTest extends GridCommonAbstractTest {
         db.checkpointReadLock();
 
         try {
-            waitForCondition(() -> cpCnt.get() > 0, getTestTimeout());
+            assertTrue(waitForCondition(() -> cpCnt.get() > 0, 5_000L));
 
             MetricRegistry mreg = node.context().metric().registry(DATASTORAGE_METRIC_PREFIX);
 
             AtomicLongMetric lastCpBeforeLockDuration = mreg.findMetric("LastCheckpointBeforeLockDuration");
             AtomicLongMetric lastCpLockWaitDuration = mreg.findMetric("LastCheckpointLockWaitDuration");
-            AtomicLongMetric lastCpListenersExecuteDuration = mreg.findMetric("LastCheckpointListenersExecuteDuration");
+            AtomicLongMetric lastCpListenersExecDuration = mreg.findMetric("LastCheckpointListenersExecuteDuration");
             AtomicLongMetric lastCpLockHoldDuration = mreg.findMetric("LastCheckpointLockHoldDuration");
             AtomicLongMetric lastCpWalRecordFsyncDuration = mreg.findMetric("LastCheckpointWalRecordFsyncDuration");
             AtomicLongMetric lastCpWriteEntryDuration = mreg.findMetric("LastCheckpointWriteEntryDuration");
             AtomicLongMetric lastCpSplitAndSortPagesDuration =
                 mreg.findMetric("LastCheckpointSplitAndSortPagesDuration");
+            AtomicLongMetric lastCpRecoveryDataWriteDuration =
+                mreg.findMetric("LastCheckpointRecoveryDataWriteDuration");
 
             HistogramMetric cpBeforeLockHistogram = mreg.findMetric("CheckpointBeforeLockHistogram");
             HistogramMetric cpLockWaitHistogram = mreg.findMetric("CheckpointLockWaitHistogram");
-            HistogramMetric cpListenersExecuteHistogram = mreg.findMetric("CheckpointListenersExecuteHistogram");
+            HistogramMetric cpListenersExecHistogram = mreg.findMetric("CheckpointListenersExecuteHistogram");
             HistogramMetric cpMarkHistogram = mreg.findMetric("CheckpointMarkHistogram");
             HistogramMetric cpLockHoldHistogram = mreg.findMetric("CheckpointLockHoldHistogram");
             HistogramMetric cpPagesWriteHistogram = mreg.findMetric("CheckpointPagesWriteHistogram");
@@ -296,11 +353,11 @@ public class IgniteDataStorageMetricsSelfTest extends GridCommonAbstractTest {
             HistogramMetric cpSplitAndSortPagesHistogram = mreg.findMetric("CheckpointSplitAndSortPagesHistogram");
             HistogramMetric cpHistogram = mreg.findMetric("CheckpointHistogram");
 
-            waitForCondition(() -> cpCnt.get() == Arrays.stream(cpHistogram.value()).sum(), getTestTimeout());
+            assertTrue(waitForCondition(() -> cpCnt.get() == Arrays.stream(cpHistogram.value()).sum(), 5_000));
 
             assertEquals(cpCnt.get(), Arrays.stream(cpBeforeLockHistogram.value()).sum());
             assertEquals(cpCnt.get(), Arrays.stream(cpLockWaitHistogram.value()).sum());
-            assertEquals(cpCnt.get(), Arrays.stream(cpListenersExecuteHistogram.value()).sum());
+            assertEquals(cpCnt.get(), Arrays.stream(cpListenersExecHistogram.value()).sum());
             assertEquals(cpCnt.get(), Arrays.stream(cpMarkHistogram.value()).sum());
             assertEquals(cpCnt.get(), Arrays.stream(cpLockHoldHistogram.value()).sum());
             assertEquals(cpCnt.get(), Arrays.stream(cpPagesWriteHistogram.value()).sum());
@@ -311,11 +368,12 @@ public class IgniteDataStorageMetricsSelfTest extends GridCommonAbstractTest {
 
             assertEquals(expLastCpBeforeLockDuration.get(), lastCpBeforeLockDuration.value());
             assertEquals(expLastCpLockWaitDuration.get(), lastCpLockWaitDuration.value());
-            assertEquals(expLastCpListenersExecuteDuration.get(), lastCpListenersExecuteDuration.value());
+            assertEquals(expLastCpListenersExecDuration.get(), lastCpListenersExecDuration.value());
             assertEquals(expLastCpLockHoldDuration.get(), lastCpLockHoldDuration.value());
             assertEquals(expLastCpWalRecordFsyncDuration.get(), lastCpWalRecordFsyncDuration.value());
-            assertEquals(expLastCpWriteEntryDuration.get(), lastCpWriteEntryDuration.value());
             assertEquals(expLastCpSplitAndSortPagesDuration.get(), lastCpSplitAndSortPagesDuration.value());
+            assertEquals(expLastCpRecoveryDataWriteDuration.get(), lastCpRecoveryDataWriteDuration.value());
+            assertEquals(expLastCpWriteEntryDuration.get(), lastCpWriteEntryDuration.value());
         }
         finally {
             db.checkpointReadUnlock();
@@ -353,9 +411,7 @@ public class IgniteDataStorageMetricsSelfTest extends GridCommonAbstractTest {
 
         long exp = walMgr(n).lastWritePointer().fileOffset() - HEADER_RECORD_SIZE;
 
-        assertEquals(exp, dbMgr(n).persistentStoreMetrics().getWalWrittenBytes());
-        assertEquals(exp, dsMetricsMXBean(n).getWalWrittenBytes());
-        assertEquals(exp, ((LongAdderMetric)dsMetricRegistry(n).findMetric("WalWrittenBytes")).value());
+        assertEquals(exp, dsMetricRegistry(n).<LongAdderMetric>findMetric("WalWrittenBytes").value());
     }
 
     /**
@@ -464,6 +520,64 @@ public class IgniteDataStorageMetricsSelfTest extends GridCommonAbstractTest {
     }
 
     /**
+     * Verifies that the 'EvictionsStarted' metric is tracked per data region and becomes {@code true} only for the
+     * region where page eviction is triggered, remaining unaffected by evictions in other regions. If eviction starts
+     * in multiple regions, the metric becomes {@code true} independently for each of them.
+     */
+    @Test
+    public void testEvictionsStartedMetric() throws Exception {
+        IgniteEx ignite = startGrid(0);
+
+        ignite.cluster().state(ClusterState.ACTIVE);
+
+        String template = "Page-based evictions started. Consider increasing 'maxSize' on Data Region configuration: ";
+
+        LogListener lsnr1 = LogListener.matches(template + NO_PERSISTENCE_1).build();
+        LogListener lsnr2 = LogListener.matches(template + NO_PERSISTENCE_2).build();
+
+        listeningLog.registerListener(lsnr1);
+        listeningLog.registerListener(lsnr2);
+
+        DataRegionMetrics memMetrics1 = ignite.dataRegionMetrics(NO_PERSISTENCE_1);
+        DataRegionMetrics memMetrics2 = ignite.dataRegionMetrics(NO_PERSISTENCE_2);
+
+        assertNotNull(memMetrics1);
+        assertNotNull(memMetrics2);
+
+        assertFalse(memMetrics1.isEvictionsStarted());
+        assertFalse(memMetrics2.isEvictionsStarted());
+
+        IgniteCache<Object, Object> cacheNp1 = ignite.cache("cache-np");
+        IgniteCache<Object, Object> cacheNp2 = ignite.cache("cache-np2");
+
+        String big = repeat('X', 256 * 1024);
+
+        int entryCntMax = 1_000_000;
+
+        for (int i = 0; i < entryCntMax && !lsnr1.check(); i++)
+            cacheNp1.put(i, new Person("first-" + i + "-" + big, "last-" + i + "-" + big));
+
+        assertTrue(lsnr1.check());
+
+        memMetrics1 = ignite.dataRegionMetrics(NO_PERSISTENCE_1);
+        memMetrics2 = ignite.dataRegionMetrics(NO_PERSISTENCE_2);
+
+        assertTrue(memMetrics1.isEvictionsStarted());
+        assertFalse(memMetrics2.isEvictionsStarted());
+
+        for (int i = 0; i < entryCntMax && !lsnr2.check(); i++)
+            cacheNp2.put(i, new Person("first-" + i + "-" + big, "last-" + i + "-" + big));
+
+        assertTrue(lsnr2.check());
+
+        memMetrics1 = ignite.dataRegionMetrics(NO_PERSISTENCE_1);
+        memMetrics2 = ignite.dataRegionMetrics(NO_PERSISTENCE_2);
+
+        assertTrue(memMetrics1.isEvictionsStarted());
+        assertTrue(memMetrics2.isEvictionsStarted());
+    }
+
+    /**
      * Populates a cache w/32 KB of data.
      *
      * @param igniteEx Node.
@@ -484,27 +598,36 @@ public class IgniteDataStorageMetricsSelfTest extends GridCommonAbstractTest {
     private void checkWalArchiveAndTotalSize(IgniteEx igniteEx, boolean hasWalArchive) throws Exception {
         FileWriteAheadLogManager walMgr = walMgr(igniteEx);
 
-        SegmentRouter router = walMgr.getSegmentRouter();
+        NodeFileTree ft = igniteEx.context().pdsFolderResolver().fileTree();
 
-        assertEquals(router.hasArchive(), hasWalArchive);
+        assertEquals(ft.walArchiveEnabled(), hasWalArchive);
 
         //Wait to avoid race condition where new segments(and corresponding .tmp files) are created after totalSize has been calculated.
-        if (router.hasArchive()) {
+        if (ft.walArchiveEnabled()) {
             int expWalWorkSegements = igniteEx.configuration().getDataStorageConfiguration().getWalSegments();
 
-            assertTrue(waitForCondition(() -> walFiles(router.getWalWorkDir()).length == expWalWorkSegements, 3000l));
+            assertTrue(waitForCondition(() -> walFiles(ft.wal()).length == expWalWorkSegements, 3000l));
 
             assertTrue(waitForCondition(() -> walMgr.lastArchivedSegment() == walMgr.currentSegment() - 1, 3000l));
         }
 
-        long totalSize = walMgr.totalSize(walFiles(router.getWalWorkDir()));
+        long totalSize = FileWriteAheadLogManager.totalSize(walFiles(ft.wal()));
 
-        if (router.hasArchive())
-            totalSize += walMgr.totalSize(walFiles(router.getWalArchiveDir()));
+        if (ft.walArchiveEnabled())
+            totalSize += FileWriteAheadLogManager.totalSize(walFiles(ft.walArchive()));
 
-        assertEquals(totalSize, dbMgr(igniteEx).persistentStoreMetrics().getWalTotalSize());
-        assertEquals(totalSize, dsMetricsMXBean(igniteEx).getWalTotalSize());
-        assertEquals(totalSize, ((LongGauge)dsMetricRegistry(igniteEx).findMetric("WalTotalSize")).value());
+        assertEquals(totalSize, dsMetricRegistry(igniteEx).<LongGauge>findMetric("WalTotalSize").value());
+
+        long lastArchivedSegIdx = dsMetricRegistry(igniteEx).<LongGauge>findMetric("LastArchivedSegment").value();
+
+        if (ft.walArchiveEnabled()) {
+            long cdcWalArchiveSegments = walFiles(igniteEx.context().pdsFolderResolver().fileTree().walCdc()).length;
+
+            // Count of segments = LastArchivedSegmentIndex + 1
+            assertEquals(cdcWalArchiveSegments, lastArchivedSegIdx + 1);
+        }
+        else
+            assertEquals(-1, lastArchivedSegIdx);
     }
 
     /**
@@ -582,16 +705,6 @@ public class IgniteDataStorageMetricsSelfTest extends GridCommonAbstractTest {
     }
 
     /**
-     * Getting data storage MXBean.
-     *
-     * @param n Node.
-     * @return MXBean.
-     */
-    private DataStorageMetricsMXBean dsMetricsMXBean(IgniteEx n) {
-        return getMxBean(n.name(), "Persistent Store", "DataStorageMetrics", DataStorageMetricsMXBean.class);
-    }
-
-    /**
      * Check that the metric of the total size compressed segment is working correctly.
      *
      * @param n Node.
@@ -600,8 +713,6 @@ public class IgniteDataStorageMetricsSelfTest extends GridCommonAbstractTest {
         long exp = Arrays.stream(walMgr(n).walArchiveFiles()).filter(FileDescriptor::isCompressed)
             .mapToLong(fd -> fd.file().length()).sum();
 
-        assertEquals(exp, dbMgr(n).persistentStoreMetrics().getWalCompressedBytes());
-        assertEquals(exp, dsMetricsMXBean(n).getWalCompressedBytes());
-        assertEquals(exp, ((LongAdderMetric)dsMetricRegistry(n).findMetric("WalCompressedBytes")).value());
+        assertEquals(exp, dsMetricRegistry(n).<LongAdderMetric>findMetric("WalCompressedBytes").value());
     }
 }

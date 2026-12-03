@@ -22,7 +22,6 @@ import java.sql.Connection;
 import java.text.DateFormat;
 import java.time.LocalTime;
 import java.util.Arrays;
-import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
@@ -34,6 +33,7 @@ import java.util.Set;
 import java.util.concurrent.BrokenBarrierException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import javax.management.DynamicMBean;
@@ -47,7 +47,6 @@ import com.google.common.collect.Iterators;
 import org.apache.ignite.IgniteCache;
 import org.apache.ignite.IgniteException;
 import org.apache.ignite.IgniteJdbcThinDriver;
-import org.apache.ignite.IgniteSystemProperties;
 import org.apache.ignite.Ignition;
 import org.apache.ignite.cache.CacheAtomicityMode;
 import org.apache.ignite.cache.affinity.rendezvous.RendezvousAffinityFunction;
@@ -65,26 +64,26 @@ import org.apache.ignite.internal.IgniteEx;
 import org.apache.ignite.internal.binary.mutabletest.GridBinaryTestClasses.TestObjectAllTypes;
 import org.apache.ignite.internal.binary.mutabletest.GridBinaryTestClasses.TestObjectEnum;
 import org.apache.ignite.internal.client.thin.ProtocolVersion;
-import org.apache.ignite.internal.managers.systemview.walker.CachePagesListViewWalker;
-import org.apache.ignite.internal.metric.SystemViewSelfTest.TestPredicate;
-import org.apache.ignite.internal.metric.SystemViewSelfTest.TestRunnable;
-import org.apache.ignite.internal.metric.SystemViewSelfTest.TestTransformer;
+import org.apache.ignite.internal.metric.SystemViewQueriesTest.TestPredicate;
+import org.apache.ignite.internal.metric.SystemViewQueriesTest.TestTransformer;
 import org.apache.ignite.internal.processors.cache.persistence.IgniteCacheDatabaseSharedManager;
 import org.apache.ignite.internal.processors.metastorage.DistributedMetaStorage;
 import org.apache.ignite.internal.processors.metric.GridMetricManager;
-import org.apache.ignite.internal.processors.metric.MetricRegistry;
+import org.apache.ignite.internal.processors.metric.MetricRegistryImpl;
 import org.apache.ignite.internal.processors.metric.impl.HistogramMetricImpl;
 import org.apache.ignite.internal.processors.metric.impl.MetricUtils;
 import org.apache.ignite.internal.processors.odbc.jdbc.JdbcConnectionContext;
 import org.apache.ignite.internal.processors.service.DummyService;
-import org.apache.ignite.internal.util.StripedExecutor;
+import org.apache.ignite.internal.systemview.CachePagesListViewWalker;
+import org.apache.ignite.internal.thread.pool.IgniteStripedExecutor;
 import org.apache.ignite.internal.util.typedef.F;
 import org.apache.ignite.internal.util.typedef.internal.U;
 import org.apache.ignite.services.ServiceConfiguration;
 import org.apache.ignite.spi.metric.jmx.JmxMetricExporterSpi;
+import org.apache.ignite.spi.metric.noop.NoopMetricExporterSpi;
 import org.apache.ignite.testframework.GridTestUtils;
-import org.apache.ignite.testframework.GridTestUtils.RunnableX;
 import org.apache.ignite.transactions.Transaction;
+import org.apache.ignite.transactions.TransactionState;
 import org.junit.Test;
 
 import static java.util.Arrays.stream;
@@ -92,8 +91,8 @@ import static java.util.stream.Collectors.toSet;
 import static org.apache.ignite.internal.managers.systemview.ScanQuerySystemView.SCAN_QRY_SYS_VIEW;
 import static org.apache.ignite.internal.managers.systemview.SystemViewMBean.FILTER_OPERATION;
 import static org.apache.ignite.internal.managers.systemview.SystemViewMBean.VIEWS;
-import static org.apache.ignite.internal.metric.SystemViewSelfTest.TEST_PREDICATE;
-import static org.apache.ignite.internal.metric.SystemViewSelfTest.TEST_TRANSFORMER;
+import static org.apache.ignite.internal.metric.SystemViewQueriesTest.TEST_PREDICATE;
+import static org.apache.ignite.internal.metric.SystemViewQueriesTest.TEST_TRANSFORMER;
 import static org.apache.ignite.internal.processors.cache.CacheMetricsImpl.CACHE_METRICS;
 import static org.apache.ignite.internal.processors.cache.ClusterCachesInfo.CACHES_VIEW;
 import static org.apache.ignite.internal.processors.cache.ClusterCachesInfo.CACHE_GRPS_VIEW;
@@ -125,15 +124,14 @@ import static org.apache.ignite.transactions.TransactionConcurrency.OPTIMISTIC;
 import static org.apache.ignite.transactions.TransactionConcurrency.PESSIMISTIC;
 import static org.apache.ignite.transactions.TransactionIsolation.REPEATABLE_READ;
 import static org.apache.ignite.transactions.TransactionIsolation.SERIALIZABLE;
-import static org.apache.ignite.transactions.TransactionState.ACTIVE;
 
 /** */
 public class JmxExporterSpiTest extends AbstractExporterSpiTest {
     /** */
-    private static IgniteEx ignite;
+    private static final String REGISTRY_NAME = "test_registry";
 
     /** */
-    private static final String REGISTRY_NAME = "test_registry";
+    private boolean presetJmxMetricExporter = true;
 
     /** {@inheritDoc} */
     @Override protected IgniteConfiguration getConfiguration(String igniteInstanceName) throws Exception {
@@ -144,11 +142,13 @@ public class JmxExporterSpiTest extends AbstractExporterSpiTest {
                 new DataRegionConfiguration()
                     .setPersistenceEnabled(true)));
 
-        JmxMetricExporterSpi jmxSpi = new JmxMetricExporterSpi();
+        if (presetJmxMetricExporter) {
+            JmxMetricExporterSpi jmxSpi = new JmxMetricExporterSpi();
 
-        jmxSpi.setExportFilter(mgrp -> !mgrp.name().startsWith(FILTERED_PREFIX));
+            jmxSpi.setExportFilter(mgrp -> !mgrp.name().startsWith(FILTERED_PREFIX));
 
-        cfg.setMetricExporterSpi(jmxSpi);
+            cfg.setMetricExporterSpi(jmxSpi);
+        }
 
         return cfg;
     }
@@ -156,22 +156,10 @@ public class JmxExporterSpiTest extends AbstractExporterSpiTest {
     /** {@inheritDoc} */
     @Override protected void beforeTestsStarted() throws Exception {
         cleanPersistenceDir();
-
-        ignite = startGrid(0);
-
-        ignite.cluster().active(true);
     }
 
     /** {@inheritDoc} */
     @Override protected void afterTest() throws Exception {
-        Collection<String> caches = ignite.cacheNames();
-
-        for (String cache : caches)
-            ignite.destroyCache(cache);
-    }
-
-    /** {@inheritDoc} */
-    @Override protected void afterTestsStopped() throws Exception {
         stopAllGrids(true);
 
         cleanPersistenceDir();
@@ -179,7 +167,51 @@ public class JmxExporterSpiTest extends AbstractExporterSpiTest {
 
     /** */
     @Test
+    public void testJmxMetricsExporterIsEnabledByDefault() throws Exception {
+        presetJmxMetricExporter = false;
+
+        IgniteConfiguration cfg = startGrid(0).configuration();
+
+        assertTrue(!F.isEmpty(cfg.getMetricExporterSpi()));
+        assertTrue(cfg.getMetricExporterSpi().length == 1);
+        assertTrue(cfg.getMetricExporterSpi()[0] instanceof JmxMetricExporterSpi);
+    }
+
+    /** */
+    @Test
+    public void testJmxMetricsExporterIsNotEnabledByDefault() throws Exception {
+        boolean beansDisabled = U.IGNITE_MBEANS_DISABLED;
+
+        try {
+            U.IGNITE_MBEANS_DISABLED = true;
+
+            presetJmxMetricExporter = false;
+
+            IgniteConfiguration cfg = startGrid(0).configuration();
+
+            assertTrue(stream(cfg.getMetricExporterSpi()).noneMatch(spi -> spi instanceof JmxMetricExporterSpi));
+        }
+        finally {
+            U.IGNITE_MBEANS_DISABLED = beansDisabled;
+        }
+    }
+
+    /** */
+    @Test
+    public void testJmxMetricsExporterIsDisabled() throws Exception {
+        IgniteConfiguration cfg = startGrid(getConfiguration(getTestIgniteInstanceName(0))
+            .setMetricExporterSpi(new NoopMetricExporterSpi())
+        ).configuration();
+
+        assertTrue(F.isEmpty(cfg.getMetricExporterSpi()) ||
+            stream(cfg.getMetricExporterSpi()).noneMatch(spi -> spi instanceof JmxMetricExporterSpi));
+    }
+
+    /** */
+    @Test
     public void testSysJmxMetrics() throws Exception {
+        IgniteEx ignite = prepareCluster(1);
+        
         DynamicMBean sysMBean = metricRegistry(ignite.name(), null, SYS_METRICS);
 
         Set<String> res = stream(sysMBean.getMBeanInfo().getAttributes())
@@ -211,6 +243,8 @@ public class JmxExporterSpiTest extends AbstractExporterSpiTest {
     /** */
     @Test
     public void testDataRegionJmxMetrics() throws Exception {
+        IgniteEx ignite = prepareCluster(1);
+        
         DynamicMBean dataRegionMBean = metricRegistry(ignite.name(), "io", "dataregion.default");
 
         Set<String> res = stream(dataRegionMBean.getMBeanInfo().getAttributes())
@@ -232,6 +266,8 @@ public class JmxExporterSpiTest extends AbstractExporterSpiTest {
     /** */
     @Test
     public void testUnregisterRemovedRegistry() throws Exception {
+        IgniteEx ignite = prepareCluster(1);
+        
         String n = "cache-for-remove";
 
         IgniteCache c = ignite.createCache(n);
@@ -248,10 +284,12 @@ public class JmxExporterSpiTest extends AbstractExporterSpiTest {
     /** */
     @Test
     public void testFilterAndExport() throws Exception {
+        IgniteEx ignite = prepareCluster(1);
+        
         createAdditionalMetrics(ignite);
 
-        assertThrowsWithCause(new RunnableX() {
-            @Override public void runx() throws Exception {
+        assertThrowsWithCause(new Runnable() {
+            @Override public void run() {
                 metricRegistry(ignite.name(), "filtered", "metric");
             }
         }, IgniteException.class);
@@ -268,7 +306,9 @@ public class JmxExporterSpiTest extends AbstractExporterSpiTest {
 
     /** */
     @Test
-    public void testRemoveFilteredRegistry() {
+    public void testRemoveFilteredRegistry() throws Exception {
+        IgniteEx ignite = prepareCluster(1);
+        
         String regName = MetricUtils.metricName(FILTERED_PREFIX, "registry-for-remove");
 
         GridMetricManager mmgr = ignite.context().metric();
@@ -289,6 +329,8 @@ public class JmxExporterSpiTest extends AbstractExporterSpiTest {
     /** */
     @Test
     public void testCachesView() throws Exception {
+        IgniteEx ignite = prepareCluster(1);
+        
         Set<String> cacheNames = new HashSet<>(Arrays.asList("cache-1", "cache-2"));
 
         for (String name : cacheNames)
@@ -310,6 +352,8 @@ public class JmxExporterSpiTest extends AbstractExporterSpiTest {
     /** */
     @Test
     public void testCacheGroupsView() throws Exception {
+        IgniteEx ignite = prepareCluster(1);
+        
         Set<String> grpNames = new HashSet<>(Arrays.asList("grp-1", "grp-2"));
 
         for (String grpName : grpNames)
@@ -331,6 +375,8 @@ public class JmxExporterSpiTest extends AbstractExporterSpiTest {
     /** */
     @Test
     public void testServices() throws Exception {
+        IgniteEx ignite = prepareCluster(1);
+        
         ServiceConfiguration srvcCfg = new ServiceConfiguration();
 
         srvcCfg.setName("service");
@@ -348,11 +394,14 @@ public class JmxExporterSpiTest extends AbstractExporterSpiTest {
         assertEquals(srvcCfg.getName(), sysView.get("name"));
         assertEquals(srvcCfg.getMaxPerNodeCount(), sysView.get("maxPerNodeCount"));
         assertEquals(DummyService.class.getName(), sysView.get("serviceClass"));
+        assertEquals(F.asMap(ignite.localNode().id(), 1).toString(), sysView.get("topologySnapshot"));
     }
 
     /** */
     @Test
     public void testComputeBroadcast() throws Exception {
+        IgniteEx ignite = prepareCluster(1);
+        
         CyclicBarrier barrier = new CyclicBarrier(6);
 
         for (int i = 0; i < 5; i++) {
@@ -389,6 +438,8 @@ public class JmxExporterSpiTest extends AbstractExporterSpiTest {
     /** */
     @Test
     public void testClientsConnections() throws Exception {
+        IgniteEx ignite = prepareCluster(1);
+        
         String host = ignite.configuration().getClientConnectorConfiguration().getHost();
 
         if (host == null)
@@ -436,31 +487,32 @@ public class JmxExporterSpiTest extends AbstractExporterSpiTest {
     /** */
     @Test
     public void testContinuousQuery() throws Exception {
-        try (IgniteEx remoteNode = startGrid(1)) {
-            IgniteCache<Integer, Integer> cache = ignite.createCache("cache-1");
+        IgniteEx ignite = prepareCluster(2);
+        IgniteEx remoteNode = grid(1);
+        
+        IgniteCache<Integer, Integer> cache = ignite.createCache("cache-1");
 
-            assertEquals(0, systemView(CQ_SYS_VIEW).size());
-            assertEquals(0, systemView(remoteNode, CQ_SYS_VIEW).size());
+        assertEquals(0, systemView(CQ_SYS_VIEW).size());
+        assertEquals(0, systemView(remoteNode, CQ_SYS_VIEW).size());
 
-            try (QueryCursor qry = cache.query(new ContinuousQuery<>()
-                .setInitialQuery(new ScanQuery<>())
-                .setPageSize(100)
-                .setTimeInterval(1000)
-                .setLocalListener(evts -> {
-                    // No-op.
-                })
-                .setRemoteFilterFactory(() -> evt -> true)
-            )) {
-                for (int i = 0; i < 100; i++)
-                    cache.put(i, i);
+        try (QueryCursor qry = cache.query(new ContinuousQuery<>()
+            .setInitialQuery(new ScanQuery<>())
+            .setPageSize(100)
+            .setTimeInterval(1000)
+            .setLocalListener(evts -> {
+                // No-op.
+            })
+            .setRemoteFilterFactory(() -> evt -> true)
+        )) {
+            for (int i = 0; i < 100; i++)
+                cache.put(i, i);
 
-                checkContinuousQueryView(ignite, ignite);
-                checkContinuousQueryView(ignite, remoteNode);
-            }
-
-            assertEquals(0, systemView(CQ_SYS_VIEW).size());
-            assertTrue(waitForCondition(() -> systemView(remoteNode, CQ_SYS_VIEW).isEmpty(), getTestTimeout()));
+            checkContinuousQueryView(ignite, ignite);
+            checkContinuousQueryView(ignite, remoteNode);
         }
+
+        assertEquals(0, systemView(CQ_SYS_VIEW).size());
+        assertTrue(waitForCondition(() -> systemView(remoteNode, CQ_SYS_VIEW).isEmpty(), getTestTimeout()));
     }
 
     /** */
@@ -490,7 +542,7 @@ public class JmxExporterSpiTest extends AbstractExporterSpiTest {
 
     /** */
     public TabularDataSupport systemView(String name) {
-        return systemView(ignite, name);
+        return systemView(grid(0), name);
     }
 
     /** */
@@ -540,7 +592,9 @@ public class JmxExporterSpiTest extends AbstractExporterSpiTest {
     /** */
     @Test
     public void testHistogramSearchByName() throws Exception {
-        MetricRegistry mreg = new MetricRegistry("test", name -> null, name -> null, null);
+        prepareCluster(1);
+
+        MetricRegistryImpl mreg = new MetricRegistryImpl("test", name -> null, name -> null, name -> null, null);
 
         createTestHistogram(mreg);
 
@@ -575,7 +629,9 @@ public class JmxExporterSpiTest extends AbstractExporterSpiTest {
     /** */
     @Test
     public void testHistogramExport() throws Exception {
-        MetricRegistry mreg = ignite.context().metric().registry("histogramTest");
+        IgniteEx ignite = prepareCluster(1);
+
+        MetricRegistryImpl mreg = ignite.context().metric().registry("histogramTest");
 
         createTestHistogram(mreg);
 
@@ -597,7 +653,9 @@ public class JmxExporterSpiTest extends AbstractExporterSpiTest {
     /** */
     @Test
     public void testJmxHistogramNamesExport() throws Exception {
-        MetricRegistry reg = ignite.context().metric().registry(REGISTRY_NAME);
+        IgniteEx ignite = prepareCluster(1);
+
+        MetricRegistryImpl reg = ignite.context().metric().registry(REGISTRY_NAME);
 
         String simpleName = "testhist";
         String nameWithUnderscore = "test_hist";
@@ -620,6 +678,8 @@ public class JmxExporterSpiTest extends AbstractExporterSpiTest {
     /** */
     @Test
     public void testTransactions() throws Exception {
+        IgniteEx ignite = prepareCluster(1);
+
         IgniteCache<Integer, Integer> cache = ignite.createCache(new CacheConfiguration<Integer, Integer>("c")
             .setAtomicityMode(CacheAtomicityMode.TRANSACTIONAL));
 
@@ -651,7 +711,7 @@ public class JmxExporterSpiTest extends AbstractExporterSpiTest {
             assertEquals(ignite.localNode().id().toString(), txv.get("localNodeId"));
             assertEquals(REPEATABLE_READ.name(), txv.get("isolation"));
             assertEquals(PESSIMISTIC.name(), txv.get("concurrency"));
-            assertEquals(ACTIVE.name(), txv.get("state"));
+            assertEquals(TransactionState.ACTIVE.name(), txv.get("state"));
             assertNotNull(txv.get("xid"));
             assertFalse((boolean)txv.get("system"));
             assertFalse((boolean)txv.get("implicit"));
@@ -665,10 +725,6 @@ public class JmxExporterSpiTest extends AbstractExporterSpiTest {
             assertFalse((boolean)txv.get("internal"));
             assertEquals(0L, txv.get("timeout"));
             assertTrue(((long)txv.get("startTime")) <= System.currentTimeMillis());
-
-            //Only pessimistic transactions are supported when MVCC is enabled.
-            if (Objects.equals(System.getProperty(IgniteSystemProperties.IGNITE_FORCE_MVCC_MODE_IN_TESTS), "true"))
-                return;
 
             GridTestUtils.runMultiThreadedAsync(() -> {
                 try (Transaction tx = ignite.transactions().txStart(OPTIMISTIC, SERIALIZABLE)) {
@@ -695,7 +751,7 @@ public class JmxExporterSpiTest extends AbstractExporterSpiTest {
                 assertEquals(ignite.localNode().id().toString(), txv.get("localNodeId"));
                 assertEquals(SERIALIZABLE.name(), txv.get("isolation"));
                 assertEquals(OPTIMISTIC.name(), txv.get("concurrency"));
-                assertEquals(ACTIVE.name(), txv.get("state"));
+                assertEquals(TransactionState.ACTIVE.name(), txv.get("state"));
                 assertNotNull(txv.get("xid"));
                 assertFalse((boolean)txv.get("system"));
                 assertFalse((boolean)txv.get("implicit"));
@@ -723,6 +779,8 @@ public class JmxExporterSpiTest extends AbstractExporterSpiTest {
     /** */
     @Test
     public void testLocalScanQuery() throws Exception {
+        IgniteEx ignite = prepareCluster(1);
+
         IgniteCache<Integer, Integer> cache1 = ignite.createCache(
             new CacheConfiguration<Integer, Integer>("cache1")
                 .setGroupName("group1"));
@@ -771,7 +829,7 @@ public class JmxExporterSpiTest extends AbstractExporterSpiTest {
         assertEquals(toStringSafe(ignite.context().discovery().topologyVersionEx()), view.get("topology"));
         assertEquals(TEST_TRANSFORMER, view.get("transformer"));
         assertFalse((Boolean)view.get("keepBinary"));
-        assertEquals("null", view.get("subjectId"));
+        assertNull(view.get("subjectId"));
         assertNull(view.get("taskName"));
 
         qryRes1.close();
@@ -784,6 +842,8 @@ public class JmxExporterSpiTest extends AbstractExporterSpiTest {
     /** */
     @Test
     public void testScanQuery() throws Exception {
+        IgniteEx ignite = prepareCluster(1);
+
         try (IgniteEx client1 = startClientGrid("client-1");
             IgniteEx client2 = startClientGrid("client-2")) {
 
@@ -832,6 +892,8 @@ public class JmxExporterSpiTest extends AbstractExporterSpiTest {
     /** @throws Exception If failed. */
     @Test
     public void testIgniteKernal() throws Exception {
+        IgniteEx ignite = prepareCluster(1);
+
         DynamicMBean mbn = metricRegistry(ignite.name(), null, IGNITE_METRICS);
 
         assertNotNull(mbn);
@@ -923,7 +985,7 @@ public class JmxExporterSpiTest extends AbstractExporterSpiTest {
             assertEquals(toStringSafe(client1.context().discovery().topologyVersionEx()), view.get("topology"));
             assertEquals(TEST_TRANSFORMER, view.get("transformer"));
             assertFalse((Boolean)view.get("keepBinary"));
-            assertEquals("null", view.get("subjectId"));
+            assertNull(view.get("subjectId"));
             assertNull(view.get("taskName"));
             assertEquals(10, view.get("pageSize"));
         };
@@ -944,7 +1006,7 @@ public class JmxExporterSpiTest extends AbstractExporterSpiTest {
             assertEquals(toStringSafe(client2.context().discovery().topologyVersionEx()), view.get("topology"));
             assertNull(view.get("transformer"));
             assertTrue((Boolean)view.get("keepBinary"));
-            assertEquals("null", view.get("subjectId"));
+            assertNull(view.get("subjectId"));
             assertNull(view.get("taskName"));
             assertEquals(20, view.get("pageSize"));
         };
@@ -973,6 +1035,8 @@ public class JmxExporterSpiTest extends AbstractExporterSpiTest {
     /** */
     @Test
     public void testSysStripedExecutor() throws Exception {
+        IgniteEx ignite = prepareCluster(1);
+
         checkStripeExecutorView(ignite.context().pools().getStripedExecutorService(),
             SYS_POOL_QUEUE_VIEW,
             "sys");
@@ -981,6 +1045,8 @@ public class JmxExporterSpiTest extends AbstractExporterSpiTest {
     /** */
     @Test
     public void testStreamerStripedExecutor() throws Exception {
+        IgniteEx ignite = prepareCluster(1);
+
         checkStripeExecutorView(ignite.context().pools().getDataStreamerExecutorService(),
             STREAM_POOL_QUEUE_VIEW,
             "data-streamer");
@@ -993,43 +1059,40 @@ public class JmxExporterSpiTest extends AbstractExporterSpiTest {
      * @param viewName System view.
      * @param poolName Executor name.
      */
-    private void checkStripeExecutorView(StripedExecutor execSvc, String viewName, String poolName) throws Exception {
-        CountDownLatch latch = new CountDownLatch(1);
+    private void checkStripeExecutorView(IgniteStripedExecutor execSvc, String viewName, String poolName) throws Exception {
+        assertTrue("At least 2 stripes are required.", execSvc.stripesCount() >= 2);
 
-        execSvc.execute(0, new TestRunnable(latch, 0));
-        execSvc.execute(0, new TestRunnable(latch, 1));
-        execSvc.execute(1, new TestRunnable(latch, 2));
-        execSvc.execute(1, new TestRunnable(latch, 3));
+        CountDownLatch startExecTaskLatch = new CountDownLatch(2);
+        CountDownLatch finishExecTaskLatch = new CountDownLatch(1);
+
+        // Tasks are launched on the same stripes on purpose.
+        execSvc.execute(0, new TestRunnable(0, startExecTaskLatch, finishExecTaskLatch));
+        execSvc.execute(1, new TestRunnable(1, startExecTaskLatch, finishExecTaskLatch));
+        execSvc.execute(0, new TestRunnable(2, startExecTaskLatch, finishExecTaskLatch));
+        execSvc.execute(1, new TestRunnable(3, startExecTaskLatch, finishExecTaskLatch));
 
         try {
-            boolean res = waitForCondition(() -> systemView(viewName).size() == 2, 5_000);
-
-            assertTrue(res);
+            assertTrue(startExecTaskLatch.await(5, TimeUnit.SECONDS));
+            assertTrue(waitForCondition(() -> systemView(viewName).size() >= 2, 5_000));
 
             TabularDataSupport view = systemView(viewName);
 
-            CompositeData row0 = view.get(new Object[] {0});
+            CompositeData row0 = getStripeExecutorView(view, 0);
+            CompositeData row1 = getStripeExecutorView(view, 1);
 
-            assertEquals(0, row0.get("stripeIndex"));
-            assertEquals(TestRunnable.class.getSimpleName() + '1', row0.get("description"));
-            assertEquals(poolName + "-stripe-0", row0.get("threadName"));
-            assertEquals(TestRunnable.class.getName(), row0.get("taskName"));
-
-            CompositeData row1 = view.get(new Object[] {1});
-
-            assertEquals(1, row1.get("stripeIndex"));
-            assertEquals(TestRunnable.class.getSimpleName() + '3', row1.get("description"));
-            assertEquals(poolName + "-stripe-1", row1.get("threadName"));
-            assertEquals(TestRunnable.class.getName(), row1.get("taskName"));
+            checkStripeExecutorView(row0, poolName, 0, 2);
+            checkStripeExecutorView(row1, poolName, 1, 3);
         }
         finally {
-            latch.countDown();
+            finishExecTaskLatch.countDown();
         }
     }
 
     /** */
     @Test
     public void testPagesList() throws Exception {
+        IgniteEx ignite = prepareCluster(1);
+
         String cacheName = "cacheFL";
 
         IgniteCache<Integer, Integer> cache = ignite.getOrCreateCache(new CacheConfiguration<Integer, Integer>()
@@ -1039,7 +1102,7 @@ public class JmxExporterSpiTest extends AbstractExporterSpiTest {
         for (int i = 0; i < 10; i++)
             cache.put(i, i);
 
-        TabularDataSupport view = filteredSystemView(ignite, CACHE_GRP_PAGE_LIST_VIEW, U.map(
+        TabularDataSupport view = filteredSystemView(ignite, CACHE_GRP_PAGE_LIST_VIEW, Map.of(
             CachePagesListViewWalker.CACHE_GROUP_ID_FILTER, cacheId(cacheName),
             CachePagesListViewWalker.PARTITION_ID_FILTER, 0,
             CachePagesListViewWalker.BUCKET_NUMBER_FILTER, 0
@@ -1047,7 +1110,7 @@ public class JmxExporterSpiTest extends AbstractExporterSpiTest {
 
         assertEquals(1, view.size());
 
-        view = filteredSystemView(ignite, CACHE_GRP_PAGE_LIST_VIEW, U.map(
+        view = filteredSystemView(ignite, CACHE_GRP_PAGE_LIST_VIEW, Map.of(
             CachePagesListViewWalker.CACHE_GROUP_ID_FILTER, cacheId(cacheName),
             CachePagesListViewWalker.BUCKET_NUMBER_FILTER, 0
         ));
@@ -1057,7 +1120,9 @@ public class JmxExporterSpiTest extends AbstractExporterSpiTest {
 
     /** */
     @Test
-    public void testBinaryMeta() {
+    public void testBinaryMeta() throws Exception {
+        IgniteEx ignite = prepareCluster(1);
+
         IgniteCache<Integer, TestObjectAllTypes> c1 = ignite.createCache("test-all-types-cache");
         IgniteCache<Integer, TestObjectEnum> c2 = ignite.createCache("test-enum-cache");
 
@@ -1093,6 +1158,8 @@ public class JmxExporterSpiTest extends AbstractExporterSpiTest {
     /** */
     @Test
     public void testMetastorage() throws Exception {
+        IgniteEx ignite = prepareCluster(1);
+
         IgniteCacheDatabaseSharedManager db = ignite.context().cache().context().database();
 
         String name = "test-key";
@@ -1105,7 +1172,8 @@ public class JmxExporterSpiTest extends AbstractExporterSpiTest {
         try {
             db.metaStorage().write(name, val);
             db.metaStorage().writeRaw(unmarshalledName, new byte[0]);
-        } finally {
+        }
+        finally {
             db.checkpointReadUnlock();
         }
 
@@ -1129,46 +1197,48 @@ public class JmxExporterSpiTest extends AbstractExporterSpiTest {
     /** */
     @Test
     public void testDistributedMetastorage() throws Exception {
-        try (IgniteEx ignite1 = startGrid(1)) {
-            DistributedMetaStorage dms = ignite.context().distributedMetastorage();
+        IgniteEx ignite = prepareCluster(2);
 
-            String name = "test-distributed-key";
-            String val = "test-distributed-value";
+        IgniteEx ignite1 = grid(1);
 
-            dms.write(name, val);
+        DistributedMetaStorage dms = ignite.context().distributedMetastorage();
 
-            TabularDataSupport view = systemView(DISTRIBUTED_METASTORE_VIEW);
+        String name = "test-distributed-key";
+        String val = "test-distributed-value";
 
-            boolean found = false;
+        dms.write(name, val);
 
-            for (int i = 0; i < view.size(); i++) {
-                CompositeData row = view.get(new Object[] {i});
+        TabularDataSupport view = systemView(DISTRIBUTED_METASTORE_VIEW);
 
-                if (row.get("name").equals(name) && row.get("value").equals(val)) {
-                    found = true;
-                    break;
-                }
+        boolean found = false;
+
+        for (int i = 0; i < view.size(); i++) {
+            CompositeData row = view.get(new Object[] {i});
+
+            if (row.get("name").equals(name) && row.get("value").equals(val)) {
+                found = true;
+                break;
+            }
+        }
+
+        assertTrue(found);
+
+        assertTrue(waitForCondition(() -> {
+            TabularDataSupport view1 = systemView(ignite1, DISTRIBUTED_METASTORE_VIEW);
+
+            for (int i = 0; i < view1.size(); i++) {
+                CompositeData row = view1.get(new Object[] {i});
+
+                if (row.get("name").equals(name) && row.get("value").equals(val))
+                    return true;
             }
 
-            assertTrue(found);
-
-            assertTrue(waitForCondition(() -> {
-                TabularDataSupport view1 = systemView(ignite1, DISTRIBUTED_METASTORE_VIEW);
-
-                for (int i = 0; i < view1.size(); i++) {
-                    CompositeData row = view1.get(new Object[] {i});
-
-                    if (row.get("name").equals(name) && row.get("value").equals(val))
-                        return true;
-                }
-
-                return false;
-            }, getTestTimeout()));
-        }
+            return false;
+        }, getTestTimeout()));
     }
 
     /** */
-    private void createTestHistogram(MetricRegistry mreg) {
+    private void createTestHistogram(MetricRegistryImpl mreg) {
         long[] bounds = new long[] {50, 500};
 
         HistogramMetricImpl histogram = mreg.histogram("histogram", bounds, null);
@@ -1188,5 +1258,67 @@ public class JmxExporterSpiTest extends AbstractExporterSpiTest {
         histogram.value(600);
         histogram.value(600);
         histogram.value(600);
+    }
+
+    /** */
+    private IgniteEx prepareCluster(int nodeCnt) throws Exception {
+        startGrids(nodeCnt).cluster().state(ClusterState.ACTIVE);
+        
+        return grid(0);
+    }
+
+    /** */
+    private static CompositeData getStripeExecutorView(TabularDataSupport view, int stripeIdx) {
+        return view.values().stream()
+            .filter(CompositeData.class::isInstance)
+            .map(CompositeData.class::cast)
+            .filter(v -> Objects.equals(stripeIdx, v.get("stripeIndex")))
+            .filter(v -> Objects.equals(TestRunnable.class.getName(), v.get("taskName")))
+            .findFirst()
+            .orElseThrow(() -> new AssertionError("Failed to find stripe executor view for stripe index: " + stripeIdx));
+    }
+
+    /** */
+    private static void checkStripeExecutorView(CompositeData view, String poolName, int expStripeIdx, int expTaskId) {
+        assertEquals(expStripeIdx, view.get("stripeIndex"));
+        assertEquals(poolName + "-stripe-" + expStripeIdx, view.get("threadName"));
+        assertEquals(TestRunnable.class.getName(), view.get("taskName"));
+        assertEquals(TestRunnable.class.getSimpleName() + expTaskId, view.get("description"));
+    }
+
+    /** */
+    private static class TestRunnable implements Runnable {
+        /** */
+        private final int idx;
+
+        /** */
+        private final CountDownLatch startExecLatch;
+
+        /** */
+        private final CountDownLatch finishExecLatch;
+
+        /** */
+        private TestRunnable(int idx, CountDownLatch startExecLatch, CountDownLatch finishExecLatch) {
+            this.idx = idx;
+            this.startExecLatch = startExecLatch;
+            this.finishExecLatch = finishExecLatch;
+        }
+
+        /** */
+        @Override public void run() {
+            startExecLatch.countDown();
+
+            try {
+                assertTrue(finishExecLatch.await(5, TimeUnit.SECONDS));
+            }
+            catch (InterruptedException e) {
+                throw new IgniteException(e);
+            }
+        }
+
+        /** */
+        @Override public String toString() {
+            return getClass().getSimpleName() + idx;
+        }
     }
 }
